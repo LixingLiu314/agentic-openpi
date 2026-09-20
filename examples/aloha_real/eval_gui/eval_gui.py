@@ -664,6 +664,7 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._tailrl_state = "disabled"
         self._tailrl_boundary_reason: Optional[str] = None
         self._tailrl_intervention_id: Optional[str] = None
+        self._tailrl_episode_id: Optional[str] = None
         self._load_checkpoint_history()
 
         self._bridge = _EventBridge()
@@ -1065,6 +1066,14 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.cb_tailrl.setChecked(bool(self._cfg.tailrl_collection))
         self.cb_tailrl.toggled.connect(self._on_tailrl_enabled_changed)
         tailrl_reset_row.addWidget(self.cb_tailrl)
+        tailrl_reset_row.addWidget(QtWidgets.QLabel("round:"))
+        self.le_tailrl_round = QtWidgets.QLineEdit(self._cfg.tailrl_round_id)
+        self.le_tailrl_round.setPlaceholderText("blank = generate once on connect")
+        tailrl_reset_row.addWidget(self.le_tailrl_round, 1)
+        tailrl_reset_row.addWidget(QtWidgets.QLabel("group:"))
+        self.le_tailrl_group = QtWidgets.QLineEdit(self._cfg.tailrl_group_id)
+        self.le_tailrl_group.setPlaceholderText("e.g. block_slot_a")
+        tailrl_reset_row.addWidget(self.le_tailrl_group, 1)
         tailrl_reset_row.addWidget(QtWidgets.QLabel("reset config:"))
         self.le_tailrl_reset = QtWidgets.QLineEdit(self._cfg.tailrl_reset_config_id)
         self.le_tailrl_reset.setPlaceholderText("e.g. building_block_slot_a")
@@ -1075,6 +1084,20 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.btn_tailrl_new_attempt.clicked.connect(self._on_tailrl_new_attempt)
         tailrl_reset_row.addWidget(self.btn_tailrl_new_attempt)
         tailrl_layout.addLayout(tailrl_reset_row)
+
+        tailrl_contract_row = QtWidgets.QHBoxLayout()
+        tailrl_contract_row.addWidget(QtWidgets.QLabel("group size:"))
+        self.sp_tailrl_group_size = QtWidgets.QSpinBox()
+        self.sp_tailrl_group_size.setRange(2, 64)
+        self.sp_tailrl_group_size.setValue(self._cfg.tailrl_group_size)
+        tailrl_contract_row.addWidget(self.sp_tailrl_group_size)
+        tailrl_contract_row.addWidget(QtWidgets.QLabel("groups / round:"))
+        self.sp_tailrl_groups_per_round = QtWidgets.QSpinBox()
+        self.sp_tailrl_groups_per_round.setRange(1, 64)
+        self.sp_tailrl_groups_per_round.setValue(self._cfg.tailrl_groups_per_round)
+        tailrl_contract_row.addWidget(self.sp_tailrl_groups_per_round)
+        tailrl_contract_row.addStretch(1)
+        tailrl_layout.addLayout(tailrl_contract_row)
 
         tailrl_control_row = QtWidgets.QHBoxLayout()
         self.lbl_tailrl_state = QtWidgets.QLabel("disabled")
@@ -1282,6 +1305,10 @@ class EvalGUI(QtWidgets.QMainWindow):
 
     def _on_tailrl_enabled_changed(self, enabled: bool) -> None:
         configuring = bool(enabled) and self._runner is None
+        self.le_tailrl_round.setEnabled(configuring)
+        self.le_tailrl_group.setEnabled(configuring)
+        self.sp_tailrl_group_size.setEnabled(configuring)
+        self.sp_tailrl_groups_per_round.setEnabled(configuring)
         self.le_tailrl_reset.setEnabled(configuring)
         self.cb_tailrl_reset_confirmed.setEnabled(configuring or bool(enabled))
         self.key_tailrl_takeover.setEnabled(bool(enabled))
@@ -1352,11 +1379,15 @@ class EvalGUI(QtWidgets.QMainWindow):
         if self._runner is None or not self.cb_tailrl.isChecked():
             return
         reset_config = self.le_tailrl_reset.text().strip()
+        group_id = self.le_tailrl_group.text().strip()
         confirmed = self.cb_tailrl_reset_confirmed.isChecked()
-        if not reset_config or not confirmed:
-            self._log_error("TailRL new attempt requires a named and physically confirmed reset config.")
+        if not group_id or not reset_config or not confirmed:
+            self._log_error(
+                "TailRL new attempt requires a group, named reset config, and physical confirmation."
+            )
             return
         self._runner.request_tailrl_new_attempt(
+            group_id,
             reset_config,
             reset_confirmed=True,
             confirmed_by="gui_operator",
@@ -1376,9 +1407,31 @@ class EvalGUI(QtWidgets.QMainWindow):
             "color:#7c7;" if self._tailrl_controller_available else "color:#c77;"
         )
         attempt = int(status.get("attempt_number", 0))
+        episode_id_value = status.get("episode_id")
+        episode_id = None if episode_id_value is None else str(episode_id_value)
+        if episode_id is not None and episode_id != self._tailrl_episode_id:
+            self.cb_tailrl_reset_confirmed.setChecked(False)
+        self._tailrl_episode_id = episode_id
+        round_id = str(status.get("round_id", ""))
+        if round_id:
+            self.le_tailrl_round.setText(round_id)
+        policy_version = str(status.get("policy_version", ""))
+        group_id = status.get("group_id")
+        group_members = int(status.get("group_reserved_members", 0))
+        group_size = int(status.get("group_size", 8))
+        groups_used = int(status.get("groups_used", 0))
+        groups_total = int(status.get("groups_per_round", 4))
+        self.sp_tailrl_group_size.setValue(group_size)
+        self.sp_tailrl_groups_per_round.setValue(groups_total)
+        self.sp_tailrl_group_size.setEnabled(False)
+        self.sp_tailrl_groups_per_round.setEnabled(False)
         pending = status.get("pending_request_id")
         suffix = f", request {pending} pending" if pending is not None else ""
-        self.lbl_tailrl_state.setText(f"attempt {attempt}: {self._tailrl_state}{suffix}")
+        group_text = "no group" if group_id is None else f"{group_id} {group_members}/{group_size}"
+        self.lbl_tailrl_state.setText(
+            f"attempt {attempt}: {self._tailrl_state}{suffix} · {group_text} · "
+            f"groups {groups_used}/{groups_total} · policy {policy_version}"
+        )
 
         active = bool(status.get("attempt_active", False))
         boundary_sealed = bool(status.get("autonomous_boundary_sealed", False))
@@ -1445,6 +1498,13 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.btn_tailrl_new_attempt.setEnabled(
             not active and self._tailrl_state == "stopped" and not annotation_pending
         )
+        can_edit_next_attempt = (
+            not active and self._tailrl_state == "stopped" and not annotation_pending
+        )
+        self.le_tailrl_group.setEnabled(can_edit_next_attempt)
+        self.le_tailrl_reset.setEnabled(can_edit_next_attempt)
+        self.cb_tailrl_reset_confirmed.setEnabled(can_edit_next_attempt)
+        self.le_tailrl_round.setEnabled(False)
         message = str(status.get("msg", ""))
         if message:
             self._log_info(message)
@@ -2581,6 +2641,10 @@ class EvalGUI(QtWidgets.QMainWindow):
             self._cfg.max_steps = int(self.le_max.text())
             self._cfg.topic_wait_timeout = float(self.sp_ros_timeout.value())
             self._cfg.tailrl_collection = self.cb_tailrl.isChecked()
+            self._cfg.tailrl_round_id = self.le_tailrl_round.text().strip()
+            self._cfg.tailrl_group_id = self.le_tailrl_group.text().strip()
+            self._cfg.tailrl_group_size = int(self.sp_tailrl_group_size.value())
+            self._cfg.tailrl_groups_per_round = int(self.sp_tailrl_groups_per_round.value())
             self._cfg.tailrl_reset_config_id = self.le_tailrl_reset.text().strip()
             self._cfg.tailrl_reset_confirmed = self.cb_tailrl_reset_confirmed.isChecked()
             self._cfg.tailrl_reset_confirmed_by = "gui_operator"
@@ -2642,7 +2706,10 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._connecting = False
         self._connect_thread = None
         self.cb_tailrl.setEnabled(False)
-        self.le_tailrl_reset.setEnabled(False)
+        self.le_tailrl_round.setText(self._cfg.tailrl_round_id)
+        self.le_tailrl_round.setEnabled(False)
+        self.sp_tailrl_group_size.setEnabled(False)
+        self.sp_tailrl_groups_per_round.setEnabled(False)
         self._set_connect_button_state("connected")
         self._log_info("Connected.")
         if self._start_after_connect:
@@ -2671,12 +2738,14 @@ class EvalGUI(QtWidgets.QMainWindow):
 
     def _on_start(self) -> None:
         if self.cb_tailrl.isChecked():
+            group_id = self.le_tailrl_group.text().strip()
             reset_config = self.le_tailrl_reset.text().strip()
-            if not reset_config or not self.cb_tailrl_reset_confirmed.isChecked():
+            if not group_id or not reset_config or not self.cb_tailrl_reset_confirmed.isChecked():
                 self._log_error(
-                    "TailRL Start requires a named reset config and explicit physical confirmation."
+                    "TailRL Start requires a group, named reset config, and explicit physical confirmation."
                 )
                 return
+            self._cfg.tailrl_group_id = group_id
             self._cfg.tailrl_reset_config_id = reset_config
             self._cfg.tailrl_reset_confirmed = True
         if not self._configure_video_recording():

@@ -10,7 +10,13 @@ the on-wire observation matches what the **training** repack transforms produced
 
 The **TailRL collection** panel is disabled by default, so normal evaluation is
 unchanged.  Before starting a collection attempt, enter a stable reset-config
-identifier and explicitly confirm that physical setup.  The terminal controls
+identifier, a group identifier, and explicitly confirm that physical setup.
+The round identifier is generated once when left blank and is then locked to
+the connection.  By default one round admits four groups of eight reserved
+members (the runner configuration can override these with group size at least
+two and a positive group count).  A slot
+is occupied before reset I/O, including a failed reset/start, and all members
+of a group must reuse the same reset identifier and metadata.  The terminal controls
 record `SUCCESS`, `FAILURE`, or `TIMEOUT`; the six-level
 `staged_terminal_v1` score can be submitted or corrected once the autonomous
 boundary has been sealed.
@@ -35,12 +41,32 @@ hardware integration must implement the `ControllerAdapter` protocol in
 `src/openpi/training/tailrl/collection.py`; `MockControllerAdapter` is only for
 CPU tests or explicit dry-run harnesses.
 
-The collection JSONL contains request/effective timestamps and, for every
-executed step, the actual source, raw policy proposal, emitted command, action
-conversion, and action-chunk id/index/generation metadata.  Each step includes
-a compact `tailrl_observation_ref_v1`: joint/model state inline, camera
-shape/dtype only, and a reference to the existing VLA-input JSONL/video frame.
-Camera pixel arrays are not duplicated into the collection JSONL.
+Collection refuses an ordinary ODE policy server.  On connect it requires and
+locks `tailrl_enabled=true`, the `flow_sde` backend, policy/preprocessing/
+normalization/sampler versions, then cross-checks every policy response.  A
+missing trace or version change cancels the chunk and stops before sending the
+command.
+
+The collection JSONL contains round/policy/group/episode/reset/member identity,
+request/effective timestamps and, for every executed step, the actual source,
+raw policy proposal, emitted command, conversion, persistent intervention flag,
+and action-chunk id/index/generation.  A `policy_decision` record stores the full
+Flow-SDE trace once; its POLICY steps only store the decision/chunk reference.
+
+Training observations are **not** recovered from H.264 or the lightweight VLA
+debug JSONL.  Every real policy inference writes its exact post-handler wire
+payload (three lossless image arrays, state, prompt, and extra inputs) to an
+uncompressed lossless NPZ plus a strict JSON manifest.  Every HUMAN control step writes a
+separate model-ready lossless payload so correction SFT may start at any offset.
+JSONL `observation_ref` objects carry both paths, SHA-256 hashes, codec/kind and
+index; loading verifies the hashes, reference-to-manifest fields, NPZ filename,
+and round/group/episode identity with `allow_pickle=False`.  Camera pixels are
+therefore not repeated in control-rate JSON, while remaining exactly
+recoverable for training.  H.264 remains visualization-only and is lossy.
+The NPZ writer deliberately uses uncompressed NPY members to avoid deflate CPU
+work in the HUMAN control path.  Writes are still synchronous and fail closed;
+with no real Piper master adapter in this repository, control-period latency is
+not claimed to be hardware-validated and must be benchmarked on target storage.
 
 ## Modes
 

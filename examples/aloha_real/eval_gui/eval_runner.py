@@ -15,6 +15,7 @@ lock so we never race with ``env.step()``).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import logging
@@ -25,12 +26,15 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
+import uuid
 
 import numpy as np
 from openpi_client import action_chunk_broker as _broker
 from openpi_client import websocket_client_policy as _ws
 
 from openpi.training.tailrl import collection as _collection
+from openpi.training.tailrl import observation_codec as _observation_codec
+from openpi.training.tailrl import schema as _tailrl_schema
 from openpi.training.tailrl.intervention import EndReason as _EndReason
 from openpi.training.tailrl.reward import StagedProgress as _StagedProgress
 from openpi.training.tailrl.schema import ControlSource as _ControlSource
@@ -46,6 +50,37 @@ _CONTINUOUS_VIDEO_CAMERAS: Dict[str, str] = {
     "left_wrist": "cam_left_wrist",
     "right_wrist": "cam_right_wrist",
 }
+
+
+class TailRLCollectionProtocolError(RuntimeError):
+    """Fail-closed error for a non-TailRL server or malformed policy decision."""
+
+
+def _validate_tailrl_server_metadata(metadata: Mapping[str, Any]) -> dict[str, str]:
+    if not isinstance(metadata, Mapping):
+        raise TailRLCollectionProtocolError("policy server metadata must be a mapping")
+    if metadata.get("tailrl_enabled") is not True:
+        raise TailRLCollectionProtocolError(
+            "TailRL collection requires server metadata tailrl_enabled=True; ordinary ODE servers are rejected"
+        )
+    if metadata.get("tailrl_backend") != "flow_sde":
+        raise TailRLCollectionProtocolError(
+            "TailRL collection requires server metadata tailrl_backend='flow_sde'"
+        )
+    protocol: dict[str, str] = {"tailrl_backend": "flow_sde"}
+    for key in (
+        "policy_version",
+        "preprocessing_version",
+        "action_normalization_id",
+        "sampler_version",
+    ):
+        value = metadata.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise TailRLCollectionProtocolError(
+                f"TailRL collection requires non-empty server metadata {key}"
+            )
+        protocol[key] = value.strip()
+    return protocol
 
 
 @dataclass
@@ -75,6 +110,10 @@ class RunnerConfig:
     log_model_inputs: bool = True
     tailrl_collection: bool = False
     tailrl_log_dir: str = "tailrl_rollouts"
+    tailrl_round_id: str = ""
+    tailrl_group_id: str = ""
+    tailrl_group_size: int = 8
+    tailrl_groups_per_round: int = 4
     tailrl_reset_config_id: str = ""
     tailrl_reset_confirmed: bool = False
     tailrl_reset_confirmed_by: str = "operator"
@@ -177,7 +216,87 @@ def _tailrl_session_status(session: _collection.TailRLCollectionSession) -> dict
         ),
         "correction_valid": None if intervention is None else intervention.correction_valid,
         "correction_exclusion_reason": None if intervention is None else intervention.exclusion_reason,
+        "round_id": snapshot.round_id,
+        "policy_version": snapshot.policy_version,
+        "groups_used": snapshot.groups_used,
+        "groups_per_round": snapshot.groups_per_round,
+        "group_id": snapshot.group_id,
+        "group_reserved_members": snapshot.group_reserved_members,
+        "group_size": snapshot.group_size,
+        "episode_id": snapshot.episode_id,
+        "initial_config_id": snapshot.initial_config_id,
+        "member_index": snapshot.member_index,
     }
+
+
+def _accept_tailrl_policy_action(
+    session: _collection.TailRLCollectionSession,
+    result: Mapping[str, Any],
+) -> tuple[dict[str, int | str], dict[str, Any]]:
+    """Validate/record one brokered action before it is allowed to reach hardware."""
+
+    try:
+        broker_metadata = result["action_chunk_broker"]
+        tailrl = result["tailrl"]
+        observation_ref = result["_tailrl_observation_ref"]
+    except KeyError as exc:
+        raise TailRLCollectionProtocolError(
+            f"TailRL POLICY result is missing required top-level field {exc.args[0]!r}"
+        ) from exc
+    if not isinstance(broker_metadata, Mapping):
+        raise TailRLCollectionProtocolError("action_chunk_broker metadata must be a mapping")
+    if not isinstance(tailrl, Mapping):
+        raise TailRLCollectionProtocolError("top-level tailrl response must be a mapping")
+    if not isinstance(observation_ref, Mapping):
+        raise TailRLCollectionProtocolError("TailRL decision is missing a lossless observation reference")
+    try:
+        chunk_index = broker_metadata.get("chunk_index")
+        if chunk_index == 0:
+            trace = tailrl.get("flow_sde_trace")
+            if not isinstance(trace, Mapping):
+                raise ValueError("tailrl response is missing flow_sde_trace")
+            parsed_trace = _tailrl_schema.FlowSDETrace.from_dict(trace)
+            if parsed_trace.decision_id != tailrl.get("decision_id"):
+                raise ValueError("flow_sde_trace decision_id differs from top-level tailrl decision_id")
+            for field in (
+                "preprocessing_version",
+                "action_normalization_id",
+                "sampler_version",
+                "observation_timestamp",
+            ):
+                if getattr(parsed_trace, field) != tailrl.get(field):
+                    raise ValueError(
+                        f"flow_sde_trace {field} differs from top-level tailrl metadata"
+                    )
+            identity = session.current_identity
+            if identity is None:
+                raise RuntimeError("TailRL policy result arrived without an active attempt identity")
+            _observation_codec.LosslessObservationStore.load_verified(
+                observation_ref,
+                expected_identity=identity.log_context(),
+            )
+            decision_id = session.record_policy_decision(
+                tailrl,
+                observation_ref=observation_ref,
+                chunk_metadata=broker_metadata,
+            )
+        else:
+            decision_id = session.validate_policy_step(
+                tailrl,
+                chunk_metadata=broker_metadata,
+                observation_ref=observation_ref,
+            )
+    except Exception as exc:
+        raise TailRLCollectionProtocolError(f"invalid TailRL policy decision: {exc}") from exc
+    return (
+        {
+            "decision_id": decision_id,
+            "chunk_id": broker_metadata["chunk_id"],
+            "chunk_index": broker_metadata["chunk_index"],
+            "generation": broker_metadata["generation"],
+        },
+        dict(observation_ref),
+    )
 
 
 class _VideoRecorder:
@@ -763,11 +882,26 @@ class _BrokerAdapter:
             except Exception as e:                       # noqa: BLE001
                 logger.warning("Input dump failed: %s", e)
             self._runner._pending_dump = False
+        inference_index = None
         try:
-            self._runner._cache_latest_model_input(payload, raw_obs)
+            inference_index = self._runner._cache_latest_model_input(payload, raw_obs)
         except Exception as e:                           # noqa: BLE001
             logger.warning("Input log failed: %s", e)
-        return self._ws_policy.infer(payload)
+        observation_ref = None
+        if self._runner._tailrl_session is not None:
+            if inference_index is None:
+                raise TailRLCollectionProtocolError(
+                    "TailRL collection could not assign an inference index to the wire payload"
+                )
+            observation_ref = self._runner._write_policy_observation_artifact(
+                payload,
+                inference_index=inference_index,
+            )
+        result = self._ws_policy.infer(payload)
+        if observation_ref is not None:
+            result = dict(result)
+            result["_tailrl_observation_ref"] = observation_ref
+        return result
 
     def reset(self):
         self._ws_policy.reset()
@@ -808,6 +942,7 @@ class EvalRunner:
         self._policy = None
         self._broker: Optional[_broker.ActionChunkBroker] = None
         self._tailrl_session: Optional[_collection.TailRLCollectionSession] = None
+        self._tailrl_observation_store: Optional[_observation_codec.LosslessObservationStore] = None
 
         self._thread: Optional[threading.Thread] = None
         self._running = threading.Event()
@@ -838,12 +973,30 @@ class EvalRunner:
     # ------------------------------------------------------------------ #
     def connect(self) -> dict:
         """Bring up websocket policy + ROS env. Returns the server metadata."""
-        from examples.aloha_real import piper_real_env as _real
-
         self._on_event("info", {"msg": f"Connecting to policy server {self._cfg.host}:{self._cfg.port} ..."})
         self._policy = _ws.WebsocketClientPolicy(host=self._cfg.host, port=self._cfg.port)
         metadata = self._policy.get_server_metadata()
         self._on_event("info", {"msg": f"Server metadata: {metadata}"})
+
+        policy_version = None
+        tailrl_protocol = None
+        if self._cfg.tailrl_collection:
+            tailrl_protocol = _validate_tailrl_server_metadata(metadata)
+            policy_version = tailrl_protocol["policy_version"]
+            if (
+                isinstance(self._cfg.action_horizon, bool)
+                or not isinstance(self._cfg.action_horizon, int)
+                or not 1 <= self._cfg.action_horizon <= 25
+            ):
+                raise TailRLCollectionProtocolError(
+                    "TailRL collection action_horizon must be an integer in [1, 25]"
+                )
+            round_id = self._cfg.tailrl_round_id.strip()
+            if not round_id:
+                round_id = f"round-{time.strftime('%Y%m%d_%H%M%S')}-{uuid.uuid4().hex[:8]}"
+                self._cfg.tailrl_round_id = round_id
+
+        from examples.aloha_real import piper_real_env as _real
 
         self._on_event("info", {"msg": "Initialising Piper ROS env ..."})
         self._env = _real.make_real_env(
@@ -870,17 +1023,34 @@ class EvalRunner:
 
         if self._cfg.tailrl_collection:
             timestamp = time.strftime("%Y%m%d_%H%M%S")
-            log_path = pathlib.Path(self._cfg.tailrl_log_dir) / f"tailrl_collection_{timestamp}.jsonl"
+            log_path = pathlib.Path(self._cfg.tailrl_log_dir) / (
+                f"tailrl_collection_{_safe_filename_part(self._cfg.tailrl_round_id)}_"
+                f"{timestamp}_{uuid.uuid4().hex[:8]}.jsonl"
+            )
+            observation_root = (
+                pathlib.Path(self._cfg.tailrl_log_dir).resolve()
+                / "observations"
+                / _safe_filename_part(self._cfg.tailrl_round_id)
+            )
+            self._tailrl_observation_store = _observation_codec.LosslessObservationStore(
+                observation_root
+            )
             self._tailrl_session = _collection.TailRLCollectionSession(
                 broker=self._broker,
                 controller=self._controller_adapter,
                 logger=_collection.JsonlCollectionLogger(log_path),
+                round_id=self._cfg.tailrl_round_id,
+                policy_version=policy_version,
+                group_size=self._cfg.tailrl_group_size,
+                groups_per_round=self._cfg.tailrl_groups_per_round,
+                protocol_metadata=tailrl_protocol,
             )
             self._on_event(
                 "tailrl_status",
                 {
                     **_tailrl_session_status(self._tailrl_session),
                     "log_path": str(log_path),
+                    "observation_dir": str(observation_root),
                 },
             )
 
@@ -894,6 +1064,8 @@ class EvalRunner:
             self._handler = handler
             self._handler.reset()
             if self._broker is not None:
+                if self._tailrl_session is not None:
+                    self._tailrl_session.cancel_active_policy_decision(reason="mode_changed")
                 self._broker.reset()
                 adapter = self._broker._policy
                 if isinstance(adapter, _BrokerAdapter):
@@ -933,10 +1105,13 @@ class EvalRunner:
         with self._handler_lock:
             self._handler.reset()
         if self._broker is not None:
+            if self._tailrl_session is not None:
+                self._tailrl_session.cancel_active_policy_decision(reason="runner_stopped")
             self._broker.reset()
         if self._tailrl_session is not None and (self._thread is None or not self._thread.is_alive()):
             self._tailrl_session.close()
             self._tailrl_session = None
+            self._tailrl_observation_store = None
         self._manual_control_evt.clear()
         self._replan_evt.clear()
         self._runtime.clear()
@@ -1020,17 +1195,26 @@ class EvalRunner:
 
     def request_tailrl_new_attempt(
         self,
+        group_id: str,
         reset_config_id: str,
         *,
         reset_confirmed: bool,
         confirmed_by: str = "operator",
     ) -> None:
         self._require_tailrl_session()
+        if self._thread is None or not self._thread.is_alive():
+            self._cfg.tailrl_group_id = group_id
+            self._cfg.tailrl_reset_config_id = reset_config_id
+            self._cfg.tailrl_reset_confirmed = reset_confirmed
+            self._cfg.tailrl_reset_confirmed_by = confirmed_by
+            self.start()
+            return
         self._tailrl_requests.put(
             (
                 "new_attempt",
                 {
-                    "reset_config_id": reset_config_id,
+                    "group_id": group_id,
+                    "initial_config_id": reset_config_id,
                     "reset_confirmed": reset_confirmed,
                     "confirmed_by": confirmed_by,
                 },
@@ -1097,11 +1281,27 @@ class EvalRunner:
                 elif operation == "new_attempt":
                     if session.snapshot().attempt_active:
                         raise RuntimeError("end the active attempt before starting a new one")
-                    with self._env_lock:
-                        reset_result = self._env.reset()
-                        reset_obs = getattr(reset_result, "observation", None) or self._env.get_observation()
+                    identity = session.reserve_attempt(
+                        group_id=payload["group_id"],
+                        initial_config_id=payload["initial_config_id"],
+                        initial_config_metadata=payload.get("initial_config_metadata"),
+                    )
+                    try:
+                        with self._env_lock:
+                            reset_result = self._env.reset()
+                            reset_obs = (
+                                getattr(reset_result, "observation", None)
+                                or self._env.get_observation()
+                            )
+                    except Exception as exc:
+                        session.fail_reserved_attempt(identity, error=str(exc))
+                        raise
                     self._store_latest_obs(reset_obs)
-                    attempt = session.start_attempt(**payload)
+                    attempt = session.begin_reserved_attempt(
+                        identity,
+                        reset_confirmed=payload["reset_confirmed"],
+                        confirmed_by=payload["confirmed_by"],
+                    )
                     self._step_count = 0
                     self._running.set()
                     self._emit_tailrl_status(f"Attempt {attempt} started from confirmed reset config.")
@@ -1110,6 +1310,9 @@ class EvalRunner:
             except Exception as e:  # noqa: BLE001
                 logger.exception("TailRL operation failed")
                 self._on_event("error", {"msg": f"TailRL {operation} failed: {e}"})
+                self._emit_tailrl_status(
+                    f"TailRL {operation} failed: {e}. Any reserved member slot remains occupied."
+                )
 
     def _close_env(self) -> None:
         env = self._env
@@ -1270,7 +1473,7 @@ class EvalRunner:
         (sub / "meta.json").write_text(json.dumps(meta, indent=2))
         self._on_event("info", {"msg": f"Dumped model inputs -> {sub}"})
 
-    def _cache_latest_model_input(self, payload: Dict[str, Any], raw_obs: Dict[str, Any]) -> None:
+    def _cache_latest_model_input(self, payload: Dict[str, Any], raw_obs: Dict[str, Any]) -> int:
         with self._artifact_lock:
             inference_index = self._input_log_counter
             self._input_log_counter += 1
@@ -1284,6 +1487,53 @@ class EvalRunner:
             frame_index = input_logger.record_subgoal_images(payload)
         with self._artifact_lock:
             self._latest_model_frame_index = frame_index
+        return inference_index
+
+    def _write_policy_observation_artifact(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        inference_index: int,
+    ) -> dict[str, Any]:
+        """Persist the exact post-handler payload sent for a real POLICY inference."""
+
+        session = self._require_tailrl_session()
+        store = self._tailrl_observation_store
+        identity = session.current_identity
+        if store is None or identity is None:
+            raise TailRLCollectionProtocolError(
+                "TailRL lossless observation store/attempt identity is unavailable"
+            )
+        reference = store.write(
+            payload,
+            kind="policy_inference",
+            inference_index=inference_index,
+            identity=identity.log_context(),
+        )
+        return reference.to_dict()
+
+    def _write_human_observation_artifact(
+        self,
+        raw_obs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist each HUMAN step's model-ready context without lossy video indirection."""
+
+        session = self._require_tailrl_session()
+        store = self._tailrl_observation_store
+        identity = session.current_identity
+        if store is None or identity is None:
+            raise TailRLCollectionProtocolError(
+                "TailRL lossless observation store/attempt identity is unavailable"
+            )
+        with self._handler_lock:
+            payload = self._handler.build_obs(dict(raw_obs), self._runtime)
+        reference = store.write(
+            payload,
+            kind=f"human_control_{identity.episode_id}",
+            inference_index=self._step_count,
+            identity=identity.log_context(),
+        )
+        return reference.to_dict()
 
     def _log_step_model_input(self, step: int) -> None:
         with self._artifact_lock:
@@ -1311,35 +1561,6 @@ class EvalRunner:
             frame_index=frame_index,
             video_frame_index=video_frame_index,
         )
-
-    def _tailrl_step_metadata(
-        self,
-        raw_obs: dict[str, Any],
-        chunk_metadata: Optional[dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Attach a lightweight observation audit reference to broker metadata."""
-
-        with self._artifact_lock:
-            input_logger = self._input_logger
-            payload = self._latest_model_payload
-            inference_index = self._latest_model_inference_index
-        has_policy_input = chunk_metadata is not None
-        recorder = self._video_recorder
-        video_frame_index = None if recorder is None else recorder.video_frame_count
-        metadata = dict(chunk_metadata or {})
-        metadata["observation_ref"] = _build_observation_audit_reference(
-            raw_obs,
-            step=self._step_count + 1,
-            model_input_log_path=(
-                input_logger.path if has_policy_input and input_logger is not None else None
-            ),
-            inference_index=inference_index if has_policy_input else -1,
-            model_state=(
-                payload.get("state") if has_policy_input and payload is not None else None
-            ),
-            video_frame_index=video_frame_index,
-        )
-        return metadata
 
     # ------------------------------------------------------------------ #
     def latest_obs(self) -> Optional[dict]:
@@ -1476,11 +1697,25 @@ class EvalRunner:
         episode_started = False
         try:
             try:
-                with self._env_lock:
-                    self._env.reset()
+                reserved_identity = None
                 if self._tailrl_session is not None:
-                    attempt = self._tailrl_session.start_attempt(
-                        self._cfg.tailrl_reset_config_id,
+                    reserved_identity = self._tailrl_session.reserve_attempt(
+                        group_id=self._cfg.tailrl_group_id,
+                        initial_config_id=self._cfg.tailrl_reset_config_id,
+                    )
+                try:
+                    with self._env_lock:
+                        self._env.reset()
+                except Exception as exc:
+                    if self._tailrl_session is not None and reserved_identity is not None:
+                        self._tailrl_session.fail_reserved_attempt(
+                            reserved_identity,
+                            error=str(exc),
+                        )
+                    raise
+                if self._tailrl_session is not None:
+                    attempt = self._tailrl_session.begin_reserved_attempt(
+                        reserved_identity,
                         reset_confirmed=self._cfg.tailrl_reset_confirmed,
                         confirmed_by=self._cfg.tailrl_reset_confirmed_by,
                     )
@@ -1490,9 +1725,15 @@ class EvalRunner:
             except Exception as e:                          # noqa: BLE001
                 logger.exception("Reset failed")
                 self._on_event("error", {"msg": f"Reset failed: {e}"})
+                if self._tailrl_session is not None:
+                    self._emit_tailrl_status(
+                        f"Attempt start failed: {e}. The reserved member slot remains occupied."
+                    )
                 return
 
-            while not self._stop_evt.is_set() and self._step_count < self._cfg.max_steps:
+            while not self._stop_evt.is_set() and (
+                self._tailrl_session is not None or self._step_count < self._cfg.max_steps
+            ):
                 self._drain_tailrl_requests()
                 self._poll_tailrl_controller()
                 if self._reset_evt.is_set():
@@ -1504,6 +1745,10 @@ class EvalRunner:
                         with self._env_lock:
                             self._env.reset()
                         if self._broker is not None:
+                            if self._tailrl_session is not None:
+                                self._tailrl_session.cancel_active_policy_decision(
+                                    reason="physical_reset"
+                                )
                             self._broker.reset()
                         if self._tailrl_session is not None:
                             self._running.clear()
@@ -1527,6 +1772,7 @@ class EvalRunner:
                     continue
 
                 t0 = time.time()
+                failed_chunk_metadata = None
                 try:
                     with self._env_lock:
                         raw_obs = self._env.get_observation()
@@ -1540,9 +1786,15 @@ class EvalRunner:
 
                     raw_prediction = None
                     chunk_metadata = None
+                    observation_ref = None
                     if source is _ControlSource.HUMAN:
                         human_command = self._tailrl_session.read_human_command(raw_obs)
+                        observation_ref = self._write_human_observation_artifact(raw_obs)
                         action_arr = np.asarray(human_command.action, dtype=np.float32)
+                        if action_arr.shape != (14,):
+                            raise ValueError(
+                                f"HUMAN controller command must have shape (14,), got {action_arr.shape}"
+                            )
                         action_conversion = dict(
                             human_command.conversion
                             or {
@@ -1565,9 +1817,17 @@ class EvalRunner:
                             cancel_check=lambda: self._stop_evt.is_set() or not self._running.is_set(),
                         )
                         if reset_broker and self._broker is not None:
+                            if self._tailrl_session is not None:
+                                self._tailrl_session.cancel_active_policy_decision(
+                                    reason="mode_handler_requested_replan"
+                                )
                             self._broker.reset()
                         if self._replan_evt.is_set() and self._broker is not None:
                             self._replan_evt.clear()
+                            if self._tailrl_session is not None:
+                                self._tailrl_session.cancel_active_policy_decision(
+                                    reason="operator_requested_replan"
+                                )
                             self._broker.reset()
                         if self._stop_evt.is_set():
                             break
@@ -1575,9 +1835,20 @@ class EvalRunner:
                             continue
 
                         action = self._broker.infer(raw_obs)
+                        failed_chunk_metadata = action.get("action_chunk_broker")
                         raw_prediction = np.asarray(action["actions"]).copy()
                         action_arr = np.asarray(raw_prediction, dtype=np.float32)
-                        chunk_metadata = action.get("action_chunk_broker")
+                        if self._tailrl_session is not None:
+                            if action_arr.shape != (14,):
+                                raise TailRLCollectionProtocolError(
+                                    f"TailRL executable action must have shape (14,), got {action_arr.shape}"
+                                )
+                            chunk_metadata, observation_ref = _accept_tailrl_policy_action(
+                                self._tailrl_session,
+                                action,
+                            )
+                        else:
+                            chunk_metadata = action.get("action_chunk_broker")
                         action_conversion = {
                             "name": "numpy_float32",
                             "input_dtype": str(raw_prediction.dtype),
@@ -1599,7 +1870,6 @@ class EvalRunner:
                     with self._env_lock:
                         self._env.step(action_arr)
                     if self._tailrl_session is not None:
-                        audit_metadata = self._tailrl_step_metadata(raw_obs, chunk_metadata)
                         self._tailrl_session.record_step(
                             observation_timestamp=observation_timestamp,
                             command_timestamp=command_timestamp,
@@ -1607,17 +1877,57 @@ class EvalRunner:
                             raw_prediction=raw_prediction,
                             executed_command=action_arr,
                             action_conversion=action_conversion,
-                            chunk_metadata=audit_metadata,
+                            chunk_metadata=chunk_metadata,
+                            observation_ref=observation_ref,
                         )
                     self._step_count += 1
                     self._on_event("step", {"step": self._step_count})
                     if source is _ControlSource.POLICY:
                         self._log_step_model_input(self._step_count)
+                    if (
+                        self._tailrl_session is not None
+                        and self._step_count >= self._cfg.max_steps
+                        and self._tailrl_session.snapshot().attempt_active
+                    ):
+                        self._tailrl_session.end_attempt(_EndReason.TIMEOUT)
+                        self._running.clear()
+                        self._emit_tailrl_status(
+                            "Maximum step count reached; attempt ended as timeout."
+                        )
                 except _broker.StalePolicyResultError:
                     logger.info("Discarded a cancelled in-flight policy result")
                     continue
+                except TailRLCollectionProtocolError as e:
+                    logger.exception("TailRL policy protocol rejected the command")
+                    if self._tailrl_session is not None:
+                        self._tailrl_session.record_policy_protocol_failure(
+                            str(e),
+                            chunk_metadata=failed_chunk_metadata,
+                        )
+                        self._tailrl_session.cancel_active_policy_decision(
+                            reason="policy_protocol_failure"
+                        )
+                    if self._broker is not None:
+                        self._broker.cancel_pending()
+                    self._running.clear()
+                    self._on_event(
+                        "error",
+                        {"msg": f"TailRL fail-closed before robot command: {e}"},
+                    )
+                    continue
                 except Exception as e:                       # noqa: BLE001
                     logger.exception("Inference / step failed")
+                    if self._tailrl_session is not None:
+                        self._tailrl_session.record_collection_failure(
+                            str(e),
+                            stage="control_loop",
+                        )
+                        self._tailrl_session.cancel_active_policy_decision(
+                            reason="collection_runtime_failure"
+                        )
+                        if self._broker is not None:
+                            self._broker.cancel_pending()
+                        self._running.clear()
                     self._on_event("error", {"msg": f"Step failed: {e}"})
                     time.sleep(0.5)
                     continue

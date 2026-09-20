@@ -45,6 +45,15 @@ def _session(tmp_path, controller, clock):
         broker=broker,
         controller=controller,
         logger=JsonlCollectionLogger(tmp_path / "collection.jsonl"),
+        round_id="round-1",
+        policy_version="policy-1",
+        protocol_metadata={
+            "tailrl_backend": "flow_sde",
+            "policy_version": "policy-1",
+            "preprocessing_version": "pre-v1",
+            "action_normalization_id": "norm-v1",
+            "sampler_version": "sampler-v1",
+        },
         clock=clock,
         wall_clock=lambda: 100.0,
         debounce_seconds=0.0,
@@ -56,25 +65,83 @@ def _records(tmp_path):
     return [json.loads(line) for line in (tmp_path / "collection.jsonl").read_text().splitlines()]
 
 
+def _observation_ref(*, human: bool = False) -> dict[str, object]:
+    return {
+        "codec_version": "tailrl_observation_npz_v1",
+        "kind": "human_control_round-1_episode-0000" if human else "policy_inference",
+        "npz_path": "observation.npz",
+        "npz_sha256": "a" * 64,
+        "manifest_path": "observation.manifest.json",
+        "manifest_sha256": "b" * 64,
+        "inference_index": 0,
+    }
+
+
+def _tailrl_decision(decision_id: str = "decision-1") -> dict[str, object]:
+    return {
+        "decision_id": decision_id,
+        "policy_version": "policy-1",
+        "backend": "flow_sde",
+        "preprocessing_version": "pre-v1",
+        "action_normalization_id": "norm-v1",
+        "sampler_version": "sampler-v1",
+        "flow_sde_trace": {"trace": "test"},
+        "network_action_shape": [50, 32],
+        "maximum_executed_action_shape": [25, 14],
+    }
+
+
 def test_attempt_requires_explicit_named_reset_confirmation(tmp_path):
     clock = _Clock()
     session, _ = _session(tmp_path, MockControllerAdapter(clock=clock), clock)
 
     with pytest.raises(ValueError, match="reset configuration"):
-        session.start_attempt("fixture-a", reset_confirmed=False)
+        session.start_attempt("group-a", "fixture-a", reset_confirmed=False)
     with pytest.raises(ValueError, match="non-empty"):
-        session.start_attempt("", reset_confirmed=True)
+        session.start_attempt("group-b", "", reset_confirmed=True)
 
-    assert session.start_attempt("fixture-a", reset_confirmed=True, confirmed_by="operator") == 1
+    assert session.start_attempt(
+        "group-a", "fixture-a", reset_confirmed=True, confirmed_by="operator"
+    ) == 1
     snapshot = session.snapshot()
     assert snapshot.state is ControlState.POLICY
     assert snapshot.attempt_active
 
 
+def test_session_snapshot_and_open_record_use_configured_round_limits(tmp_path):
+    clock = _Clock()
+    session = TailRLCollectionSession(
+        broker=_Broker(),
+        controller=MockControllerAdapter(clock=clock),
+        logger=JsonlCollectionLogger(tmp_path / "collection.jsonl"),
+        round_id="round-small",
+        policy_version="policy-1",
+        protocol_metadata={
+            "tailrl_backend": "flow_sde",
+            "policy_version": "policy-1",
+            "preprocessing_version": "pre-v1",
+            "action_normalization_id": "norm-v1",
+            "sampler_version": "sampler-v1",
+        },
+        group_size=2,
+        groups_per_round=2,
+        clock=clock,
+        wall_clock=lambda: 100.0,
+    )
+    snapshot = session.snapshot()
+    assert snapshot.group_size == 2
+    assert snapshot.groups_per_round == 2
+    session.close()
+    opened = next(record for record in _records(tmp_path) if record["record_type"] == "collection_opened")
+    assert opened["group_size"] == 2
+    assert opened["groups_per_round"] == 2
+    assert opened["scoring_version"] == "staged_terminal_v1"
+
+
 def test_unavailable_controller_never_turns_request_into_human(tmp_path):
     clock = _Clock()
     session, broker = _session(tmp_path, UnavailableControllerAdapter("leader missing"), clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
 
     with pytest.raises(ControllerUnavailableError, match="leader missing"):
         session.request_takeover(timestamp=clock.advance())
@@ -89,7 +156,7 @@ def test_handover_is_not_effective_until_controller_ack_and_cancels_chunks(tmp_p
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)
     session, broker = _session(tmp_path, controller, clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
 
     request = session.request_takeover(timestamp=clock.advance())
     assert session.snapshot().state is ControlState.TRANSITION
@@ -127,7 +194,13 @@ def test_handover_is_not_effective_until_controller_ack_and_cancels_chunks(tmp_p
 def test_control_step_logs_raw_and_executed_actions_with_provenance(tmp_path):
     clock = _Clock()
     session, _ = _session(tmp_path, MockControllerAdapter(clock=clock), clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+
+    session.record_policy_decision(
+        _tailrl_decision(),
+        observation_ref=_observation_ref(),
+        chunk_metadata={"chunk_id": 7, "chunk_index": 0, "generation": 2},
+    )
 
     raw = np.array([1.0, 2.0, 3.0], dtype=np.float32)
     executed = np.array([1.0, 2.1, 3.0], dtype=np.float32)
@@ -138,7 +211,13 @@ def test_control_step_logs_raw_and_executed_actions_with_provenance(tmp_path):
         raw_prediction=raw,
         executed_command=executed,
         action_conversion={"name": "joint_clip", "limit": 2.1},
-        chunk_metadata={"chunk_id": 7, "chunk_index": 3, "generation": 2},
+        chunk_metadata={
+            "decision_id": "decision-1",
+            "chunk_id": 7,
+            "chunk_index": 0,
+            "generation": 2,
+        },
+        observation_ref=_observation_ref(),
     )
     session.close()
 
@@ -147,7 +226,16 @@ def test_control_step_logs_raw_and_executed_actions_with_provenance(tmp_path):
     assert step["raw_prediction"] == pytest.approx([1.0, 2.0, 3.0])
     assert step["executed_command"] == pytest.approx([1.0, 2.1, 3.0])
     assert step["action_conversion"] == {"limit": 2.1, "name": "joint_clip"}
-    assert step["chunk_metadata"] == {"chunk_id": 7, "chunk_index": 3, "generation": 2}
+    assert step["chunk_metadata"] == {
+        "decision_id": "decision-1",
+        "chunk_id": 7,
+        "chunk_index": 0,
+        "generation": 2,
+    }
+    assert step["ever_intervened"] is False
+    assert step["round_id"] == "round-1"
+    assert step["policy_version"] == "policy-1"
+    assert step["group_id"] == "group-a"
     assert step["observation_timestamp"] < step["command_timestamp"]
 
 
@@ -158,7 +246,7 @@ def test_control_step_logs_raw_and_executed_actions_with_provenance(tmp_path):
 def test_all_six_staged_terminal_levels_can_be_added_after_end(tmp_path, progress, score):
     clock = _Clock()
     session, _ = _session(tmp_path, MockControllerAdapter(clock=clock), clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
     reason = EndReason.SUCCESS if progress is StagedProgress.RELEASED_AND_STABLE else EndReason.FAILURE
 
     attempt = session.end_attempt(reason, timestamp=clock.advance())
@@ -178,7 +266,7 @@ def test_all_six_staged_terminal_levels_can_be_added_after_end(tmp_path, progres
 def test_terminal_reason_and_staged_success_must_agree(tmp_path):
     clock = _Clock()
     session, _ = _session(tmp_path, MockControllerAdapter(clock=clock), clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
     session.end_attempt(EndReason.TIMEOUT, timestamp=clock.advance())
 
     with pytest.raises(ValueError, match="SUCCESS requires"):
@@ -189,7 +277,7 @@ def test_mock_human_command_is_only_read_after_ack(tmp_path):
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)
     session, _ = _session(tmp_path, controller, clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
     controller.queue_human_command([0.1, 0.2], command_timestamp=clock.advance())
 
     with pytest.raises(RuntimeError, match="only valid"):
@@ -209,7 +297,7 @@ def test_first_takeover_score_is_not_overwritten_by_later_assisted_success(tmp_p
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)
     session, _ = _session(tmp_path, controller, clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
 
     session.request_takeover(timestamp=clock.advance())
     controller.acknowledge_next(
@@ -238,8 +326,11 @@ def test_first_takeover_score_is_not_overwritten_by_later_assisted_success(tmp_p
     )
     assert replacement.reward == 0.6
     assert replacement.physical_end_reason is EndReason.SUCCESS
-    with pytest.raises(ValueError, match="cannot be labelled autonomous success"):
-        session.annotate_terminal(StagedProgress.RELEASED_AND_STABLE, timestamp=clock.advance())
+    completed_at_takeover = session.annotate_terminal(
+        StagedProgress.RELEASED_AND_STABLE,
+        timestamp=clock.advance(),
+    )
+    assert completed_at_takeover.reward == 1.0
 
     session.close()
     ended = next(record for record in _records(tmp_path) if record["record_type"] == "attempt_ended")
@@ -248,11 +339,41 @@ def test_first_takeover_score_is_not_overwritten_by_later_assisted_success(tmp_p
     assert ended["autonomous_boundary"]["reason"] == "first_human"
 
 
+def test_first_human_boundary_may_be_scored_as_already_released_and_stable(tmp_path):
+    clock = _Clock()
+    controller = MockControllerAdapter(clock=clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    session.request_takeover(timestamp=clock.advance())
+    controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+    session.poll_controller()
+
+    annotation = session.annotate_terminal(
+        StagedProgress.RELEASED_AND_STABLE,
+        timestamp=clock.advance(),
+    )
+    assert annotation.reward == 1.0
+    session.end_attempt(EndReason.SUCCESS, timestamp=clock.advance())
+    session.close()
+
+    records = _records(tmp_path)
+    annotation_record = next(
+        record for record in records if record["record_type"] == "terminal_annotation"
+    )
+    ended = next(record for record in records if record["record_type"] == "attempt_ended")
+    assert annotation_record["autonomous_success"] is True
+    assert ended["autonomous_success"] is True
+    assert ended["assisted_success"] is True
+
+
 def test_correction_quality_review_is_explicit_and_auditable(tmp_path):
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)
     session, _ = _session(tmp_path, controller, clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
     request = session.request_takeover(timestamp=clock.advance())
     controller.acknowledge_next(
         effective_at=clock.advance(),
@@ -275,7 +396,7 @@ def test_mismatched_controller_ack_does_not_cancel_policy_chunk(tmp_path):
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)
     session, broker = _session(tmp_path, controller, clock)
-    session.start_attempt("fixture-a", reset_confirmed=True)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
     session.request_takeover(timestamp=clock.advance())
     controller.queue_confirmation(
         ControllerConfirmation(
@@ -289,3 +410,105 @@ def test_mismatched_controller_ack_does_not_cancel_policy_chunk(tmp_path):
     with pytest.raises(ValueError, match="pending request"):
         session.poll_controller()
     assert broker.generation == 0
+
+
+def test_failed_start_reservation_permanently_occupies_member_slot(tmp_path):
+    clock = _Clock()
+    session, _ = _session(tmp_path, MockControllerAdapter(clock=clock), clock)
+
+    with pytest.raises(ValueError, match="explicitly confirmed"):
+        session.start_attempt("group-a", "fixture-a", reset_confirmed=False)
+    assert session.ledger.group_progress("group-a").reserved_members == 1
+    failed_snapshot = session.snapshot()
+    assert failed_snapshot.group_id == "group-a"
+    assert failed_snapshot.group_reserved_members == 1
+    assert failed_snapshot.member_index == 0
+
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    assert session.current_identity.member_index == 1
+    session.close()
+    records = _records(tmp_path)
+    failed = next(record for record in records if record["record_type"] == "attempt_start_failed")
+    started = next(record for record in records if record["record_type"] == "attempt_started")
+    assert failed["member_index"] == 0
+    assert started["member_index"] == 1
+
+
+def test_ever_intervened_persists_after_policy_return_and_resets_next_attempt(tmp_path):
+    clock = _Clock()
+    controller = MockControllerAdapter(clock=clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+
+    session.request_takeover(timestamp=clock.advance())
+    controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+    session.poll_controller()
+    session.record_step(
+        observation_timestamp=clock.advance(),
+        command_timestamp=clock.advance(),
+        source=ControlSource.HUMAN,
+        raw_prediction=None,
+        executed_command=np.zeros(14),
+        action_conversion={"name": "human"},
+        chunk_metadata=None,
+        observation_ref=_observation_ref(human=True),
+    )
+
+    session.request_policy_return(timestamp=clock.advance())
+    controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+    session.poll_controller()
+    session.accept_policy_observation(clock.advance())
+    session.record_policy_decision(
+        _tailrl_decision("decision-returned"),
+        observation_ref=_observation_ref(),
+        chunk_metadata={"chunk_id": 8, "chunk_index": 0, "generation": 2},
+    )
+    session.record_step(
+        observation_timestamp=clock.advance(),
+        command_timestamp=clock.advance(),
+        source=ControlSource.POLICY,
+        raw_prediction=np.zeros(14),
+        executed_command=np.zeros(14),
+        action_conversion={"name": "policy"},
+        chunk_metadata={
+            "decision_id": "decision-returned",
+            "chunk_id": 8,
+            "chunk_index": 0,
+            "generation": 2,
+        },
+        observation_ref=_observation_ref(),
+    )
+    session.end_attempt(EndReason.SUCCESS, timestamp=clock.advance())
+    session.annotate_terminal(StagedProgress.PARTIALLY_INSERTED, timestamp=clock.advance())
+
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    session.record_policy_decision(
+        _tailrl_decision("decision-next"),
+        observation_ref=_observation_ref(),
+        chunk_metadata={"chunk_id": 9, "chunk_index": 0, "generation": 3},
+    )
+    session.record_step(
+        observation_timestamp=clock.advance(),
+        command_timestamp=clock.advance(),
+        source=ControlSource.POLICY,
+        raw_prediction=np.zeros(14),
+        executed_command=np.zeros(14),
+        action_conversion={"name": "policy"},
+        chunk_metadata={
+            "decision_id": "decision-next",
+            "chunk_id": 9,
+            "chunk_index": 0,
+            "generation": 3,
+        },
+        observation_ref=_observation_ref(),
+    )
+    session.close()
+
+    steps = [record for record in _records(tmp_path) if record["record_type"] == "control_step"]
+    assert [step["ever_intervened"] for step in steps] == [True, True, False]

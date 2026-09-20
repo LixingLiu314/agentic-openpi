@@ -24,6 +24,10 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from openpi.training.tailrl.collection_ledger import TAILRL_GROUP_SIZE
+from openpi.training.tailrl.collection_ledger import TAILRL_GROUPS_PER_ROUND
+from openpi.training.tailrl.collection_ledger import AttemptIdentity
+from openpi.training.tailrl.collection_ledger import RoundCollectionLedger
 from openpi.training.tailrl.intervention import AutonomousBoundary
 from openpi.training.tailrl.intervention import AutonomousBoundaryReason
 from openpi.training.tailrl.intervention import ControlState
@@ -280,6 +284,28 @@ class CollectionSnapshot:
     controller_available: bool
     controller_status: str
     terminal_annotation_pending: bool
+    round_id: str
+    policy_version: str
+    groups_used: int
+    groups_per_round: int
+    group_id: str | None
+    group_reserved_members: int
+    group_size: int
+    episode_id: str | None
+    initial_config_id: str | None
+    member_index: int | None
+
+
+@dataclass
+class _PolicyDecisionState:
+    decision_id: str
+    policy_version: str
+    chunk_id: int
+    generation: int
+    maximum_executed_steps: int
+    observation_ref: dict[str, Any]
+    executed_prefix_length: int = 0
+    closed: bool = False
 
 
 class TailRLCollectionSession:
@@ -291,6 +317,11 @@ class TailRLCollectionSession:
         broker: ChunkCanceller,
         controller: ControllerAdapter,
         logger: JsonlCollectionLogger,
+        round_id: str,
+        policy_version: str,
+        protocol_metadata: Mapping[str, str],
+        group_size: int = TAILRL_GROUP_SIZE,
+        groups_per_round: int = TAILRL_GROUPS_PER_ROUND,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         debounce_seconds: float = 0.25,
@@ -298,28 +329,92 @@ class TailRLCollectionSession:
         self._broker = broker
         self._controller = controller
         self._logger = logger
+        self._ledger = RoundCollectionLedger(
+            round_id=round_id,
+            policy_version=policy_version,
+            group_size=group_size,
+            groups_per_round=groups_per_round,
+        )
+        self._protocol_metadata: dict[str, str] = {
+            "tailrl_backend": "flow_sde",
+            "policy_version": self._ledger.policy_version,
+        }
+        for key in (
+            "tailrl_backend",
+            "policy_version",
+            "preprocessing_version",
+            "action_normalization_id",
+            "sampler_version",
+        ):
+            value = protocol_metadata.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"protocol_metadata {key} must be a non-empty string")
+            self._protocol_metadata[key] = value.strip()
+        if self._protocol_metadata["tailrl_backend"] != "flow_sde":
+            raise ValueError("TailRL collection protocol backend must be flow_sde")
+        if self._protocol_metadata["policy_version"] != self._ledger.policy_version:
+            raise ValueError("protocol metadata policy_version differs from the round ledger")
         self._clock = clock
         self._wall_clock = wall_clock
         self._machine = InterventionStateMachine(clock=clock, debounce_seconds=debounce_seconds)
         self._lock = threading.RLock()
         self._reset_config_by_attempt: dict[int, str] = {}
+        self._identity_by_attempt: dict[int, AttemptIdentity] = {}
+        self._current_identity: AttemptIdentity | None = None
+        self._last_reserved_identity: AttemptIdentity | None = None
+        self._pending_reservation: AttemptIdentity | None = None
         self._end_reason_by_attempt: dict[int, EndReason] = {}
         self._autonomous_boundary_by_attempt: dict[int, AutonomousBoundary] = {}
         self._annotations: dict[int, TerminalAnnotation] = {}
+        self._unscorable_attempts: set[int] = set()
         self._policy_observation_not_before: float | None = None
+        self._policy_decisions: dict[str, _PolicyDecisionState] = {}
+        self._active_decision_id: str | None = None
         self._closed = False
         self._logger.start()
-        self._logger.emit(
+        self._emit(
             "collection_opened",
             monotonic_timestamp=self._clock(),
             wall_timestamp=self._wall_clock(),
             controller_available=self._controller.available,
             controller_status=self._controller.status,
+            tailrl_protocol=self._protocol_metadata,
+            group_size=self._ledger.group_size,
+            groups_per_round=self._ledger.groups_per_round,
+            scoring_version=STAGED_TERMINAL_V1,
         )
+
+    def _emit(
+        self,
+        record_type: str,
+        *,
+        identity: AttemptIdentity | None = None,
+        **payload: Any,
+    ) -> None:
+        selected = self._current_identity if identity is None else identity
+        context: dict[str, Any] = {
+            "round_id": self._ledger.round_id,
+            "policy_version": self._ledger.policy_version,
+            "group_id": None,
+            "episode_id": None,
+            "initial_config_id": None,
+            "member_index": None,
+        }
+        if selected is not None:
+            context.update(selected.log_context())
+        self._logger.emit(record_type, **context, **payload)
 
     @property
     def controller(self) -> ControllerAdapter:
         return self._controller
+
+    @property
+    def ledger(self) -> RoundCollectionLedger:
+        return self._ledger
+
+    @property
+    def current_identity(self) -> AttemptIdentity | None:
+        return self._current_identity
 
     @property
     def state_machine(self) -> InterventionStateMachine:
@@ -329,6 +424,12 @@ class TailRLCollectionSession:
         with self._lock:
             pending = self._machine.pending_request
             attempt = self._machine.attempt_number
+            identity = (
+                self._current_identity
+                if self._machine.attempt_active
+                else self._pending_reservation or self._last_reserved_identity or self._current_identity
+            )
+            progress = None if identity is None else self._ledger.group_progress(identity.group_id)
             return CollectionSnapshot(
                 enabled=True,
                 state=self._machine.state,
@@ -339,45 +440,148 @@ class TailRLCollectionSession:
                 controller_available=self._controller.available,
                 controller_status=self._controller.status,
                 terminal_annotation_pending=(
-                    attempt in self._autonomous_boundary_by_attempt and attempt not in self._annotations
+                    attempt in self._autonomous_boundary_by_attempt
+                    and attempt not in self._annotations
+                    and attempt not in self._unscorable_attempts
                 ),
+                round_id=self._ledger.round_id,
+                policy_version=self._ledger.policy_version,
+                groups_used=self._ledger.groups_used,
+                groups_per_round=self._ledger.groups_per_round,
+                group_id=None if identity is None else identity.group_id,
+                group_reserved_members=0 if progress is None else progress.reserved_members,
+                group_size=self._ledger.group_size,
+                episode_id=None if identity is None else identity.episode_id,
+                initial_config_id=None if identity is None else identity.initial_config_id,
+                member_index=None if identity is None else identity.member_index,
             )
 
     def start_attempt(
         self,
-        reset_config_id: str,
+        group_id: str,
+        initial_config_id: str,
+        *,
+        reset_confirmed: bool,
+        initial_config_metadata: Mapping[str, Any] | None = None,
+        confirmed_by: str | None = None,
+        timestamp: float | None = None,
+    ) -> int:
+        """Reserve a group member, then start after the named reset is confirmed."""
+
+        identity = self.reserve_attempt(
+            group_id=group_id,
+            initial_config_id=initial_config_id,
+            initial_config_metadata=initial_config_metadata,
+        )
+        return self.begin_reserved_attempt(
+            identity,
+            reset_confirmed=reset_confirmed,
+            confirmed_by=confirmed_by,
+            timestamp=timestamp,
+        )
+
+    def reserve_attempt(
+        self,
+        *,
+        group_id: str,
+        initial_config_id: str,
+        initial_config_metadata: Mapping[str, Any] | None = None,
+    ) -> AttemptIdentity:
+        """Occupy a group slot before reset/I/O so failures cannot be retried for free."""
+
+        with self._lock:
+            if self._machine.attempt_active:
+                raise RuntimeError("cannot reserve a new member while an attempt is active")
+            if self._pending_reservation is not None:
+                raise RuntimeError("an attempt reservation is already pending")
+            previous_attempt = self._machine.attempt_number
+            if (
+                previous_attempt in self._autonomous_boundary_by_attempt
+                and previous_attempt not in self._annotations
+                and previous_attempt not in self._unscorable_attempts
+            ):
+                raise RuntimeError("score the sealed autonomous boundary before reserving a new attempt")
+            identity = self._ledger.reserve(
+                group_id=group_id,
+                initial_config_id=initial_config_id,
+                initial_config_metadata=initial_config_metadata,
+            )
+            self._last_reserved_identity = identity
+            self._pending_reservation = identity
+            self._emit(
+                "attempt_reserved",
+                identity=identity,
+                initial_config_metadata=identity.initial_config_metadata,
+                groups_used=self._ledger.groups_used,
+                group_reserved_members=self._ledger.group_progress(identity.group_id).reserved_members,
+                wall_timestamp=self._wall_clock(),
+            )
+            return identity
+
+    def fail_reserved_attempt(self, identity: AttemptIdentity, *, error: str) -> None:
+        """Release only the pending handle; its ledger slot remains permanently occupied."""
+
+        with self._lock:
+            if self._pending_reservation != identity:
+                raise ValueError("attempt identity is not the pending reservation")
+            self._pending_reservation = None
+            self._emit(
+                "attempt_start_failed",
+                identity=identity,
+                error=str(error),
+                wall_timestamp=self._wall_clock(),
+            )
+
+    def begin_reserved_attempt(
+        self,
+        identity: AttemptIdentity,
         *,
         reset_confirmed: bool,
         confirmed_by: str | None = None,
         timestamp: float | None = None,
     ) -> int:
-        """Start only after the operator confirms the named physical reset."""
+        """Activate a previously occupied slot after physical reset succeeds."""
 
-        if not isinstance(reset_config_id, str) or not reset_config_id.strip():
-            raise ValueError("reset_config_id must be a non-empty string")
-        if reset_confirmed is not True:
-            raise ValueError("the reset configuration must be explicitly confirmed")
         when = self._clock() if timestamp is None else timestamp
         with self._lock:
-            if self._machine.state is ControlState.STOPPED:
-                request = self._machine.request_state(
-                    ControlState.RESET,
-                    timestamp=when,
-                    reason="physical_reset_confirmed",
+            if self._pending_reservation != identity:
+                raise ValueError("attempt identity is not the pending reservation")
+            try:
+                if reset_confirmed is not True:
+                    raise ValueError("the reset configuration must be explicitly confirmed")
+                if self._machine.state is ControlState.STOPPED:
+                    request = self._machine.request_state(
+                        ControlState.RESET,
+                        timestamp=when,
+                        reason="physical_reset_confirmed",
+                    )
+                    self._machine.confirm_state_change(
+                        request.request_id,
+                        effective_at=when,
+                        effective_command_seq=self._machine.next_command_id,
+                    )
+                generation = self._machine.start_attempt(timestamp=when)
+            except Exception as exc:
+                self._pending_reservation = None
+                self._emit(
+                    "attempt_start_failed",
+                    identity=identity,
+                    error=str(exc),
+                    monotonic_timestamp=when,
+                    wall_timestamp=self._wall_clock(),
                 )
-                self._machine.confirm_state_change(
-                    request.request_id,
-                    effective_at=when,
-                    effective_command_seq=self._machine.next_command_id,
-                )
-            generation = self._machine.start_attempt(timestamp=when)
+                raise
+            self._pending_reservation = None
+            self._current_identity = identity
             self._policy_observation_not_before = when
             attempt = self._machine.attempt_number
-            self._reset_config_by_attempt[attempt] = reset_config_id.strip()
-            self._logger.emit(
+            self._identity_by_attempt[attempt] = identity
+            self._reset_config_by_attempt[attempt] = identity.initial_config_id
+            self._emit(
                 "attempt_started",
                 attempt_number=attempt,
-                reset_config_id=reset_config_id.strip(),
+                reset_config_id=identity.initial_config_id,
+                initial_config_metadata=identity.initial_config_metadata,
                 reset_confirmed=True,
                 reset_confirmed_by=confirmed_by,
                 monotonic_timestamp=when,
@@ -413,7 +617,7 @@ class TailRLCollectionSession:
                 self._controller.request_state_change(request)
             except Exception as exc:
                 self._machine.cancel_state_change()
-                self._logger.emit(
+                self._emit(
                     "control_request_rejected",
                     request=request,
                     error=str(exc),
@@ -421,7 +625,7 @@ class TailRLCollectionSession:
                     wall_timestamp=self._wall_clock(),
                 )
                 raise
-            self._logger.emit(
+            self._emit(
                 "control_requested",
                 request=request,
                 monotonic_timestamp=when,
@@ -446,11 +650,15 @@ class TailRLCollectionSession:
                 )
             if confirmation.request_id != pending.request_id:
                 raise ValueError(
-                    f"controller confirmed request {confirmation.request_id}, but pending request is {pending.request_id}"
+                    f"controller confirmed request {confirmation.request_id}, "
+                    f"but pending request is {pending.request_id}"
                 )
             # Both directions invalidate the old chunk.  On return to POLICY,
             # InterventionStateMachine additionally enforces a post-boundary
             # observation timestamp before a new inference can be installed.
+            self._close_active_policy_decision(
+                reason=f"control_effective:{confirmation.target_state.value}"
+            )
             generation = self._broker.cancel_pending()
             change = self._machine.confirm_state_change(
                 confirmation.request_id,
@@ -462,7 +670,7 @@ class TailRLCollectionSession:
             elif confirmation.target_state is ControlState.HUMAN:
                 self._policy_observation_not_before = None
                 self._seal_autonomous_boundary_if_needed()
-            self._logger.emit(
+            self._emit(
                 "control_effective",
                 change=change,
                 broker_generation=generation,
@@ -479,7 +687,7 @@ class TailRLCollectionSession:
         if attempt in self._autonomous_boundary_by_attempt:
             return
         self._autonomous_boundary_by_attempt[attempt] = boundary
-        self._logger.emit(
+        self._emit(
             "autonomous_boundary_sealed",
             attempt_number=attempt,
             boundary=boundary,
@@ -503,7 +711,7 @@ class TailRLCollectionSession:
                 raise ValueError("policy observation predates the latest POLICY boundary; acquire a fresh observation")
             if boundary is not None:
                 self._policy_observation_not_before = None
-                self._logger.emit(
+                self._emit(
                     "fresh_policy_observation",
                     attempt_number=self._machine.attempt_number,
                     observation_timestamp=timestamp,
@@ -528,6 +736,211 @@ class TailRLCollectionSession:
                 raise RuntimeError("human commands are only valid while HUMAN control is effective")
         return self._controller.read_human_command(observation)
 
+    def _validate_tailrl_response(self, tailrl: Mapping[str, Any]) -> tuple[str, int]:
+        if not isinstance(tailrl, Mapping):
+            raise TypeError("policy response tailrl metadata must be a mapping")
+        for key in ("decision_id", "policy_version", "backend", "flow_sde_trace"):
+            if key not in tailrl:
+                raise ValueError(f"policy response tailrl metadata is missing {key!r}")
+        decision_id = tailrl["decision_id"]
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            raise ValueError("tailrl decision_id must be a non-empty string")
+        if tailrl["policy_version"] != self._ledger.policy_version:
+            raise ValueError(
+                f"policy response version {tailrl['policy_version']!r} does not match "
+                f"locked round policy {self._ledger.policy_version!r}"
+            )
+        if tailrl["backend"] != "flow_sde":
+            raise ValueError("TailRL collection requires backend='flow_sde'")
+        response_to_protocol = {
+            "backend": "tailrl_backend",
+            "policy_version": "policy_version",
+            "preprocessing_version": "preprocessing_version",
+            "action_normalization_id": "action_normalization_id",
+            "sampler_version": "sampler_version",
+        }
+        for response_key, protocol_key in response_to_protocol.items():
+            expected = self._protocol_metadata.get(protocol_key)
+            if expected is None:
+                continue
+            if tailrl.get(response_key) != expected:
+                raise ValueError(
+                    f"tailrl response {response_key} {tailrl.get(response_key)!r} does not match "
+                    f"locked server metadata {expected!r}"
+                )
+        if not isinstance(tailrl["flow_sde_trace"], Mapping):
+            raise TypeError("tailrl flow_sde_trace must be a mapping")
+        maximum_shape = tailrl.get("maximum_executed_action_shape")
+        if (
+            not isinstance(maximum_shape, list | tuple)
+            or len(maximum_shape) != 2
+            or isinstance(maximum_shape[0], bool)
+            or not isinstance(maximum_shape[0], int)
+            or not 1 <= maximum_shape[0] <= 25
+            or isinstance(maximum_shape[1], bool)
+            or not isinstance(maximum_shape[1], int)
+            or maximum_shape[1] != 14
+        ):
+            raise ValueError("tailrl maximum_executed_action_shape must be [horizon<=25, 14]")
+        if tailrl.get("network_action_shape") != [50, 32]:
+            raise ValueError("tailrl network_action_shape must be [50, 32]")
+        return decision_id.strip(), maximum_shape[0]
+
+    @staticmethod
+    def _broker_coordinates(chunk_metadata: Mapping[str, Any]) -> tuple[int, int, int]:
+        if not isinstance(chunk_metadata, Mapping):
+            raise TypeError("action_chunk_broker metadata must be a mapping")
+        values = []
+        for key in ("chunk_id", "chunk_index", "generation"):
+            value = chunk_metadata.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"action_chunk_broker {key} must be a non-negative integer")
+            values.append(value)
+        return values[0], values[1], values[2]
+
+    def record_policy_decision(
+        self,
+        tailrl: Mapping[str, Any],
+        *,
+        observation_ref: Mapping[str, Any],
+        chunk_metadata: Mapping[str, Any],
+    ) -> str:
+        """Persist one full Flow-SDE trace for chunk index zero only."""
+
+        with self._lock:
+            if self.actual_control_source() is not ControlSource.POLICY:
+                raise RuntimeError("policy decisions require effective POLICY control")
+            decision_id, maximum_steps = self._validate_tailrl_response(tailrl)
+            chunk_id, chunk_index, generation = self._broker_coordinates(chunk_metadata)
+            if chunk_index != 0:
+                raise ValueError("a policy_decision event can only be recorded for chunk_index=0")
+            if not isinstance(observation_ref, Mapping):
+                raise TypeError("policy_decision requires a lossless observation reference")
+            for key in (
+                "codec_version",
+                "kind",
+                "inference_index",
+                "npz_path",
+                "npz_sha256",
+                "manifest_path",
+                "manifest_sha256",
+            ):
+                if key not in observation_ref:
+                    raise ValueError(f"lossless observation reference is missing {key!r}")
+            if observation_ref.get("kind") != "policy_inference":
+                raise ValueError("policy_decision requires a policy_inference observation artifact")
+            if decision_id in self._policy_decisions:
+                raise ValueError(f"duplicate policy decision_id {decision_id!r}")
+            if self._active_decision_id is not None:
+                self._close_active_policy_decision(reason="superseded_by_new_decision")
+            state = _PolicyDecisionState(
+                decision_id=decision_id,
+                policy_version=self._ledger.policy_version,
+                chunk_id=chunk_id,
+                generation=generation,
+                maximum_executed_steps=maximum_steps,
+                observation_ref=dict(observation_ref),
+            )
+            self._policy_decisions[decision_id] = state
+            self._active_decision_id = decision_id
+            self._emit(
+                "policy_decision",
+                decision_id=decision_id,
+                tailrl=dict(tailrl),
+                observation_ref=dict(observation_ref),
+                policy_chunk_id=chunk_id,
+                policy_chunk_generation=generation,
+                maximum_executed_steps=maximum_steps,
+                wall_timestamp=self._wall_clock(),
+            )
+            return decision_id
+
+    def validate_policy_step(
+        self,
+        tailrl: Mapping[str, Any],
+        *,
+        chunk_metadata: Mapping[str, Any],
+        observation_ref: Mapping[str, Any],
+    ) -> str:
+        """Validate repeated lightweight chunk metadata without re-emitting the trace."""
+
+        with self._lock:
+            decision_id, _ = self._validate_tailrl_response(tailrl)
+            chunk_id, chunk_index, generation = self._broker_coordinates(chunk_metadata)
+            state = self._policy_decisions.get(decision_id)
+            if state is None:
+                raise RuntimeError(f"policy decision {decision_id!r} has no policy_decision event")
+            if state.closed:
+                raise RuntimeError(f"policy decision {decision_id!r} is already closed")
+            if (chunk_id, generation) != (state.chunk_id, state.generation):
+                raise ValueError("policy decision broker chunk identity changed within one decision")
+            if dict(observation_ref) != state.observation_ref:
+                raise ValueError("policy decision observation reference changed within one action chunk")
+            if chunk_index != state.executed_prefix_length:
+                raise ValueError(
+                    f"policy chunk index {chunk_index} is not the next executable prefix index "
+                    f"{state.executed_prefix_length}"
+                )
+            return decision_id
+
+    def cancel_active_policy_decision(self, *, reason: str) -> None:
+        with self._lock:
+            self._close_active_policy_decision(reason=reason)
+
+    def _close_active_policy_decision(self, *, reason: str) -> None:
+        decision_id = self._active_decision_id
+        if decision_id is None:
+            return
+        state = self._policy_decisions[decision_id]
+        if state.closed:
+            self._active_decision_id = None
+            return
+        state.closed = True
+        self._active_decision_id = None
+        self._emit(
+            "policy_decision_cancelled",
+            decision_id=decision_id,
+            reason=reason,
+            executed_prefix_length=state.executed_prefix_length,
+            maximum_executed_steps=state.maximum_executed_steps,
+            fully_cancelled=state.executed_prefix_length == 0,
+            wall_timestamp=self._wall_clock(),
+        )
+
+    def record_policy_protocol_failure(
+        self,
+        error: str,
+        *,
+        chunk_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            active = (
+                None
+                if self._active_decision_id is None
+                else self._policy_decisions[self._active_decision_id]
+            )
+            executed_prefix_length = 0 if active is None else active.executed_prefix_length
+            self._emit(
+                "policy_protocol_failure",
+                error=str(error),
+                chunk_metadata=None if chunk_metadata is None else dict(chunk_metadata),
+                decision_id=None if active is None else active.decision_id,
+                executed_prefix_length=executed_prefix_length,
+                fully_cancelled=executed_prefix_length == 0,
+                wall_timestamp=self._wall_clock(),
+            )
+
+    def record_collection_failure(self, error: str, *, stage: str) -> None:
+        """Record a fail-closed runtime/storage error without mislabelling it as policy output."""
+
+        with self._lock:
+            self._emit(
+                "collection_failure",
+                error=str(error),
+                stage=str(stage),
+                wall_timestamp=self._wall_clock(),
+            )
+
     def record_step(
         self,
         *,
@@ -538,11 +951,56 @@ class TailRLCollectionSession:
         executed_command: Any,
         action_conversion: Mapping[str, Any] | None,
         chunk_metadata: Mapping[str, Any] | None,
+        observation_ref: Mapping[str, Any],
     ) -> None:
         """Persist the raw proposal and the command actually sent to the robot."""
 
         source = ControlSource(source)
         with self._lock:
+            if not isinstance(observation_ref, Mapping):
+                raise TypeError("control_step requires a lossless observation reference")
+            for key in (
+                "codec_version",
+                "kind",
+                "inference_index",
+                "npz_path",
+                "npz_sha256",
+                "manifest_path",
+                "manifest_sha256",
+            ):
+                if key not in observation_ref:
+                    raise ValueError(f"control_step observation reference is missing {key!r}")
+            logged_chunk: dict[str, Any] | None = None
+            decision_state: _PolicyDecisionState | None = None
+            if source is ControlSource.POLICY:
+                if observation_ref.get("kind") != "policy_inference":
+                    raise ValueError("POLICY control_step requires a policy_inference observation artifact")
+                if not isinstance(chunk_metadata, Mapping):
+                    raise ValueError("POLICY control_step requires decision/chunk metadata")
+                decision_id = chunk_metadata.get("decision_id")
+                if not isinstance(decision_id, str) or not decision_id:
+                    raise ValueError("POLICY control_step requires decision_id")
+                chunk_id, chunk_index, generation = self._broker_coordinates(chunk_metadata)
+                decision_state = self._policy_decisions.get(decision_id)
+                if decision_state is None or decision_state.closed:
+                    raise RuntimeError(f"POLICY control_step references unavailable decision {decision_id!r}")
+                if (chunk_id, generation) != (decision_state.chunk_id, decision_state.generation):
+                    raise ValueError("POLICY control_step broker identity does not match policy_decision")
+                if dict(observation_ref) != decision_state.observation_ref:
+                    raise ValueError("POLICY control_step observation reference does not match policy_decision")
+                if chunk_index != decision_state.executed_prefix_length:
+                    raise ValueError("POLICY control_step is not the next action in the executed prefix")
+                logged_chunk = {
+                    "decision_id": decision_id,
+                    "chunk_id": chunk_id,
+                    "chunk_index": chunk_index,
+                    "generation": generation,
+                }
+            else:
+                if not str(observation_ref.get("kind", "")).startswith("human_control_"):
+                    raise ValueError("HUMAN control_step requires a per-step human_control observation artifact")
+                if chunk_metadata is not None:
+                    raise ValueError("non-POLICY control_step cannot reference policy chunk metadata")
             command = self._machine.record_command(
                 observation_timestamp=observation_timestamp,
                 command_timestamp=command_timestamp,
@@ -551,7 +1009,7 @@ class TailRLCollectionSession:
                 policy_raw_action=raw_prediction,
                 action_conversion=action_conversion,
             )
-            self._logger.emit(
+            self._emit(
                 "control_step",
                 attempt_number=command.attempt_number,
                 command_id=command.command_id,
@@ -562,11 +1020,25 @@ class TailRLCollectionSession:
                 raw_prediction=raw_prediction,
                 executed_command=executed_command,
                 action_conversion=action_conversion,
-                chunk_metadata=chunk_metadata,
+                chunk_metadata=logged_chunk,
+                observation_ref=dict(observation_ref),
                 intervention_id=command.intervention_id,
                 correction_valid=command.correction_valid,
                 correction_exclusion_reason=command.correction_exclusion_reason,
+                ever_intervened=self._machine.ever_intervened,
             )
+            if decision_state is not None:
+                decision_state.executed_prefix_length += 1
+                if decision_state.executed_prefix_length >= decision_state.maximum_executed_steps:
+                    decision_state.closed = True
+                    self._active_decision_id = None
+                    self._emit(
+                        "policy_decision_completed",
+                        decision_id=decision_state.decision_id,
+                        executed_prefix_length=decision_state.executed_prefix_length,
+                        maximum_executed_steps=decision_state.maximum_executed_steps,
+                        wall_timestamp=self._wall_clock(),
+                    )
 
     def end_attempt(
         self,
@@ -582,17 +1054,26 @@ class TailRLCollectionSession:
         when = self._clock() if timestamp is None else timestamp
         with self._lock:
             event = self._machine.end_attempt(reason, timestamp=when)
+            self._close_active_policy_decision(reason=f"attempt_ended:{reason.value}")
             self._broker.cancel_pending()
             self._end_reason_by_attempt[event.attempt_number] = reason
             boundary = self._machine.autonomous_boundary
             if boundary is None:  # pragma: no cover - state-machine invariant
                 raise RuntimeError("ending an attempt did not seal an autonomous boundary")
             self._autonomous_boundary_by_attempt.setdefault(event.attempt_number, boundary)
-            self._logger.emit(
+            annotation = self._annotations.get(event.attempt_number)
+            autonomous_success = (
+                boundary.reason is AutonomousBoundaryReason.SUCCESS
+                or (
+                    annotation is not None
+                    and annotation.progress is StagedProgress.RELEASED_AND_STABLE
+                )
+            )
+            self._emit(
                 "attempt_ended",
                 end_event=event,
                 autonomous_boundary=boundary,
-                autonomous_success=(not event.ever_intervened and reason is EndReason.SUCCESS),
+                autonomous_success=autonomous_success,
                 assisted_success=(event.ever_intervened and reason is EndReason.SUCCESS),
                 reset_config_id=self._reset_config_by_attempt[event.attempt_number],
                 annotation_status="pending",
@@ -616,13 +1097,15 @@ class TailRLCollectionSession:
         when = self._clock() if timestamp is None else timestamp
         with self._lock:
             event = self._machine.end_attempt(reason, timestamp=when)
+            self._close_active_policy_decision(reason=f"attempt_aborted:{reason.value}")
             self._broker.cancel_pending()
             self._end_reason_by_attempt[event.attempt_number] = reason
             boundary = self._machine.autonomous_boundary
             if boundary is None:  # pragma: no cover - state-machine invariant
                 raise RuntimeError("aborting an attempt did not seal an autonomous boundary")
             self._autonomous_boundary_by_attempt.setdefault(event.attempt_number, boundary)
-            self._logger.emit(
+            self._unscorable_attempts.add(event.attempt_number)
+            self._emit(
                 "attempt_aborted",
                 end_event=event,
                 reset_config_id=self._reset_config_by_attempt[event.attempt_number],
@@ -659,10 +1142,6 @@ class TailRLCollectionSession:
                 raise ValueError("an unscorable interruption boundary cannot receive a task score")
             is_success = progress is StagedProgress.RELEASED_AND_STABLE
             boundary_is_success = boundary.reason is AutonomousBoundaryReason.SUCCESS
-            if boundary.reason is AutonomousBoundaryReason.FIRST_HUMAN and is_success:
-                raise ValueError(
-                    "a first-HUMAN boundary cannot be labelled autonomous success; end success before takeover"
-                )
             if boundary.reason is not AutonomousBoundaryReason.FIRST_HUMAN and boundary_is_success != is_success:
                 raise ValueError("SUCCESS requires released_and_stable; non-success endings must use an earlier stage")
             annotation = TerminalAnnotation(
@@ -678,10 +1157,12 @@ class TailRLCollectionSession:
             )
             replaced = attempt in self._annotations
             self._annotations[attempt] = annotation
-            self._logger.emit(
+            self._emit(
                 "terminal_annotation",
+                identity=self._identity_by_attempt[attempt],
                 annotation=annotation,
                 replaced=replaced,
+                autonomous_success=is_success,
                 wall_timestamp=self._wall_clock(),
             )
             return annotation
@@ -701,8 +1182,9 @@ class TailRLCollectionSession:
                 valid=valid,
                 exclusion_reason=exclusion_reason,
             )
-            self._logger.emit(
+            self._emit(
                 "correction_reviewed",
+                identity=self._identity_by_attempt[reviewed.attempt_number],
                 intervention=reviewed,
                 wall_timestamp=self._wall_clock(),
             )
@@ -712,7 +1194,8 @@ class TailRLCollectionSession:
             if self._closed:
                 return
             self._closed = True
-            self._logger.emit(
+            self._close_active_policy_decision(reason="collection_closed")
+            self._emit(
                 "collection_closed",
                 monotonic_timestamp=self._clock(),
                 wall_timestamp=self._wall_clock(),
