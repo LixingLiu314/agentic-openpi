@@ -22,6 +22,7 @@ def _write_runtime_metadata(checkpoint: pathlib.Path) -> None:
         json.dumps(
             {
                 "format_version": "tailrl_pi05_runtime_v1",
+                "train_config_name": "pi05_aloha_building_block_baseline",
                 "policy_version": "building-block-tailrl-round-0001",
                 "sampler_config": sampler,
                 "sampling_contract": {
@@ -139,6 +140,15 @@ def test_checkpoint_contract_rejects_conflicting_manual_override(tmp_path: pathl
             serve_tailrl_policy.Args(
                 checkpoint_dir=str(checkpoint),
                 policy_version="wrong-version",
+            ),
+            checkpoint,
+        )
+
+    with pytest.raises(ValueError, match="explicit config=.*disagrees"):
+        serve_tailrl_policy.resolve_inference_contract(
+            serve_tailrl_policy.Args(
+                checkpoint_dir=str(checkpoint),
+                config="pi05_other_robot",
             ),
             checkpoint,
         )

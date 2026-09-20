@@ -59,6 +59,7 @@ class Args:
 class ResolvedInferenceContract:
     """Distribution and preprocessing identity used by one policy server."""
 
+    train_config_name: str
     policy_version: str
     preprocessing_version: str
     action_normalization_id: str
@@ -107,7 +108,13 @@ def _runtime_checkpoint_contract(checkpoint_dir: pathlib.Path) -> dict[str, Any]
         return None
     if format_version != _RUNTIME_FORMAT_VERSION:
         raise ValueError(f"unsupported TailRL checkpoint metadata format {format_version!r}")
-    required = {"policy_version", "sampling_contract", "sampler_config", "experiment_config"}
+    required = {
+        "train_config_name",
+        "policy_version",
+        "sampling_contract",
+        "sampler_config",
+        "experiment_config",
+    }
     missing = required.difference(metadata)
     if missing:
         raise ValueError(f"TailRL checkpoint metadata is missing fields: {sorted(missing)}")
@@ -123,6 +130,7 @@ def _runtime_checkpoint_contract(checkpoint_dir: pathlib.Path) -> dict[str, Any]
     if dict(flow_config) != dict(sampler):
         raise ValueError("TailRL checkpoint sampler_config disagrees with its collected sampling contract")
     contract = {
+        "train_config_name": metadata["train_config_name"],
         "policy_version": metadata["policy_version"],
         "preprocessing_version": sampling.get("preprocessing_version"),
         "action_normalization_id": sampling.get("action_normalization_id"),
@@ -156,6 +164,7 @@ def resolve_inference_contract(args: Args, checkpoint_dir: pathlib.Path) -> Reso
     inherited = _runtime_checkpoint_contract(checkpoint_dir)
     values: Mapping[str, Any] = {} if inherited is None else inherited
     return ResolvedInferenceContract(
+        train_config_name=_resolve_value("config", args.config, values.get("train_config_name"), args.config),
         policy_version=_resolve_value(
             "policy_version", args.policy_version, values.get("policy_version"), _DEFAULT_POLICY_VERSION
         ),
@@ -217,7 +226,7 @@ def create_policy(args: Args) -> _policy.Policy:
         observation_timestamp_key=args.observation_timestamp_key,
     )
     return _policy_config.create_trained_policy(
-        _config.get_config(args.config),
+        _config.get_config(contract.train_config_name),
         checkpoint_dir,
         default_prompt=args.default_prompt,
         pytorch_device=args.pytorch_device,
