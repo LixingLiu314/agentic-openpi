@@ -6,6 +6,42 @@ One window, one task field, one mode dropdown — the backend swaps the right
 pre-processing (subtask label / Doubao trajectory / ForeAct subgoal image) so
 the on-wire observation matches what the **training** repack transforms produced.
 
+## TailRL collection (opt-in)
+
+The **TailRL collection** panel is disabled by default, so normal evaluation is
+unchanged.  Before starting a collection attempt, enter a stable reset-config
+identifier and explicitly confirm that physical setup.  The terminal controls
+record `SUCCESS`, `FAILURE`, or `TIMEOUT`; the six-level
+`staged_terminal_v1` score can be submitted or corrected once the autonomous
+boundary has been sealed.
+
+The first effective HUMAN acknowledgement seals the autonomous boundary even
+while the physical episode continues under human assistance.  Its staged score
+can be entered immediately.  A later assisted physical success is displayed
+separately and never auto-selects or overwrites the autonomous score.  Each
+intervention also has an explicit correction review: mark it eligible for
+correction SFT, or exclude it with a required reason.
+
+The **Request HUMAN** and **Request POLICY** buttons (shortcuts are editable in
+the panel) only create handover requests.  They do not change the logged command
+source.  A `ControllerAdapter` must separately acknowledge the request at a
+control boundary.  Entering HUMAN cancels the remaining policy chunk; returning
+to POLICY also cancels it and requires a newly acquired observation.
+
+This repository currently has no Piper leader/master command-input API.  The
+GUI therefore uses `UnavailableControllerAdapter`, displays that limitation,
+and disables takeover.  This is not a verified real-robot takeover path.  A
+hardware integration must implement the `ControllerAdapter` protocol in
+`src/openpi/training/tailrl/collection.py`; `MockControllerAdapter` is only for
+CPU tests or explicit dry-run harnesses.
+
+The collection JSONL contains request/effective timestamps and, for every
+executed step, the actual source, raw policy proposal, emitted command, action
+conversion, and action-chunk id/index/generation metadata.  Each step includes
+a compact `tailrl_observation_ref_v1`: joint/model state inline, camera
+shape/dtype only, and a reference to the existing VLA-input JSONL/video frame.
+Camera pixel arrays are not duplicated into the collection JSONL.
+
 ## Modes
 
 | GUI Mode  | Training config                            | What the client adds to the obs                                              |

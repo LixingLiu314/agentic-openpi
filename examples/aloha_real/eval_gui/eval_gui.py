@@ -632,6 +632,7 @@ class _EventBridge(QtCore.QObject):
     manual_trajectory_cancel = QtCore.pyqtSignal(object)
     connect_succeeded = QtCore.pyqtSignal(object, int)
     connect_failed = QtCore.pyqtSignal(str, int)
+    tailrl_status = QtCore.pyqtSignal(object)
 
 
 # ---------------------------------------------------------------------------
@@ -659,6 +660,10 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._checkpoint_history: dict[str, list[str]] = {key: [] for key in _POLICY_PRESETS}
         self._last_checkpoint_by_mode: dict[str, str] = {}
         self._current_checkpoint_default = ""
+        self._tailrl_controller_available = False
+        self._tailrl_state = "disabled"
+        self._tailrl_boundary_reason: Optional[str] = None
+        self._tailrl_intervention_id: Optional[str] = None
         self._load_checkpoint_history()
 
         self._bridge = _EventBridge()
@@ -673,9 +678,11 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._bridge.manual_trajectory_cancel.connect(self._on_manual_trajectory_cancel)
         self._bridge.connect_succeeded.connect(self._on_connect_succeeded)
         self._bridge.connect_failed.connect(self._on_connect_failed)
+        self._bridge.tailrl_status.connect(self._on_tailrl_status)
 
         self.setWindowTitle("Aloha Eval — agentic-openpi")
         self._build_ui()
+        self._install_tailrl_shortcuts()
 
         self._ui_timer = QtCore.QTimer(self)
         self._ui_timer.setInterval(33)         # ~30 Hz refresh
@@ -1048,6 +1055,99 @@ class EvalGUI(QtWidgets.QMainWindow):
         btn_row.addWidget(self.btn_dump)
         left.addLayout(btn_row)
 
+        # TailRL collection is opt-in.  The default Piper runner has no
+        # leader/master command source, so takeover remains visibly disabled
+        # until an actual ControllerAdapter reports that it is available.
+        self.gb_tailrl = QtWidgets.QGroupBox("TailRL collection (opt-in)")
+        tailrl_layout = QtWidgets.QVBoxLayout(self.gb_tailrl)
+        tailrl_reset_row = QtWidgets.QHBoxLayout()
+        self.cb_tailrl = QtWidgets.QCheckBox("Enable collection")
+        self.cb_tailrl.setChecked(bool(self._cfg.tailrl_collection))
+        self.cb_tailrl.toggled.connect(self._on_tailrl_enabled_changed)
+        tailrl_reset_row.addWidget(self.cb_tailrl)
+        tailrl_reset_row.addWidget(QtWidgets.QLabel("reset config:"))
+        self.le_tailrl_reset = QtWidgets.QLineEdit(self._cfg.tailrl_reset_config_id)
+        self.le_tailrl_reset.setPlaceholderText("e.g. building_block_slot_a")
+        tailrl_reset_row.addWidget(self.le_tailrl_reset, 1)
+        self.cb_tailrl_reset_confirmed = QtWidgets.QCheckBox("physically confirmed")
+        tailrl_reset_row.addWidget(self.cb_tailrl_reset_confirmed)
+        self.btn_tailrl_new_attempt = QtWidgets.QPushButton("New attempt")
+        self.btn_tailrl_new_attempt.clicked.connect(self._on_tailrl_new_attempt)
+        tailrl_reset_row.addWidget(self.btn_tailrl_new_attempt)
+        tailrl_layout.addLayout(tailrl_reset_row)
+
+        tailrl_control_row = QtWidgets.QHBoxLayout()
+        self.lbl_tailrl_state = QtWidgets.QLabel("disabled")
+        tailrl_control_row.addWidget(self.lbl_tailrl_state, 1)
+        self.btn_tailrl_takeover = QtWidgets.QPushButton("Request HUMAN")
+        self.btn_tailrl_takeover.clicked.connect(self._on_tailrl_takeover)
+        tailrl_control_row.addWidget(self.btn_tailrl_takeover)
+        self.key_tailrl_takeover = QtWidgets.QKeySequenceEdit(QtGui.QKeySequence("Ctrl+Shift+T"))
+        self.key_tailrl_takeover.setMaximumWidth(72)
+        tailrl_control_row.addWidget(self.key_tailrl_takeover)
+        self.btn_tailrl_policy = QtWidgets.QPushButton("Request POLICY")
+        self.btn_tailrl_policy.clicked.connect(self._on_tailrl_policy_return)
+        tailrl_control_row.addWidget(self.btn_tailrl_policy)
+        self.key_tailrl_policy = QtWidgets.QKeySequenceEdit(QtGui.QKeySequence("Ctrl+Shift+P"))
+        self.key_tailrl_policy.setMaximumWidth(72)
+        tailrl_control_row.addWidget(self.key_tailrl_policy)
+        tailrl_layout.addLayout(tailrl_control_row)
+
+        correction_row = QtWidgets.QHBoxLayout()
+        self.lbl_tailrl_correction = QtWidgets.QLabel("correction: no intervention")
+        correction_row.addWidget(self.lbl_tailrl_correction, 1)
+        self.btn_tailrl_correction_valid = QtWidgets.QPushButton("Correction eligible")
+        self.btn_tailrl_correction_valid.clicked.connect(self._on_tailrl_correction_valid)
+        correction_row.addWidget(self.btn_tailrl_correction_valid)
+        self.le_tailrl_exclusion = QtWidgets.QLineEdit()
+        self.le_tailrl_exclusion.setPlaceholderText("required exclusion reason")
+        correction_row.addWidget(self.le_tailrl_exclusion, 1)
+        self.btn_tailrl_correction_exclude = QtWidgets.QPushButton("Exclude correction")
+        self.btn_tailrl_correction_exclude.clicked.connect(self._on_tailrl_correction_exclude)
+        correction_row.addWidget(self.btn_tailrl_correction_exclude)
+        tailrl_layout.addLayout(correction_row)
+
+        tailrl_terminal_row = QtWidgets.QHBoxLayout()
+        for label, reason in (
+            ("End SUCCESS", "success"),
+            ("End FAILURE", "failure"),
+            ("End TIMEOUT", "timeout"),
+        ):
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(lambda _checked=False, value=reason: self._on_tailrl_end(value))
+            tailrl_terminal_row.addWidget(button)
+            setattr(self, f"btn_tailrl_{reason}", button)
+        self.cb_tailrl_score = QtWidgets.QComboBox()
+        for label, value in (
+            ("0.0 no stable grasp", "no_stable_grasp"),
+            ("0.2 lifted", "lifted"),
+            ("0.4 at correct slot", "at_correct_slot"),
+            ("0.6 partially inserted", "partially_inserted"),
+            ("0.8 fully inserted", "fully_inserted"),
+            ("1.0 released + stable", "released_and_stable"),
+        ):
+            self.cb_tailrl_score.addItem(label, value)
+        tailrl_terminal_row.addWidget(self.cb_tailrl_score, 1)
+        self.btn_tailrl_annotate = QtWidgets.QPushButton("Submit / replace score")
+        self.btn_tailrl_annotate.clicked.connect(self._on_tailrl_annotate)
+        tailrl_terminal_row.addWidget(self.btn_tailrl_annotate)
+        tailrl_layout.addLayout(tailrl_terminal_row)
+
+        self.lbl_tailrl_adapter = QtWidgets.QLabel(
+            "Controller unavailable: Piper master/leader command input is not configured. "
+            "A request is not a HUMAN acknowledgement."
+        )
+        self.lbl_tailrl_adapter.setWordWrap(True)
+        self.lbl_tailrl_adapter.setStyleSheet("color:#c77;")
+        tailrl_layout.addWidget(self.lbl_tailrl_adapter)
+        self.lbl_tailrl_boundary = QtWidgets.QLabel(
+            "Autonomous boundary: not sealed · Physical episode: not started"
+        )
+        self.lbl_tailrl_boundary.setWordWrap(True)
+        tailrl_layout.addWidget(self.lbl_tailrl_boundary)
+        left.addWidget(self.gb_tailrl)
+        self._on_tailrl_enabled_changed(self.cb_tailrl.isChecked())
+
         # Subtask label editor (Mode 3)
         self.gb_subtask = QtWidgets.QGroupBox("Subtask labels (editable)")
         sub_layout = QtWidgets.QVBoxLayout(self.gb_subtask)
@@ -1165,6 +1265,190 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._update_traj_source_controls()
         self._update_subgoal_source_controls()
 
+    def _install_tailrl_shortcuts(self) -> None:
+        self._tailrl_takeover_shortcut = QtWidgets.QShortcut(
+            self.key_tailrl_takeover.keySequence(), self
+        )
+        self._tailrl_takeover_shortcut.setContext(QtCore.Qt.ApplicationShortcut)
+        self._tailrl_takeover_shortcut.activated.connect(self._on_tailrl_takeover)
+        self.key_tailrl_takeover.keySequenceChanged.connect(self._tailrl_takeover_shortcut.setKey)
+
+        self._tailrl_policy_shortcut = QtWidgets.QShortcut(
+            self.key_tailrl_policy.keySequence(), self
+        )
+        self._tailrl_policy_shortcut.setContext(QtCore.Qt.ApplicationShortcut)
+        self._tailrl_policy_shortcut.activated.connect(self._on_tailrl_policy_return)
+        self.key_tailrl_policy.keySequenceChanged.connect(self._tailrl_policy_shortcut.setKey)
+
+    def _on_tailrl_enabled_changed(self, enabled: bool) -> None:
+        configuring = bool(enabled) and self._runner is None
+        self.le_tailrl_reset.setEnabled(configuring)
+        self.cb_tailrl_reset_confirmed.setEnabled(configuring or bool(enabled))
+        self.key_tailrl_takeover.setEnabled(bool(enabled))
+        self.key_tailrl_policy.setEnabled(bool(enabled))
+        self.btn_tailrl_new_attempt.setEnabled(False)
+        self.btn_tailrl_takeover.setEnabled(False)
+        self.btn_tailrl_policy.setEnabled(False)
+        self.btn_tailrl_correction_valid.setEnabled(False)
+        self.btn_tailrl_correction_exclude.setEnabled(False)
+        self.le_tailrl_exclusion.setEnabled(False)
+        self.btn_tailrl_success.setEnabled(False)
+        self.btn_tailrl_failure.setEnabled(False)
+        self.btn_tailrl_timeout.setEnabled(False)
+        self.btn_tailrl_annotate.setEnabled(False)
+        self.cb_tailrl_score.setEnabled(False)
+        if not enabled:
+            self._tailrl_state = "disabled"
+            self.lbl_tailrl_state.setText("disabled (normal eval behavior)")
+        elif self._runner is None:
+            self.lbl_tailrl_state.setText("enabled; connect/start after confirming reset config")
+
+    def _on_tailrl_takeover(self) -> None:
+        if self._runner is None or not self.cb_tailrl.isChecked():
+            return
+        self._runner.request_tailrl_takeover()
+
+    def _on_tailrl_policy_return(self) -> None:
+        if self._runner is None or not self.cb_tailrl.isChecked():
+            return
+        self._runner.request_tailrl_policy_return()
+
+    def _on_tailrl_correction_valid(self) -> None:
+        if self._runner is None or self._tailrl_intervention_id is None:
+            return
+        self._runner.request_tailrl_correction_review(
+            self._tailrl_intervention_id,
+            valid=True,
+        )
+
+    def _on_tailrl_correction_exclude(self) -> None:
+        if self._runner is None or self._tailrl_intervention_id is None:
+            return
+        reason = self.le_tailrl_exclusion.text().strip()
+        if not reason:
+            self._log_error("Excluding a correction requires a non-empty reason.")
+            self.le_tailrl_exclusion.setFocus()
+            return
+        self._runner.request_tailrl_correction_review(
+            self._tailrl_intervention_id,
+            valid=False,
+            exclusion_reason=reason,
+        )
+
+    def _on_tailrl_end(self, reason: str) -> None:
+        if self._runner is None or not self.cb_tailrl.isChecked():
+            return
+        try:
+            self._runner.request_tailrl_end(reason)
+        except Exception as e:  # noqa: BLE001
+            self._log_error(f"TailRL end request failed: {e}")
+
+    def _on_tailrl_annotate(self) -> None:
+        if self._runner is None or not self.cb_tailrl.isChecked():
+            return
+        self._runner.request_tailrl_annotation(str(self.cb_tailrl_score.currentData()))
+
+    def _on_tailrl_new_attempt(self) -> None:
+        if self._runner is None or not self.cb_tailrl.isChecked():
+            return
+        reset_config = self.le_tailrl_reset.text().strip()
+        confirmed = self.cb_tailrl_reset_confirmed.isChecked()
+        if not reset_config or not confirmed:
+            self._log_error("TailRL new attempt requires a named and physically confirmed reset config.")
+            return
+        self._runner.request_tailrl_new_attempt(
+            reset_config,
+            reset_confirmed=True,
+            confirmed_by="gui_operator",
+        )
+
+    @QtCore.pyqtSlot(object)
+    def _on_tailrl_status(self, payload: object) -> None:
+        status = dict(payload) if isinstance(payload, dict) else {}
+        self._tailrl_state = str(status.get("state", self._tailrl_state))
+        self._tailrl_controller_available = bool(status.get("controller_available", False))
+        controller_status = str(status.get("controller_status", "controller status unavailable"))
+        self.lbl_tailrl_adapter.setText(
+            f"Controller {'available' if self._tailrl_controller_available else 'unavailable'}: "
+            f"{controller_status}. Requests become effective only after controller acknowledgement."
+        )
+        self.lbl_tailrl_adapter.setStyleSheet(
+            "color:#7c7;" if self._tailrl_controller_available else "color:#c77;"
+        )
+        attempt = int(status.get("attempt_number", 0))
+        pending = status.get("pending_request_id")
+        suffix = f", request {pending} pending" if pending is not None else ""
+        self.lbl_tailrl_state.setText(f"attempt {attempt}: {self._tailrl_state}{suffix}")
+
+        active = bool(status.get("attempt_active", False))
+        boundary_sealed = bool(status.get("autonomous_boundary_sealed", False))
+        boundary_reason = status.get("autonomous_boundary_reason")
+        self._tailrl_boundary_reason = None if boundary_reason is None else str(boundary_reason)
+        physical_end = status.get("physical_end_reason")
+        annotation_pending = bool(status.get("terminal_annotation_pending", False))
+        if boundary_sealed:
+            score_status = "score pending" if annotation_pending else "score recorded"
+            boundary_text = f"sealed ({self._tailrl_boundary_reason}; {score_status})"
+        else:
+            boundary_text = "not sealed; autonomous score unavailable"
+        if active:
+            physical_text = "active"
+        elif physical_end is not None:
+            physical_text = f"ended ({physical_end})"
+        else:
+            physical_text = "not started"
+        if self._tailrl_boundary_reason == "first_human" and physical_end == "success":
+            physical_text += "; assisted success does not alter autonomous score"
+        self.lbl_tailrl_boundary.setText(
+            f"Autonomous boundary: {boundary_text} · Physical episode: {physical_text}"
+        )
+
+        previous_intervention_id = self._tailrl_intervention_id
+        intervention_id = status.get("intervention_id")
+        self._tailrl_intervention_id = None if intervention_id is None else str(intervention_id)
+        if self._tailrl_intervention_id != previous_intervention_id:
+            self.le_tailrl_exclusion.clear()
+        correction_valid = status.get("correction_valid")
+        exclusion_reason = status.get("correction_exclusion_reason")
+        if self._tailrl_intervention_id is None:
+            correction_text = "correction: no intervention"
+        elif correction_valid is True:
+            correction_text = f"correction {self._tailrl_intervention_id}: eligible"
+        elif correction_valid is False:
+            correction_text = f"correction {self._tailrl_intervention_id}: excluded ({exclusion_reason})"
+        else:
+            correction_text = f"correction {self._tailrl_intervention_id}: review pending"
+        self.lbl_tailrl_correction.setText(correction_text)
+        correction_reviewable = self._tailrl_intervention_id is not None
+        self.btn_tailrl_correction_valid.setEnabled(correction_reviewable)
+        self.btn_tailrl_correction_exclude.setEnabled(correction_reviewable)
+        self.le_tailrl_exclusion.setEnabled(correction_reviewable)
+
+        in_transition = self._tailrl_state == "transition"
+        self.btn_tailrl_takeover.setEnabled(
+            active
+            and self._tailrl_controller_available
+            and self._tailrl_state == "policy"
+            and not in_transition
+        )
+        self.btn_tailrl_policy.setEnabled(
+            active
+            and self._tailrl_controller_available
+            and self._tailrl_state == "human"
+            and not in_transition
+        )
+        for button in (self.btn_tailrl_success, self.btn_tailrl_failure, self.btn_tailrl_timeout):
+            button.setEnabled(active and not in_transition)
+        score_editable = boundary_sealed
+        self.cb_tailrl_score.setEnabled(score_editable)
+        self.btn_tailrl_annotate.setEnabled(score_editable)
+        self.btn_tailrl_new_attempt.setEnabled(
+            not active and self._tailrl_state == "stopped" and not annotation_pending
+        )
+        message = str(status.get("msg", ""))
+        if message:
+            self._log_info(message)
+
     # ------------------------------------------------------------------ #
     # Logging
     def _log(self, level: str, msg: str) -> None:
@@ -1198,6 +1482,8 @@ class EvalGUI(QtWidgets.QMainWindow):
             self._bridge.episode_start.emit()
         elif kind == "episode_end":
             self._bridge.episode_end.emit(payload.get("steps", 0))
+        elif kind == "tailrl_status":
+            self._bridge.tailrl_status.emit(payload)
 
     @QtCore.pyqtSlot(int)
     def _on_step(self, n: int) -> None:
@@ -2294,6 +2580,13 @@ class EvalGUI(QtWidgets.QMainWindow):
             self._cfg.action_horizon = int(self.le_chunk.text())
             self._cfg.max_steps = int(self.le_max.text())
             self._cfg.topic_wait_timeout = float(self.sp_ros_timeout.value())
+            self._cfg.tailrl_collection = self.cb_tailrl.isChecked()
+            self._cfg.tailrl_reset_config_id = self.le_tailrl_reset.text().strip()
+            self._cfg.tailrl_reset_confirmed = self.cb_tailrl_reset_confirmed.isChecked()
+            self._cfg.tailrl_reset_confirmed_by = "gui_operator"
+            output_text = self.le_output_dir.text().strip()
+            if output_text:
+                self._cfg.tailrl_log_dir = str(self._resolve_output_dir(output_text) / "tailrl_rollouts")
             if self.cb_local_policy.isChecked():
                 self._start_policy_server_if_needed()
                 self._cfg.host = "127.0.0.1"
@@ -2348,6 +2641,8 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._runner = runner
         self._connecting = False
         self._connect_thread = None
+        self.cb_tailrl.setEnabled(False)
+        self.le_tailrl_reset.setEnabled(False)
         self._set_connect_button_state("connected")
         self._log_info("Connected.")
         if self._start_after_connect:
@@ -2363,6 +2658,8 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._connecting = False
         self._connect_thread = None
         self._start_after_connect = False
+        self.cb_tailrl.setEnabled(True)
+        self._on_tailrl_enabled_changed(self.cb_tailrl.isChecked())
         self._set_connect_button_state("retry")
         self._log_error(f"connect failed: {message}")
 
@@ -2373,6 +2670,15 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._log_info("Run loop started.")
 
     def _on_start(self) -> None:
+        if self.cb_tailrl.isChecked():
+            reset_config = self.le_tailrl_reset.text().strip()
+            if not reset_config or not self.cb_tailrl_reset_confirmed.isChecked():
+                self._log_error(
+                    "TailRL Start requires a named reset config and explicit physical confirmation."
+                )
+                return
+            self._cfg.tailrl_reset_config_id = reset_config
+            self._cfg.tailrl_reset_confirmed = True
         if not self._configure_video_recording():
             return
         if self._runtime.mode in _TRAJECTORY_SOURCE_MODES:
@@ -2403,6 +2709,8 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._runner.stop()
         self._runner = None
         self._handler = None
+        self.cb_tailrl.setEnabled(True)
+        self._on_tailrl_enabled_changed(self.cb_tailrl.isChecked())
         self._set_connect_button_state("idle")
         # Clear all UI display fields so stale info is not shown.
         self.lbl_prompt.setText("(idle)")

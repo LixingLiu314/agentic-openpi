@@ -15,6 +15,7 @@ lock so we never race with ``env.step()``).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 import pathlib
@@ -23,12 +24,16 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 from openpi_client import action_chunk_broker as _broker
 from openpi_client import websocket_client_policy as _ws
+
+from openpi.training.tailrl import collection as _collection
+from openpi.training.tailrl.intervention import EndReason as _EndReason
+from openpi.training.tailrl.reward import StagedProgress as _StagedProgress
+from openpi.training.tailrl.schema import ControlSource as _ControlSource
 
 from . import modes as _modes
 
@@ -68,6 +73,11 @@ class RunnerConfig:
     video_name: str = "eval"
     video_fps: float = _DEFAULT_HZ
     log_model_inputs: bool = True
+    tailrl_collection: bool = False
+    tailrl_log_dir: str = "tailrl_rollouts"
+    tailrl_reset_config_id: str = ""
+    tailrl_reset_confirmed: bool = False
+    tailrl_reset_confirmed_by: str = "operator"
 
 
 def _safe_filename_part(text: str) -> str:
@@ -76,6 +86,98 @@ def _safe_filename_part(text: str) -> str:
         for ch in str(text).strip()
     )
     return (cleaned.strip("._-") or "eval")[:160]
+
+
+def _compact_state_vector(value: Any, *, max_values: int = 512) -> dict[str, Any]:
+    """Return JSON-safe state values without accidentally expanding image tensors."""
+
+    array = np.asarray(value)
+    summary: dict[str, Any] = {
+        "shape": list(array.shape),
+        "dtype": str(array.dtype),
+    }
+    if array.dtype != object and array.size <= max_values:
+        summary["values"] = array.reshape(-1).tolist()
+    return summary
+
+
+def _build_observation_audit_reference(
+    raw_obs: dict[str, Any],
+    *,
+    step: int,
+    model_input_log_path: pathlib.Path | None,
+    inference_index: int,
+    model_state: Any | None,
+    video_frame_index: int | None,
+) -> dict[str, Any]:
+    """Build a compact observation record that references, but never embeds, camera pixels."""
+
+    images = raw_obs.get("images") or {}
+    state: dict[str, Any] = {}
+    for key in ("qpos", "qvel"):
+        if key in raw_obs:
+            state[key] = _compact_state_vector(raw_obs[key])
+    if model_state is not None:
+        state["model_state"] = _compact_state_vector(model_state)
+
+    sidecar = None
+    if model_input_log_path is not None:
+        sidecar = {
+            "path": str(model_input_log_path),
+            "artifact": model_input_log_path.name,
+            "record_type": "vla_input",
+            "step": int(step),
+            "inference_index": int(inference_index),
+        }
+    return {
+        "schema_version": "tailrl_observation_ref_v1",
+        "step": int(step),
+        "sidecar": sidecar,
+        "video_frame_index": None if video_frame_index is None else int(video_frame_index),
+        "state": state,
+        "images": {
+            str(key): {
+                "shape": list(np.asarray(value).shape),
+                "dtype": str(np.asarray(value).dtype),
+            }
+            for key, value in images.items()
+        },
+    }
+
+
+def _tailrl_session_status(session: _collection.TailRLCollectionSession) -> dict[str, Any]:
+    """Return UI-facing state without conflating autonomous and physical endings."""
+
+    snapshot = session.snapshot()
+    machine = session.state_machine
+    attempt_interventions = tuple(
+        item for item in machine.interventions if item.attempt_number == snapshot.attempt_number
+    )
+    intervention = attempt_interventions[-1] if attempt_interventions else None
+    boundary = machine.autonomous_boundary
+    end_event = machine.end_event
+    return {
+        "state": snapshot.state.value,
+        "stable_state": snapshot.stable_state.value,
+        "attempt_number": snapshot.attempt_number,
+        "attempt_active": snapshot.attempt_active,
+        "pending_request_id": snapshot.pending_request_id,
+        "controller_available": snapshot.controller_available,
+        "controller_status": snapshot.controller_status,
+        "terminal_annotation_pending": snapshot.terminal_annotation_pending,
+        "autonomous_boundary_sealed": boundary is not None,
+        "autonomous_boundary_reason": None if boundary is None else boundary.reason.value,
+        "autonomous_boundary_timestamp": None if boundary is None else boundary.timestamp,
+        "physical_episode_active": snapshot.attempt_active,
+        "physical_end_reason": None if end_event is None else end_event.reason.value,
+        "ever_intervened": machine.ever_intervened,
+        "intervention_id": None if intervention is None else intervention.intervention_id,
+        "intervention_active": (
+            intervention is not None and machine.active_intervention_id == intervention.intervention_id
+        ),
+        "correction_valid": None if intervention is None else intervention.correction_valid,
+        "correction_exclusion_reason": None if intervention is None else intervention.exclusion_reason,
+    }
 
 
 class _VideoRecorder:
@@ -693,16 +795,19 @@ class EvalRunner:
         runtime: _modes.RuntimeState,
         handler: _modes.ModeHandler,
         on_event: Optional[Callable[[str, dict], None]] = None,
+        controller_adapter: Optional[_collection.ControllerAdapter] = None,
     ) -> None:
         self._cfg = cfg
         self._runtime = runtime
         self._handler = handler
         self._handler_lock = threading.Lock()
         self._on_event = on_event or (lambda kind, payload: None)
+        self._controller_adapter = controller_adapter or _collection.UnavailableControllerAdapter()
 
         self._env = None
         self._policy = None
         self._broker: Optional[_broker.ActionChunkBroker] = None
+        self._tailrl_session: Optional[_collection.TailRLCollectionSession] = None
 
         self._thread: Optional[threading.Thread] = None
         self._running = threading.Event()
@@ -710,6 +815,7 @@ class EvalRunner:
         self._reset_evt = threading.Event()
         self._manual_control_evt = threading.Event()
         self._replan_evt = threading.Event()
+        self._tailrl_requests: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
 
         # Guarantees we never call env.reset() and env.step() concurrently.
         self._env_lock = threading.Lock()
@@ -762,6 +868,22 @@ class EvalRunner:
                                  self._runtime, self)
         self._broker = _broker.ActionChunkBroker(policy=adapter, action_horizon=self._cfg.action_horizon)
 
+        if self._cfg.tailrl_collection:
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            log_path = pathlib.Path(self._cfg.tailrl_log_dir) / f"tailrl_collection_{timestamp}.jsonl"
+            self._tailrl_session = _collection.TailRLCollectionSession(
+                broker=self._broker,
+                controller=self._controller_adapter,
+                logger=_collection.JsonlCollectionLogger(log_path),
+            )
+            self._on_event(
+                "tailrl_status",
+                {
+                    **_tailrl_session_status(self._tailrl_session),
+                    "log_path": str(log_path),
+                },
+            )
+
         with self._obs_lock:
             self._latest_obs = self._env.get_observation()
         return metadata
@@ -812,6 +934,9 @@ class EvalRunner:
             self._handler.reset()
         if self._broker is not None:
             self._broker.reset()
+        if self._tailrl_session is not None and (self._thread is None or not self._thread.is_alive()):
+            self._tailrl_session.close()
+            self._tailrl_session = None
         self._manual_control_evt.clear()
         self._replan_evt.clear()
         self._runtime.clear()
@@ -820,6 +945,171 @@ class EvalRunner:
             self._latest_model_raw_obs = None
             self._latest_model_inference_index = -1
             self._latest_model_frame_index = None
+
+    @property
+    def tailrl_snapshot(self) -> Optional[_collection.CollectionSnapshot]:
+        session = self._tailrl_session
+        return None if session is None else session.snapshot()
+
+    def request_tailrl_takeover(self) -> None:
+        session = self._require_tailrl_session()
+        try:
+            request = session.request_takeover()
+        except Exception as e:  # noqa: BLE001
+            self._on_event("error", {"msg": f"TailRL takeover request rejected: {e}"})
+            return
+        self._emit_tailrl_status(
+            f"Takeover requested (request {request.request_id}); waiting for controller acknowledgement."
+        )
+
+    def request_tailrl_policy_return(self) -> None:
+        session = self._require_tailrl_session()
+        try:
+            request = session.request_policy_return()
+        except Exception as e:  # noqa: BLE001
+            self._on_event("error", {"msg": f"TailRL policy-return request rejected: {e}"})
+            return
+        self._emit_tailrl_status(
+            f"Policy return requested (request {request.request_id}); waiting for controller acknowledgement."
+        )
+
+    def request_tailrl_end(self, reason: _EndReason | str) -> None:
+        reason = _EndReason(reason)
+        if reason not in (_EndReason.SUCCESS, _EndReason.FAILURE, _EndReason.TIMEOUT):
+            raise ValueError("TailRL UI only accepts success, failure, or timeout")
+        self._require_tailrl_session()
+        self._tailrl_requests.put(("end", {"reason": reason}))
+
+    def request_tailrl_annotation(
+        self,
+        progress: _StagedProgress | str,
+        *,
+        annotator: str = "operator",
+    ) -> None:
+        session = self._require_tailrl_session()
+        try:
+            annotation = session.annotate_terminal(progress, annotator=annotator)
+        except Exception as e:  # noqa: BLE001
+            self._on_event("error", {"msg": f"TailRL annotation rejected: {e}"})
+            return
+        self._emit_tailrl_status(
+            f"Annotated attempt {annotation.attempt_number}: {annotation.progress.value} "
+            f"(autonomous reward={annotation.reward:.1f}, boundary="
+            f"{annotation.autonomous_boundary_reason.value})."
+        )
+
+    def request_tailrl_correction_review(
+        self,
+        intervention_id: str,
+        *,
+        valid: bool,
+        exclusion_reason: str | None = None,
+    ) -> None:
+        session = self._require_tailrl_session()
+        try:
+            session.mark_correction(
+                intervention_id,
+                valid=valid,
+                exclusion_reason=exclusion_reason,
+            )
+        except Exception as e:  # noqa: BLE001
+            self._on_event("error", {"msg": f"TailRL correction review rejected: {e}"})
+            return
+        result = "eligible for correction SFT" if valid else f"excluded: {exclusion_reason}"
+        self._emit_tailrl_status(f"Correction {intervention_id} reviewed — {result}.")
+
+    def request_tailrl_new_attempt(
+        self,
+        reset_config_id: str,
+        *,
+        reset_confirmed: bool,
+        confirmed_by: str = "operator",
+    ) -> None:
+        self._require_tailrl_session()
+        self._tailrl_requests.put(
+            (
+                "new_attempt",
+                {
+                    "reset_config_id": reset_config_id,
+                    "reset_confirmed": reset_confirmed,
+                    "confirmed_by": confirmed_by,
+                },
+            )
+        )
+
+    def _require_tailrl_session(self) -> _collection.TailRLCollectionSession:
+        if self._tailrl_session is None:
+            raise RuntimeError("TailRL collection is not enabled for this connection")
+        return self._tailrl_session
+
+    def _emit_tailrl_status(self, message: str) -> None:
+        session = self._tailrl_session
+        if session is None:
+            return
+        self._on_event(
+            "tailrl_status",
+            {
+                "msg": message,
+                **_tailrl_session_status(session),
+            },
+        )
+
+    def _poll_tailrl_controller(self) -> bool:
+        session = self._tailrl_session
+        if session is None:
+            return False
+        try:
+            confirmation = session.poll_controller()
+        except Exception as e:  # noqa: BLE001
+            logger.exception("TailRL controller acknowledgement failed")
+            self._on_event("error", {"msg": f"TailRL controller acknowledgement failed: {e}"})
+            return False
+        if confirmation is not None:
+            self._emit_tailrl_status(
+                f"Controller confirmed {confirmation.target_state.value} at command boundary "
+                f"{confirmation.effective_command_seq}."
+            )
+            return True
+        return False
+
+    def _drain_tailrl_requests(self) -> None:
+        session = self._tailrl_session
+        if session is None:
+            return
+        while True:
+            try:
+                operation, payload = self._tailrl_requests.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if operation == "end":
+                    attempt = session.end_attempt(payload["reason"])
+                    self._running.clear()
+                    assisted = session.state_machine.ever_intervened
+                    outcome = (
+                        "assisted physical success; autonomous boundary score is unchanged"
+                        if assisted and payload["reason"] is _EndReason.SUCCESS
+                        else f"physical episode ended as {payload['reason'].value}"
+                    )
+                    self._emit_tailrl_status(
+                        f"Attempt {attempt}: {outcome}."
+                    )
+                elif operation == "new_attempt":
+                    if session.snapshot().attempt_active:
+                        raise RuntimeError("end the active attempt before starting a new one")
+                    with self._env_lock:
+                        reset_result = self._env.reset()
+                        reset_obs = getattr(reset_result, "observation", None) or self._env.get_observation()
+                    self._store_latest_obs(reset_obs)
+                    attempt = session.start_attempt(**payload)
+                    self._step_count = 0
+                    self._running.set()
+                    self._emit_tailrl_status(f"Attempt {attempt} started from confirmed reset config.")
+                else:  # pragma: no cover - private queue invariant
+                    raise RuntimeError(f"unknown TailRL operation {operation!r}")
+            except Exception as e:  # noqa: BLE001
+                logger.exception("TailRL operation failed")
+                self._on_event("error", {"msg": f"TailRL {operation} failed: {e}"})
 
     def _close_env(self) -> None:
         env = self._env
@@ -1022,6 +1312,35 @@ class EvalRunner:
             video_frame_index=video_frame_index,
         )
 
+    def _tailrl_step_metadata(
+        self,
+        raw_obs: dict[str, Any],
+        chunk_metadata: Optional[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Attach a lightweight observation audit reference to broker metadata."""
+
+        with self._artifact_lock:
+            input_logger = self._input_logger
+            payload = self._latest_model_payload
+            inference_index = self._latest_model_inference_index
+        has_policy_input = chunk_metadata is not None
+        recorder = self._video_recorder
+        video_frame_index = None if recorder is None else recorder.video_frame_count
+        metadata = dict(chunk_metadata or {})
+        metadata["observation_ref"] = _build_observation_audit_reference(
+            raw_obs,
+            step=self._step_count + 1,
+            model_input_log_path=(
+                input_logger.path if has_policy_input and input_logger is not None else None
+            ),
+            inference_index=inference_index if has_policy_input else -1,
+            model_state=(
+                payload.get("state") if has_policy_input and payload is not None else None
+            ),
+            video_frame_index=video_frame_index,
+        )
+        return metadata
+
     # ------------------------------------------------------------------ #
     def latest_obs(self) -> Optional[dict]:
         with self._obs_lock:
@@ -1159,6 +1478,13 @@ class EvalRunner:
             try:
                 with self._env_lock:
                     self._env.reset()
+                if self._tailrl_session is not None:
+                    attempt = self._tailrl_session.start_attempt(
+                        self._cfg.tailrl_reset_config_id,
+                        reset_confirmed=self._cfg.tailrl_reset_confirmed,
+                        confirmed_by=self._cfg.tailrl_reset_confirmed_by,
+                    )
+                    self._emit_tailrl_status(f"Attempt {attempt} started from confirmed reset config.")
                 episode_started = True
                 self._on_event("episode_start", {})
             except Exception as e:                          # noqa: BLE001
@@ -1167,14 +1493,23 @@ class EvalRunner:
                 return
 
             while not self._stop_evt.is_set() and self._step_count < self._cfg.max_steps:
+                self._drain_tailrl_requests()
+                self._poll_tailrl_controller()
                 if self._reset_evt.is_set():
                     self._reset_evt.clear()
                     try:
                         self._on_event("info", {"msg": "Return-to-zero in progress ..."})
+                        if self._tailrl_session is not None and self._tailrl_session.snapshot().attempt_active:
+                            self._tailrl_session.abort_attempt(_EndReason.DATA_TRUNCATION)
                         with self._env_lock:
                             self._env.reset()
                         if self._broker is not None:
                             self._broker.reset()
+                        if self._tailrl_session is not None:
+                            self._running.clear()
+                            self._emit_tailrl_status(
+                                "Physical reset completed; confirm a reset config and start a new attempt."
+                            )
                         self._on_event("info", {"msg": "Return-to-zero done."})
                     except Exception as e:                  # noqa: BLE001
                         self._on_event("error", {"msg": f"RTZ failed: {e}"})
@@ -1195,41 +1530,92 @@ class EvalRunner:
                 try:
                     with self._env_lock:
                         raw_obs = self._env.get_observation()
+                    observation_timestamp = time.monotonic()
                     with self._obs_lock:
                         self._latest_obs = raw_obs
 
-                    with self._handler_lock:
-                        handler = self._handler
-                    reset_broker = handler.before_control_step(
-                        raw_obs,
-                        self._runtime,
-                        self._step_count,
-                        cancel_check=lambda: self._stop_evt.is_set() or not self._running.is_set(),
-                    )
-                    if reset_broker and self._broker is not None:
-                        self._broker.reset()
-                    if self._replan_evt.is_set() and self._broker is not None:
-                        self._replan_evt.clear()
-                        self._broker.reset()
-                    if self._stop_evt.is_set():
-                        break
-                    if not self._running.is_set():
-                        continue
+                    source = _ControlSource.POLICY
+                    if self._tailrl_session is not None:
+                        source = self._tailrl_session.actual_control_source()
 
-                    action = self._broker.infer(raw_obs)
+                    raw_prediction = None
+                    chunk_metadata = None
+                    if source is _ControlSource.HUMAN:
+                        human_command = self._tailrl_session.read_human_command(raw_obs)
+                        action_arr = np.asarray(human_command.action, dtype=np.float32)
+                        action_conversion = dict(
+                            human_command.conversion
+                            or {
+                                "name": "controller_adapter",
+                                "adapter_status": self._controller_adapter.status,
+                            }
+                        )
+                        action_conversion["controller_command_timestamp"] = (
+                            human_command.command_timestamp
+                        )
+                    else:
+                        if self._tailrl_session is not None:
+                            self._tailrl_session.accept_policy_observation(observation_timestamp)
+                        with self._handler_lock:
+                            handler = self._handler
+                        reset_broker = handler.before_control_step(
+                            raw_obs,
+                            self._runtime,
+                            self._step_count,
+                            cancel_check=lambda: self._stop_evt.is_set() or not self._running.is_set(),
+                        )
+                        if reset_broker and self._broker is not None:
+                            self._broker.reset()
+                        if self._replan_evt.is_set() and self._broker is not None:
+                            self._replan_evt.clear()
+                            self._broker.reset()
+                        if self._stop_evt.is_set():
+                            break
+                        if not self._running.is_set():
+                            continue
+
+                        action = self._broker.infer(raw_obs)
+                        raw_prediction = np.asarray(action["actions"]).copy()
+                        action_arr = np.asarray(raw_prediction, dtype=np.float32)
+                        chunk_metadata = action.get("action_chunk_broker")
+                        action_conversion = {
+                            "name": "numpy_float32",
+                            "input_dtype": str(raw_prediction.dtype),
+                            "input_shape": list(raw_prediction.shape),
+                        }
+                    # An acknowledgement may arrive while preprocessing or
+                    # inference is blocked.  Apply it at this final command
+                    # boundary and discard the proposal from the old source.
+                    if self._poll_tailrl_controller():
+                        continue
                     if self._stop_evt.is_set():
                         break
                     if not self._running.is_set():
                         continue
                     if self._manual_control_evt.is_set():
                         continue
-                    action_arr = np.asarray(action["actions"], dtype=np.float32)
                     self._emit_gripper_status(action_arr)
+                    command_timestamp = time.monotonic()
                     with self._env_lock:
                         self._env.step(action_arr)
+                    if self._tailrl_session is not None:
+                        audit_metadata = self._tailrl_step_metadata(raw_obs, chunk_metadata)
+                        self._tailrl_session.record_step(
+                            observation_timestamp=observation_timestamp,
+                            command_timestamp=command_timestamp,
+                            source=source,
+                            raw_prediction=raw_prediction,
+                            executed_command=action_arr,
+                            action_conversion=action_conversion,
+                            chunk_metadata=audit_metadata,
+                        )
                     self._step_count += 1
                     self._on_event("step", {"step": self._step_count})
-                    self._log_step_model_input(self._step_count)
+                    if source is _ControlSource.POLICY:
+                        self._log_step_model_input(self._step_count)
+                except _broker.StalePolicyResultError:
+                    logger.info("Discarded a cancelled in-flight policy result")
+                    continue
                 except Exception as e:                       # noqa: BLE001
                     logger.exception("Inference / step failed")
                     self._on_event("error", {"msg": f"Step failed: {e}"})
@@ -1240,6 +1626,17 @@ class EvalRunner:
                 if elapsed < period:
                     time.sleep(period - elapsed)
         finally:
+            if self._tailrl_session is not None and self._tailrl_session.snapshot().attempt_active:
+                reason = (
+                    _EndReason.TIMEOUT
+                    if self._step_count >= self._cfg.max_steps and not self._stop_evt.is_set()
+                    else _EndReason.OPERATOR_STOP
+                )
+                if reason is _EndReason.TIMEOUT:
+                    self._tailrl_session.end_attempt(reason)
+                    self._emit_tailrl_status("Maximum step count reached; attempt ended as timeout.")
+                else:
+                    self._tailrl_session.abort_attempt(reason)
             self._stop_active_artifacts()
         if episode_started:
             self._on_event("episode_end", {"steps": self._step_count})
