@@ -2,6 +2,8 @@
 
 This example demonstrates how to run with a real robot using an [ALOHA setup](https://github.com/tonyzhaozh/aloha). See [here](../../docs/remote_inference.md) for instructions on how to load checkpoints and run inference. We list the relevant checkpoint paths for each provided fine-tuned model below.
 
+For the building-block TailRL + human-correction workflow, including the exact parent SFT checkpoint, collection protocol, commands, and current hardware-validation boundary, see [TAILRL_BUILDING_BLOCK.md](./TAILRL_BUILDING_BLOCK.md).
+
 ## Prerequisites
 
 This repo uses a fork of the ALOHA repo, with very minor modifications to use Realsense cameras.

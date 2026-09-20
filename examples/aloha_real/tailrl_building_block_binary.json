@@ -1,0 +1,40 @@
+{
+  "config_version": "aloha-building-block-tailrl-v1",
+  "train_config_name": "pi05_aloha_building_block_baseline",
+  "parent_sft_checkpoint": "checkpoints/pi05_aloha_building_block_baseline/building_block_baseline_2500/2500",
+  "output_dir": "checkpoints/pi05_aloha_building_block_tailrl_binary",
+  "rollout_dir": "tailrl_rollouts/building_block_binary",
+  "demo_dataset_dir": "Datasets/building_block-2_lerobot",
+  "scoring_version": "binary_v1",
+  "group_size": 8,
+  "groups_per_round": 4,
+  "expected_demo_episodes": 50,
+  "sampler": {
+    "num_steps": 10,
+    "noise_level": 0.4,
+    "ignore_last_step": true,
+    "step_sampling": "shared_uniform",
+    "logprob_reduction": "sum_valid"
+  },
+  "actions": {
+    "network_action_horizon": 50,
+    "execution_chunk_horizon": 25,
+    "network_action_dim": 32,
+    "robot_action_dim": 14
+  },
+  "sources": {
+    "correction_enabled": true,
+    "demo_enabled": true,
+    "correction_batch_size": 8,
+    "demo_batch_size": 8,
+    "tail_loss_coef": 1.0,
+    "lambda_corr": 1.0,
+    "beta_demo": 0.2
+  },
+  "optimization": {
+    "learning_rate": 1e-6,
+    "weight_decay": 0.0,
+    "gradient_clip_norm": 100.0,
+    "trajectory_microbatch_size": 4
+  }
+}
