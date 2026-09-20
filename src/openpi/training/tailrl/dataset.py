@@ -1138,21 +1138,6 @@ def _episode_from_collection_records(
         correction_exclusion_reason = record.get("correction_exclusion_reason")
         if source is schema.ControlSource.HUMAN:
             human_intervention_ids.add(step_intervention_id)
-            review = correction_reviews.get(step_intervention_id)
-            if review is not None:
-                reviewed_valid, reviewed_reason = review
-                if correction_valid is not None and correction_valid != reviewed_valid:
-                    raise ValueError(
-                        f"HUMAN control_step at JSONL line {line_number} conflicts with correction review "
-                        f"for intervention {step_intervention_id!r}"
-                    )
-                if correction_exclusion_reason is not None and correction_exclusion_reason != reviewed_reason:
-                    raise ValueError(
-                        f"HUMAN control_step at JSONL line {line_number} exclusion reason conflicts with "
-                        f"correction review for intervention {step_intervention_id!r}"
-                    )
-                correction_valid = reviewed_valid
-                correction_exclusion_reason = reviewed_reason
         command_id = record.get("command_id")
         if isinstance(command_id, bool) or not isinstance(command_id, int | str):
             raise ValueError(f"control_step at JSONL line {line_number} has invalid command_id")
@@ -1176,6 +1161,21 @@ def _episode_from_collection_records(
             )
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid control_step at JSONL line {line_number}: {exc}") from exc
+        if source is schema.ControlSource.HUMAN:
+            review = correction_reviews.get(step_intervention_id)
+            if review is not None:
+                # A control step stores the quality state at command time for
+                # audit.  Reviews are append-only and may be replaced later,
+                # so the highest revision is authoritative for supervision
+                # across the entire intervention.  Constructing ``step``
+                # above first still validates the historical snapshot rather
+                # than allowing a final review to hide malformed log data.
+                reviewed_valid, reviewed_reason = review
+                step = replace(
+                    step,
+                    correction_valid=reviewed_valid,
+                    correction_exclusion_reason=reviewed_reason,
+                )
         steps.append(step)
 
     unknown_reviews = set(correction_reviews).difference(human_intervention_ids)

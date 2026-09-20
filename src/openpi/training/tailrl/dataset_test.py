@@ -966,48 +966,68 @@ def test_collection_correction_reviews_fail_closed(
         dataset.load_collection_episodes(path)
 
 
+@pytest.mark.parametrize(
+    ("snapshot", "final_review"),
+    [
+        ((True, None), (False, "unsafe_motion")),
+        ((False, "initial_reject"), (True, None)),
+    ],
+)
 def test_collection_correction_review_replacement_is_append_only_and_last_wins(
     tmp_path: Path,
     complete_round: tuple[schema.RolloutEpisode, ...],
+    snapshot: tuple[bool, str | None],
+    final_review: tuple[bool, str | None],
 ) -> None:
+    snapshot_valid, snapshot_reason = snapshot
+    final_valid, final_reason = final_review
     base = complete_round[0]
     records = _collection_records_with_pending_human(base, 0)
     identity = _identity(base, 0)
-    records.extend(
-        [
-            {
-                "record_type": "correction_reviewed",
-                **identity,
-                "review_revision": 1,
-                "replaces_review_revision": None,
-                "replacement": False,
-                "intervention": {
-                    "intervention_id": "intervention-0",
-                    "correction_valid": True,
-                    "exclusion_reason": None,
-                },
+    human_index = next(
+        index
+        for index, record in enumerate(records)
+        if record["record_type"] == "control_step" and record["source"] == "human"
+    )
+    human = records[human_index]
+    human["correction_valid"] = snapshot_valid
+    human["correction_exclusion_reason"] = snapshot_reason
+    records.insert(
+        human_index,
+        {
+            "record_type": "correction_reviewed",
+            **identity,
+            "review_revision": 1,
+            "replaces_review_revision": None,
+            "replacement": False,
+            "intervention": {
+                "intervention_id": "intervention-0",
+                "correction_valid": snapshot_valid,
+                "exclusion_reason": snapshot_reason,
             },
-            {
-                "record_type": "correction_reviewed",
-                **identity,
-                "review_revision": 2,
-                "replaces_review_revision": 1,
-                "replacement": True,
-                "intervention": {
-                    "intervention_id": "intervention-0",
-                    "correction_valid": False,
-                    "exclusion_reason": "unsafe_motion",
-                },
+        },
+    )
+    records.append(
+        {
+            "record_type": "correction_reviewed",
+            **identity,
+            "review_revision": 2,
+            "replaces_review_revision": 1,
+            "replacement": True,
+            "intervention": {
+                "intervention_id": "intervention-0",
+                "correction_valid": final_valid,
+                "exclusion_reason": final_reason,
             },
-        ]
+        }
     )
     path = tmp_path / "correction-replaced.jsonl"
     _write_direct_collection(path, records, base)
 
     episode = dataset.load_collection_episodes(path)[0]
     human_step = next(step for step in episode.steps if step.control_source is schema.ControlSource.HUMAN)
-    assert human_step.correction_valid is False
-    assert human_step.correction_exclusion_reason == "unsafe_motion"
+    assert human_step.correction_valid is final_valid
+    assert human_step.correction_exclusion_reason == final_reason
 
 
 def test_human_observation_reference_must_match_control_step_index(
