@@ -509,6 +509,10 @@ class TailRLTrainingRuntime:
         records = tuple(trajectories)
         if not records:
             raise ValueError("a TailRL update requires a complete rollout round")
+        target = _preflight_checkpoint_target(
+            self.experiment.output_dir / next_policy_version if checkpoint_dir is None else checkpoint_dir,
+            parent_sft_checkpoint=self.experiment.parent_sft_checkpoint,
+        )
         sampled_versions = {trajectory.group_key.policy_version for trajectory in records}
         if len(sampled_versions) != 1:
             raise ValueError("runtime cannot initialize a trainer from mixed policy versions")
@@ -596,11 +600,6 @@ class TailRLTrainingRuntime:
             source_sampling_metadata = dict(source_sampling_metadata)
             _strict_json(source_sampling_metadata, "source sampling metadata")
         log["source_sampling"] = source_sampling_metadata
-        target = (
-            self.experiment.output_dir / next_policy_version
-            if checkpoint_dir is None
-            else Path(checkpoint_dir).expanduser().resolve(strict=False)
-        )
         metadata = {
             "format_version": _RUNTIME_FORMAT_VERSION,
             "policy_version": next_policy_version,
@@ -1468,13 +1467,11 @@ def save_deployable_checkpoint(
 
     import safetensors.torch
 
-    target = Path(checkpoint_dir).expanduser().resolve(strict=False)
+    target = _preflight_checkpoint_target(
+        checkpoint_dir,
+        parent_sft_checkpoint=parent_sft_checkpoint,
+    )
     parent = require_parent_sft_checkpoint(parent_sft_checkpoint)
-    if target == parent or parent in target.parents:
-        raise ValueError("TailRL checkpoint must not overwrite or live under the parent SFT checkpoint")
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"TailRL checkpoint already exists: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
     _strict_json(metadata, "checkpoint metadata")
     temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
     try:
@@ -1489,6 +1486,51 @@ def save_deployable_checkpoint(
     except Exception:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
+    return target
+
+
+def _preflight_checkpoint_target(
+    checkpoint_dir: str | os.PathLike[str],
+    *,
+    parent_sft_checkpoint: str | os.PathLike[str],
+) -> Path:
+    """Validate and probe a checkpoint destination without creating the target.
+
+    This check runs before a training step and is repeated immediately before
+    the atomic save.  The short-lived sibling directory verifies that the
+    resolved parent can create and remove entries; the final checkpoint path
+    itself is never reserved or pre-created.
+    """
+
+    requested = Path(checkpoint_dir).expanduser()
+    if requested.is_symlink():
+        raise FileExistsError(f"TailRL checkpoint already exists as a symlink: {requested}")
+    target = requested.resolve(strict=False)
+    parent = require_parent_sft_checkpoint(parent_sft_checkpoint)
+    if target == parent or parent in target.parents:
+        raise ValueError("TailRL checkpoint must not overwrite or live under the parent SFT checkpoint")
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"TailRL checkpoint already exists: {target}")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OSError(f"cannot create TailRL checkpoint parent directory: {target.parent}") from exc
+    if not target.parent.is_dir():
+        raise NotADirectoryError(f"TailRL checkpoint parent is not a directory: {target.parent}")
+
+    probe: Path | None = None
+    try:
+        probe = Path(tempfile.mkdtemp(prefix=f".{target.name}.preflight-", dir=target.parent))
+    except OSError as exc:
+        raise OSError(f"TailRL checkpoint parent is not writable: {target.parent}") from exc
+    finally:
+        if probe is not None:
+            probe.rmdir()
+
+    # Detect a target created concurrently while probing.  The save path
+    # repeats this check before writing its temporary sibling directory.
+    if requested.is_symlink() or target.exists() or target.is_symlink():
+        raise FileExistsError(f"TailRL checkpoint already exists: {target}")
     return target
 
 

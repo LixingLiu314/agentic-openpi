@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -222,6 +223,97 @@ def test_runtime_executes_one_4x8_step_clips_and_exports_deployable_checkpoint(t
     assert weighted_norms["demo"] == pytest.approx(0.2 * raw_norms["demo"])
     assert result.log["gradient_norm"]["same_step_joint_pre_clip"] == pytest.approx(optimizer.last_pre_clip_grad_norm)
     assert result.log["gradient_norm"]["same_step_joint_reconstruction_error"] == pytest.approx(0.0)
+    assert not list(experiment.output_dir.glob(".policy-1.preflight-*"))
+
+
+def test_existing_checkpoint_fails_before_any_training_state_changes(tmp_path: Path) -> None:
+    experiment = _experiment(tmp_path)
+    model = _TinyJointPolicy()
+    optimizer = GradientClippedAdamW(model.parameters(), max_grad_norm=0.05, lr=0.03)
+
+    # Populate Adam's state so the regression covers more than an empty fresh
+    # optimizer.  The runtime snapshot starts after this unrelated setup step.
+    model.weight.square().backward()
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    existing = experiment.output_dir / "policy-1"
+    existing.mkdir(parents=True)
+    marker = existing / "belongs-to-another-run"
+    marker.write_text("immutable")
+    calls = 0
+
+    def forbidden_logprob(_trajectories):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("checkpoint preflight must run before current_logprob_fn")
+
+    runtime = TailRLTrainingRuntime(
+        experiment=experiment,
+        model=model,
+        optimizer=optimizer,
+        parameter_audit=ParameterAudit(("weight",), (), 1, 0),
+        current_logprob_fn=forbidden_logprob,
+        device="cpu",
+        expected_policy_version="policy-0",
+        global_step=4,
+        completed_rounds=4,
+    )
+    before_model = copy.deepcopy(model.state_dict())
+    before_optimizer = copy.deepcopy(optimizer.state_dict())
+    before_step_calls = optimizer.step_calls
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        runtime.train_round(
+            _round(model),
+            next_policy_version="policy-1",
+            correction_source=_FixedSource(0.7),
+            demo_source=_FixedSource(-0.3),
+        )
+
+    torch.testing.assert_close(model.state_dict(), before_model, rtol=0, atol=0)
+    torch.testing.assert_close(optimizer.state_dict(), before_optimizer, rtol=0, atol=0)
+    assert optimizer.step_calls == before_step_calls
+    assert model.weight.grad is None
+    assert calls == 0
+    assert runtime.global_step == runtime.completed_rounds == 4
+    assert runtime.expected_policy_version == "policy-0"
+    assert marker.read_text() == "immutable"
+
+
+def test_checkpoint_preflight_rejects_parent_sft_descendant_without_creating_it(tmp_path: Path) -> None:
+    experiment = _experiment(tmp_path, correction=False, demo=False)
+    model = _TinyJointPolicy()
+    calls = 0
+
+    def forbidden_logprob(_trajectories):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("unsafe checkpoint target must fail before current_logprob_fn")
+
+    optimizer = GradientClippedAdamW(model.parameters(), max_grad_norm=0.05, lr=0.03)
+    runtime = TailRLTrainingRuntime(
+        experiment=experiment,
+        model=model,
+        optimizer=optimizer,
+        parameter_audit=ParameterAudit(("weight",), (), 1, 0),
+        current_logprob_fn=forbidden_logprob,
+        device="cpu",
+        expected_policy_version="policy-0",
+    )
+    unsafe_target = experiment.parent_sft_checkpoint / "tailrl" / "policy-1"
+
+    with pytest.raises(ValueError, match="parent SFT checkpoint"):
+        runtime.train_round(
+            _round(model),
+            next_policy_version="policy-1",
+            checkpoint_dir=unsafe_target,
+        )
+
+    assert calls == 0
+    assert optimizer.step_calls == 0
+    assert runtime.global_step == runtime.completed_rounds == 0
+    assert runtime.expected_policy_version == "policy-0"
+    assert not unsafe_target.parent.exists()
 
 
 def test_training_diagnostics_use_the_exact_stochastic_flow_matching_realization(tmp_path: Path) -> None:
