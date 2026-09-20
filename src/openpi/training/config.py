@@ -965,6 +965,58 @@ _CONFIGS = [
         ),
         policy_metadata={"reset_pose": [0, -1.5, 1.5, 0, 0, 0]},
     ),
+    # Building-block baseline — task prompt only, no CoT signal.
+    # Dataset: Datasets/building_block-2_lerobot
+    #   - 50 episodes / 26,987 frames, right-arm active, 3 AV1 cameras
+    #   - loaded directly from disk; no Hugging Face cache symlink is required
+    TrainConfig(
+        name="pi05_aloha_building_block_baseline",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=LeRobotAlohaDataConfig(
+            repo_id="lixing/aloha_building_block_2",
+            assets=AssetsConfig(
+                assets_dir="gs://openpi-assets/checkpoints/pi05_base/assets",
+                asset_id="trossen",
+            ),
+            use_delta_joint_actions=True,
+            adapt_to_pi=True,
+            base_config=DataConfig(
+                local_root=(
+                    "/media/raid/workspace/surongpeng/ws_lixing/openpi-RL/"
+                    "Datasets/building_block-2_lerobot"
+                ),
+                prompt_from_task=True,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "cam_high": "observation.images.cam_high",
+                                "cam_left_wrist": "observation.images.cam_left_wrist",
+                                "cam_right_wrist": "observation.images.cam_right_wrist",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="./checkpoints/pi05_base_pytorch",
+        num_train_steps=2_500,
+        batch_size=256,
+        save_interval=250,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=250,
+            peak_lr=2.5e-5,
+            decay_steps=2_500,
+            decay_lr=2.5e-6,
+        ),
+        policy_metadata={"reset_pose": [0, -1.5, 1.5, 0, 0, 0]},
+    ),
     # Eggplant+potato baseline (ignores subtask key in dataset).
     # Symlink: ln -sfn <project_root>/Datasets/eggplant_potato_gripper_binary $HF_HOME/lerobot/lixing/aloha_eggplant_potato
     TrainConfig(
