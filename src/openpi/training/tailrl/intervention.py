@@ -1,0 +1,968 @@
+"""Pure-Python control handover state machine for TailRL data collection.
+
+The state machine deliberately separates a *request* from the controller's
+acknowledgement.  A request moves the public state to :class:`ControlState.TRANSITION`;
+only :meth:`InterventionStateMachine.confirm_state_change` makes HUMAN, POLICY,
+RESET, or STOPPED effective.  Commands are always labelled with their actual
+source rather than inferred from the requested target.
+
+This module has no robot, ROS, or UI dependency.  Hardware adapters are
+expected to forward UI/physical-button requests, acknowledge them at a command
+boundary, and persist the returned immutable records.
+"""
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from dataclasses import replace
+from enum import StrEnum
+import math
+import time
+from typing import Any, ClassVar
+
+from openpi.training.tailrl.schema import ControlSource
+
+
+class ControlState(StrEnum):
+    """Operator-visible controller state."""
+
+    POLICY = "policy"
+    HUMAN = "human"
+    TRANSITION = "transition"
+    RESET = "reset"
+    STOPPED = "stopped"
+
+
+class EndReason(StrEnum):
+    """Episode-ending events; intervention is intentionally not an end reason."""
+
+    SUCCESS = "success"
+    FAILURE = "failure"
+    TIMEOUT = "timeout"
+    DATA_TRUNCATION = "data_truncation"
+    DEVICE_INTERRUPTION = "device_interruption"
+    OPERATOR_STOP = "operator_stop"
+
+
+class AutonomousBoundaryReason(StrEnum):
+    """Why the immutable autonomous-attempt boundary was captured."""
+
+    FIRST_HUMAN = "first_human"
+    SUCCESS = "success"
+    FAILURE = "failure"
+    TIMEOUT = "timeout"
+    DATA_TRUNCATION = "data_truncation"
+    DEVICE_INTERRUPTION = "device_interruption"
+    OPERATOR_STOP = "operator_stop"
+
+
+@dataclass(frozen=True)
+class StateChangeRequest:
+    """A requested, but not necessarily effective, control-state change."""
+
+    request_id: int
+    attempt_number: int
+    from_state: ControlState
+    target_state: ControlState
+    intervention_id: str | None
+    requested_at: float
+    requested_command_seq: int
+    reason: str | None
+    generation_token: int
+
+
+@dataclass(frozen=True)
+class ConfirmedStateChange:
+    """Request and acknowledgement metadata for an effective state change."""
+
+    request_id: int
+    attempt_number: int
+    from_state: ControlState
+    target_state: ControlState
+    intervention_id: str | None
+    requested_at: float
+    effective_at: float
+    requested_command_seq: int
+    effective_command_seq: int
+    reason: str | None
+    generation_token: int
+
+
+@dataclass(frozen=True)
+class AutonomousBoundary:
+    """First immutable end of the autonomous prefix of an attempt."""
+
+    attempt_number: int
+    reason: AutonomousBoundaryReason
+    timestamp: float
+    command_seq: int
+    intervention_id: str | None
+    request_id: int | None
+    requested_at: float | None
+    requested_command_seq: int | None
+
+
+@dataclass(frozen=True)
+class InterventionRecord:
+    """One effective HUMAN segment and its correction-quality review."""
+
+    intervention_id: str
+    attempt_number: int
+    request_id: int
+    requested_at: float
+    effective_at: float
+    requested_command_seq: int
+    effective_command_seq: int
+    ended_at: float | None = None
+    ended_command_seq: int | None = None
+    correction_valid: bool | None = None
+    exclusion_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class CommandRecord:
+    """One command actually emitted by the controller."""
+
+    command_id: int
+    attempt_number: int
+    observation_timestamp: float
+    command_timestamp: float
+    control_source: ControlSource
+    executed_action: Any
+    intervention_id: str | None
+    ever_intervened: bool
+    policy_raw_action: Any | None
+    action_conversion: Mapping[str, Any] | None
+    policy_generation_token: int | None
+    policy_chunk_id: int | None
+    policy_chunk_index: int | None
+    correction_valid: bool | None
+    correction_exclusion_reason: str | None
+
+
+@dataclass(frozen=True)
+class EndEvent:
+    """A terminal task event, kept separate from handover events."""
+
+    attempt_number: int
+    reason: EndReason
+    timestamp: float
+    command_seq: int
+    ever_intervened: bool
+
+
+@dataclass(frozen=True)
+class PolicyInferenceTicket:
+    """Generation-scoped permission for one asynchronous policy inference."""
+
+    inference_id: int
+    attempt_number: int
+    generation_token: int
+    observation_timestamp: float
+    requested_at: float
+
+
+@dataclass(frozen=True)
+class PolicyChunk:
+    """Accepted policy result, including how much of the chunk was consumed."""
+
+    chunk_id: int
+    inference_id: int
+    attempt_number: int
+    generation_token: int
+    observation_timestamp: float
+    completed_at: float
+    actions: tuple[Any, ...]
+    consumed_count: int = 0
+
+    @property
+    def remaining_actions(self) -> tuple[Any, ...]:
+        return self.actions[self.consumed_count :]
+
+
+@dataclass(frozen=True)
+class QueuedPolicyAction:
+    """A policy action removed from a currently valid chunk."""
+
+    action: Any
+    chunk_id: int
+    chunk_index: int
+    generation_token: int
+    observation_timestamp: float
+
+
+@dataclass(frozen=True)
+class CancelledPolicyChunk:
+    """Unexecuted suffix discarded at a control/generation boundary."""
+
+    chunk_id: int
+    generation_token: int
+    actions: tuple[Any, ...]
+    executed_prefix_length: int
+    cancelled_suffix: tuple[Any, ...]
+    cancelled_at: float
+    command_seq: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class RejectedPolicyResult:
+    """Diagnostic for an asynchronous result that was not installed."""
+
+    inference_id: int
+    generation_token: int
+    rejected_at: float
+    reason: str
+
+
+class InterventionStateMachine:
+    """Request/acknowledgement state machine for one or more attempts.
+
+    ``command_seq`` denotes the controller command boundary associated with an
+    event.  Callers may use zero-based or one-based IDs, but command records
+    themselves must be strictly increasing.  The default first command ID is
+    zero.
+    """
+
+    _ALLOWED_TARGETS: ClassVar[dict[ControlState, frozenset[ControlState]]] = {
+        ControlState.POLICY: frozenset({ControlState.HUMAN, ControlState.RESET, ControlState.STOPPED}),
+        ControlState.HUMAN: frozenset({ControlState.POLICY, ControlState.RESET, ControlState.STOPPED}),
+        ControlState.RESET: frozenset({ControlState.POLICY, ControlState.STOPPED}),
+        ControlState.STOPPED: frozenset({ControlState.RESET}),
+    }
+
+    def __init__(
+        self,
+        *,
+        debounce_seconds: float = 0.25,
+        clock: Callable[[], float] = time.monotonic,
+        first_command_id: int = 0,
+        initial_state: ControlState | str = ControlState.RESET,
+    ) -> None:
+        if isinstance(debounce_seconds, bool) or not isinstance(debounce_seconds, int | float):
+            raise TypeError("debounce_seconds must be a finite real number")
+        if not math.isfinite(debounce_seconds) or debounce_seconds < 0:
+            raise ValueError("debounce_seconds must be finite and non-negative")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+        if isinstance(first_command_id, bool) or not isinstance(first_command_id, int) or first_command_id < 0:
+            raise ValueError("first_command_id must be a non-negative integer")
+        state = self._as_state(initial_state)
+        if state not in (ControlState.RESET, ControlState.STOPPED):
+            raise ValueError("initial_state must be RESET or STOPPED")
+
+        self._clock = clock
+        self._debounce_seconds = float(debounce_seconds)
+        self._state = state
+        self._stable_state = state
+        self._pending_request: StateChangeRequest | None = None
+        self._request_counter = 0
+        self._last_toggle_at: float | None = None
+
+        self._attempt_number = 0
+        self._attempt_active = False
+        self._ever_intervened = False
+        self._autonomous_boundary: AutonomousBoundary | None = None
+        self._autonomous_boundaries: list[AutonomousBoundary] = []
+        self._active_intervention_id: str | None = None
+        self._intervention_counter = 0
+        self._end_event: EndEvent | None = None
+        self._end_events: list[EndEvent] = []
+
+        self._next_command_id = first_command_id
+        self._commands: list[CommandRecord] = []
+        self._requests: list[StateChangeRequest] = []
+        self._state_changes: list[ConfirmedStateChange] = []
+        self._interventions: list[InterventionRecord] = []
+
+        self._generation_token = 0
+        self._fresh_observation_not_before: float | None = None
+        self._inference_counter = 0
+        self._issued_inferences: dict[int, PolicyInferenceTicket] = {}
+        self._latest_installed_inference_id: int | None = None
+        self._chunk_counter = 0
+        self._policy_chunks: list[PolicyChunk] = []
+        self._active_chunk_index: int | None = None
+        self._cancelled_chunks: list[CancelledPolicyChunk] = []
+        self._rejected_results: list[RejectedPolicyResult] = []
+
+    @property
+    def state(self) -> ControlState:
+        return self._state
+
+    @property
+    def stable_state(self) -> ControlState:
+        """Last confirmed state while a request may display TRANSITION."""
+
+        return self._stable_state
+
+    @property
+    def pending_request(self) -> StateChangeRequest | None:
+        return self._pending_request
+
+    @property
+    def attempt_number(self) -> int:
+        return self._attempt_number
+
+    @property
+    def attempt_active(self) -> bool:
+        return self._attempt_active
+
+    @property
+    def ever_intervened(self) -> bool:
+        return self._ever_intervened
+
+    @property
+    def autonomous_boundary(self) -> AutonomousBoundary | None:
+        return self._autonomous_boundary
+
+    @property
+    def autonomous_boundaries(self) -> tuple[AutonomousBoundary, ...]:
+        return tuple(self._autonomous_boundaries)
+
+    @property
+    def active_intervention_id(self) -> str | None:
+        return self._active_intervention_id
+
+    @property
+    def end_event(self) -> EndEvent | None:
+        return self._end_event
+
+    @property
+    def end_events(self) -> tuple[EndEvent, ...]:
+        return tuple(self._end_events)
+
+    @property
+    def generation_token(self) -> int:
+        return self._generation_token
+
+    @property
+    def next_command_id(self) -> int:
+        return self._next_command_id
+
+    @property
+    def requires_fresh_policy_observation(self) -> bool:
+        return self._fresh_observation_not_before is not None
+
+    @property
+    def requests(self) -> tuple[StateChangeRequest, ...]:
+        return tuple(self._requests)
+
+    @property
+    def state_changes(self) -> tuple[ConfirmedStateChange, ...]:
+        return tuple(self._state_changes)
+
+    @property
+    def interventions(self) -> tuple[InterventionRecord, ...]:
+        return tuple(self._interventions)
+
+    @property
+    def commands(self) -> tuple[CommandRecord, ...]:
+        return tuple(self._commands)
+
+    @property
+    def policy_chunks(self) -> tuple[PolicyChunk, ...]:
+        return tuple(self._policy_chunks)
+
+    @property
+    def cancelled_policy_chunks(self) -> tuple[CancelledPolicyChunk, ...]:
+        return tuple(self._cancelled_chunks)
+
+    @property
+    def rejected_policy_results(self) -> tuple[RejectedPolicyResult, ...]:
+        return tuple(self._rejected_results)
+
+    def start_attempt(self, *, timestamp: float | None = None, command_seq: int | None = None) -> int:
+        """Leave RESET and start a new POLICY attempt from a fresh observation.
+
+        RESET is required so an old attempt cannot accidentally clear
+        ``ever_intervened`` merely by calling this method again.
+        """
+
+        if self._state is not ControlState.RESET or self._pending_request is not None:
+            raise RuntimeError("a new attempt can only start from confirmed RESET")
+        when = self._timestamp(timestamp)
+        sequence = self._sequence(command_seq)
+        self._attempt_number += 1
+        self._attempt_active = True
+        self._ever_intervened = False
+        self._autonomous_boundary = None
+        self._active_intervention_id = None
+        self._end_event = None
+        self._state = ControlState.POLICY
+        self._stable_state = ControlState.POLICY
+        self._last_toggle_at = None
+        self._invalidate_policy(reason="new_attempt", timestamp=when, command_seq=sequence)
+        self._fresh_observation_not_before = when
+        return self._generation_token
+
+    def request_toggle(
+        self,
+        *,
+        timestamp: float | None = None,
+        command_seq: int | None = None,
+        reason: str | None = "operator_toggle",
+    ) -> StateChangeRequest | None:
+        """Debounced POLICY/HUMAN toggle; ``None`` means a bounced event."""
+
+        when = self._timestamp(timestamp)
+        if self._last_toggle_at is not None:
+            elapsed = when - self._last_toggle_at
+            if elapsed < 0:
+                raise ValueError("toggle timestamps must be monotonic")
+            if elapsed < self._debounce_seconds:
+                return None
+        if self._pending_request is not None:
+            raise RuntimeError("a state-change request is already pending")
+        if self._stable_state is ControlState.POLICY:
+            target = ControlState.HUMAN
+        elif self._stable_state is ControlState.HUMAN:
+            target = ControlState.POLICY
+        else:
+            raise RuntimeError("toggle is only available from POLICY or HUMAN")
+        self._last_toggle_at = when
+        return self.request_state(target, timestamp=when, command_seq=command_seq, reason=reason)
+
+    def request_state(
+        self,
+        target_state: ControlState | str,
+        *,
+        timestamp: float | None = None,
+        command_seq: int | None = None,
+        reason: str | None = None,
+    ) -> StateChangeRequest:
+        """Request a control change and enter TRANSITION until acknowledged."""
+
+        if self._pending_request is not None:
+            raise RuntimeError("a state-change request is already pending")
+        source = self._stable_state
+        target = self._as_state(target_state)
+        if target is ControlState.TRANSITION:
+            raise ValueError("TRANSITION is entered by a request, not requested as a target")
+        if target not in self._ALLOWED_TARGETS[source]:
+            raise ValueError(f"state change {source.value} -> {target.value} is not allowed")
+        if target in (ControlState.HUMAN, ControlState.POLICY) and not self._attempt_active:
+            raise RuntimeError("POLICY/HUMAN changes require an active attempt")
+
+        when = self._timestamp(timestamp)
+        sequence = self._sequence(command_seq)
+        intervention_id: str | None = None
+        if target is ControlState.HUMAN:
+            self._intervention_counter += 1
+            intervention_id = f"intervention-{self._attempt_number}-{self._intervention_counter}"
+
+        self._request_counter += 1
+        request = StateChangeRequest(
+            request_id=self._request_counter,
+            attempt_number=self._attempt_number,
+            from_state=source,
+            target_state=target,
+            intervention_id=intervention_id,
+            requested_at=when,
+            requested_command_seq=sequence,
+            reason=reason,
+            generation_token=self._generation_token,
+        )
+        self._pending_request = request
+        self._requests.append(request)
+        self._state = ControlState.TRANSITION
+        return request
+
+    def cancel_state_change(self) -> StateChangeRequest:
+        """Cancel an unacknowledged request and restore the confirmed state."""
+
+        if self._pending_request is None:
+            raise RuntimeError("no state-change request is pending")
+        request = self._pending_request
+        self._pending_request = None
+        self._state = self._stable_state
+        return request
+
+    def confirm_state_change(
+        self,
+        request_id: int,
+        *,
+        effective_at: float | None = None,
+        effective_command_seq: int | None = None,
+    ) -> ConfirmedStateChange:
+        """Acknowledge a request at the controller's actual command boundary."""
+
+        request = self._pending_request
+        if request is None:
+            raise RuntimeError("no state-change request is pending")
+        if isinstance(request_id, bool) or request_id != request.request_id:
+            raise ValueError(f"pending request id is {request.request_id}, got {request_id!r}")
+        when = self._timestamp(effective_at)
+        sequence = self._sequence(effective_command_seq)
+        if when < request.requested_at:
+            raise ValueError("effective_at cannot precede requested_at")
+        if sequence < request.requested_command_seq:
+            raise ValueError("effective_command_seq cannot precede requested_command_seq")
+
+        target = request.target_state
+        source = request.from_state
+        self._pending_request = None
+        self._state = target
+        self._stable_state = target
+
+        if source is ControlState.HUMAN and target is not ControlState.HUMAN:
+            self._close_active_intervention(timestamp=when, command_seq=sequence)
+
+        if target is ControlState.HUMAN:
+            self._invalidate_policy(reason="entered_human", timestamp=when, command_seq=sequence)
+            self._begin_intervention(request, effective_at=when, effective_command_seq=sequence)
+        elif target is ControlState.POLICY:
+            self._invalidate_policy(reason="entered_policy", timestamp=when, command_seq=sequence)
+            self._fresh_observation_not_before = when
+        elif target is ControlState.RESET:
+            self._invalidate_policy(reason="entered_reset", timestamp=when, command_seq=sequence)
+            self._attempt_active = False
+        elif target is ControlState.STOPPED:
+            self._invalidate_policy(reason="entered_stopped", timestamp=when, command_seq=sequence)
+            self._attempt_active = False
+
+        change = ConfirmedStateChange(
+            request_id=request.request_id,
+            attempt_number=request.attempt_number,
+            from_state=source,
+            target_state=target,
+            intervention_id=request.intervention_id,
+            requested_at=request.requested_at,
+            effective_at=when,
+            requested_command_seq=request.requested_command_seq,
+            effective_command_seq=sequence,
+            reason=request.reason,
+            generation_token=self._generation_token,
+        )
+        self._state_changes.append(change)
+        return change
+
+    def begin_policy_inference(
+        self,
+        *,
+        observation_timestamp: float,
+        requested_at: float | None = None,
+    ) -> PolicyInferenceTicket:
+        """Issue a generation-bound ticket for asynchronous policy inference."""
+
+        if self._state is not ControlState.POLICY or self._pending_request is not None or not self._attempt_active:
+            raise RuntimeError("policy inference requires an active, confirmed POLICY state")
+        observation_time = self._timestamp(observation_timestamp)
+        if self._fresh_observation_not_before is not None and observation_time < self._fresh_observation_not_before:
+            raise ValueError(
+                "observation predates the latest POLICY boundary; acquire a fresh observation before inference"
+            )
+        self._inference_counter += 1
+        ticket = PolicyInferenceTicket(
+            inference_id=self._inference_counter,
+            attempt_number=self._attempt_number,
+            generation_token=self._generation_token,
+            observation_timestamp=observation_time,
+            requested_at=self._timestamp(requested_at),
+        )
+        self._issued_inferences[ticket.inference_id] = ticket
+        return ticket
+
+    def submit_policy_result(
+        self,
+        ticket: PolicyInferenceTicket,
+        actions: Iterable[Any],
+        *,
+        completed_at: float | None = None,
+        command_seq: int | None = None,
+    ) -> PolicyChunk | None:
+        """Install a current result or safely reject a stale asynchronous result."""
+
+        when = self._timestamp(completed_at)
+        issued = self._issued_inferences.pop(ticket.inference_id, None)
+        rejection_reason: str | None = None
+        if issued != ticket:
+            rejection_reason = "unknown_or_already_consumed_ticket"
+        elif ticket.generation_token != self._generation_token:
+            rejection_reason = "stale_generation"
+        elif ticket.attempt_number != self._attempt_number:
+            rejection_reason = "stale_attempt"
+        elif self._state is not ControlState.POLICY or self._pending_request is not None:
+            rejection_reason = "policy_not_effective"
+        elif (
+            self._latest_installed_inference_id is not None
+            and ticket.inference_id < self._latest_installed_inference_id
+        ):
+            rejection_reason = "superseded_inference"
+        elif (
+            self._fresh_observation_not_before is not None
+            and ticket.observation_timestamp < self._fresh_observation_not_before
+        ):
+            rejection_reason = "stale_observation"
+
+        if rejection_reason is not None:
+            self._rejected_results.append(
+                RejectedPolicyResult(
+                    inference_id=ticket.inference_id,
+                    generation_token=ticket.generation_token,
+                    rejected_at=when,
+                    reason=rejection_reason,
+                )
+            )
+            return None
+
+        action_tuple = tuple(actions)
+        if not action_tuple:
+            raise ValueError("a policy chunk must contain at least one action")
+        sequence = self._sequence(command_seq)
+        self._cancel_active_chunk(timestamp=when, command_seq=sequence, reason="policy_chunk_replaced")
+        self._chunk_counter += 1
+        chunk = PolicyChunk(
+            chunk_id=self._chunk_counter,
+            inference_id=ticket.inference_id,
+            attempt_number=ticket.attempt_number,
+            generation_token=ticket.generation_token,
+            observation_timestamp=ticket.observation_timestamp,
+            completed_at=when,
+            actions=action_tuple,
+        )
+        self._policy_chunks.append(chunk)
+        self._active_chunk_index = len(self._policy_chunks) - 1
+        self._latest_installed_inference_id = ticket.inference_id
+        self._fresh_observation_not_before = None
+        return chunk
+
+    def consume_policy_action(self) -> QueuedPolicyAction:
+        """Remove and return the next action from the valid policy chunk."""
+
+        if self._state is not ControlState.POLICY or self._pending_request is not None:
+            raise RuntimeError("policy actions can only be consumed in confirmed POLICY state")
+        if self._active_chunk_index is None:
+            raise RuntimeError("no policy action chunk is available")
+        chunk = self._policy_chunks[self._active_chunk_index]
+        if chunk.generation_token != self._generation_token or not chunk.remaining_actions:
+            raise RuntimeError("the active policy action chunk is stale or exhausted")
+        chunk_index = chunk.consumed_count
+        queued = QueuedPolicyAction(
+            action=chunk.actions[chunk_index],
+            chunk_id=chunk.chunk_id,
+            chunk_index=chunk_index,
+            generation_token=chunk.generation_token,
+            observation_timestamp=chunk.observation_timestamp,
+        )
+        updated = replace(chunk, consumed_count=chunk_index + 1)
+        self._policy_chunks[self._active_chunk_index] = updated
+        if not updated.remaining_actions:
+            self._active_chunk_index = None
+        return queued
+
+    def record_command(
+        self,
+        *,
+        observation_timestamp: float,
+        command_timestamp: float,
+        control_source: ControlSource | ControlState | str,
+        executed_action: Any,
+        command_id: int | None = None,
+        policy_raw_action: Any | None = None,
+        action_conversion: Mapping[str, Any] | None = None,
+        queued_policy_action: QueuedPolicyAction | None = None,
+    ) -> CommandRecord:
+        """Record the actual source and action of one emitted command."""
+
+        source = self._as_source(control_source)
+        self._validate_source_for_state(source)
+        observation_time = self._timestamp(observation_timestamp)
+        command_time = self._timestamp(command_timestamp)
+        if command_time < observation_time:
+            raise ValueError("command_timestamp cannot precede observation_timestamp")
+
+        if command_id is None:
+            actual_command_id = self._next_command_id
+        else:
+            actual_command_id = self._sequence(command_id)
+            if actual_command_id < self._next_command_id:
+                raise ValueError(f"command_id must be at least {self._next_command_id}, got {actual_command_id}")
+        generation: int | None = None
+        chunk_id: int | None = None
+        chunk_index: int | None = None
+        if queued_policy_action is not None:
+            if source is not ControlSource.POLICY:
+                raise ValueError("queued_policy_action is only valid for POLICY commands")
+            if queued_policy_action.generation_token != self._generation_token:
+                raise ValueError("queued_policy_action has a stale generation token")
+            generation = queued_policy_action.generation_token
+            chunk_id = queued_policy_action.chunk_id
+            chunk_index = queued_policy_action.chunk_index
+            if policy_raw_action is None:
+                policy_raw_action = queued_policy_action.action
+
+        conversion = dict(action_conversion) if action_conversion is not None else None
+        self._next_command_id = actual_command_id + 1
+
+        intervention_id = (
+            self._active_intervention_id if source in (ControlSource.HUMAN, ControlSource.TRANSITION) else None
+        )
+        if source is ControlSource.HUMAN:
+            correction_valid, exclusion_reason = self._active_correction_quality()
+        elif source is ControlSource.TRANSITION:
+            correction_valid, exclusion_reason = False, "transition_control"
+        elif source is ControlSource.RESET:
+            correction_valid, exclusion_reason = False, "reset_control"
+        else:
+            correction_valid, exclusion_reason = False, "policy_control"
+
+        record = CommandRecord(
+            command_id=actual_command_id,
+            attempt_number=self._attempt_number,
+            observation_timestamp=observation_time,
+            command_timestamp=command_time,
+            control_source=source,
+            executed_action=executed_action,
+            intervention_id=intervention_id,
+            ever_intervened=self._ever_intervened,
+            policy_raw_action=policy_raw_action,
+            action_conversion=conversion,
+            policy_generation_token=generation,
+            policy_chunk_id=chunk_id,
+            policy_chunk_index=chunk_index,
+            correction_valid=correction_valid,
+            correction_exclusion_reason=exclusion_reason,
+        )
+        self._commands.append(record)
+        return record
+
+    def mark_correction(
+        self,
+        intervention_id: str,
+        *,
+        valid: bool,
+        exclusion_reason: str | None = None,
+    ) -> InterventionRecord:
+        """Review one HUMAN segment and propagate quality to its commands."""
+
+        if not isinstance(valid, bool):
+            raise TypeError("valid must be a bool")
+        if exclusion_reason is not None and not isinstance(exclusion_reason, str):
+            raise TypeError("exclusion_reason must be a string or None")
+        if valid and exclusion_reason is not None:
+            raise ValueError("a valid correction cannot have an exclusion_reason")
+        if not valid and (exclusion_reason is None or not exclusion_reason.strip()):
+            raise ValueError("an invalid correction requires a non-empty exclusion_reason")
+
+        for index, intervention in enumerate(self._interventions):
+            if intervention.intervention_id != intervention_id:
+                continue
+            updated = replace(
+                intervention,
+                correction_valid=valid,
+                exclusion_reason=exclusion_reason,
+            )
+            self._interventions[index] = updated
+            for command_index, command in enumerate(self._commands):
+                if command.intervention_id == intervention_id and command.control_source is ControlSource.HUMAN:
+                    self._commands[command_index] = replace(
+                        command,
+                        correction_valid=valid,
+                        correction_exclusion_reason=exclusion_reason,
+                    )
+            return updated
+        raise KeyError(f"unknown intervention_id {intervention_id!r}")
+
+    def end_attempt(
+        self,
+        reason: EndReason | str,
+        *,
+        timestamp: float | None = None,
+        command_seq: int | None = None,
+    ) -> EndEvent:
+        """Record a task terminal event without manufacturing an intervention."""
+
+        if not self._attempt_active:
+            raise RuntimeError("no attempt is active")
+        if self._end_event is not None:
+            raise RuntimeError("the attempt already has an end event")
+        end_reason = self._as_end_reason(reason)
+        when = self._timestamp(timestamp)
+        sequence = self._sequence(command_seq)
+
+        if self._pending_request is not None:
+            self._pending_request = None
+        self._close_active_intervention(timestamp=when, command_seq=sequence)
+        if self._autonomous_boundary is None:
+            boundary = AutonomousBoundary(
+                attempt_number=self._attempt_number,
+                reason=AutonomousBoundaryReason(end_reason.value),
+                timestamp=when,
+                command_seq=sequence,
+                intervention_id=None,
+                request_id=None,
+                requested_at=None,
+                requested_command_seq=None,
+            )
+            self._autonomous_boundary = boundary
+            self._autonomous_boundaries.append(boundary)
+        event = EndEvent(
+            attempt_number=self._attempt_number,
+            reason=end_reason,
+            timestamp=when,
+            command_seq=sequence,
+            ever_intervened=self._ever_intervened,
+        )
+        self._end_event = event
+        self._end_events.append(event)
+        self._attempt_active = False
+        self._state = ControlState.STOPPED
+        self._stable_state = ControlState.STOPPED
+        self._invalidate_policy(reason=f"attempt_ended:{end_reason.value}", timestamp=when, command_seq=sequence)
+        return event
+
+    def _begin_intervention(
+        self,
+        request: StateChangeRequest,
+        *,
+        effective_at: float,
+        effective_command_seq: int,
+    ) -> None:
+        if self._active_intervention_id is not None:
+            raise RuntimeError("an intervention is already active")
+        intervention_id = request.intervention_id
+        if intervention_id is None:
+            raise RuntimeError("a HUMAN request is missing intervention_id")
+        intervention = InterventionRecord(
+            intervention_id=intervention_id,
+            attempt_number=self._attempt_number,
+            request_id=request.request_id,
+            requested_at=request.requested_at,
+            effective_at=effective_at,
+            requested_command_seq=request.requested_command_seq,
+            effective_command_seq=effective_command_seq,
+        )
+        self._interventions.append(intervention)
+        self._active_intervention_id = intervention_id
+        self._ever_intervened = True
+        if self._autonomous_boundary is None:
+            boundary = AutonomousBoundary(
+                attempt_number=self._attempt_number,
+                reason=AutonomousBoundaryReason.FIRST_HUMAN,
+                timestamp=effective_at,
+                command_seq=effective_command_seq,
+                intervention_id=intervention_id,
+                request_id=request.request_id,
+                requested_at=request.requested_at,
+                requested_command_seq=request.requested_command_seq,
+            )
+            self._autonomous_boundary = boundary
+            self._autonomous_boundaries.append(boundary)
+
+    def _close_active_intervention(self, *, timestamp: float, command_seq: int) -> None:
+        if self._active_intervention_id is None:
+            return
+        for index, intervention in enumerate(self._interventions):
+            if intervention.intervention_id == self._active_intervention_id:
+                self._interventions[index] = replace(
+                    intervention,
+                    ended_at=timestamp,
+                    ended_command_seq=command_seq,
+                )
+                self._active_intervention_id = None
+                return
+        raise RuntimeError("active intervention record is missing")
+
+    def _active_correction_quality(self) -> tuple[bool | None, str | None]:
+        if self._active_intervention_id is None:
+            raise RuntimeError("a HUMAN command requires an active intervention")
+        for intervention in reversed(self._interventions):
+            if intervention.intervention_id == self._active_intervention_id:
+                return intervention.correction_valid, intervention.exclusion_reason
+        raise RuntimeError("active intervention record is missing")
+
+    def _invalidate_policy(self, *, reason: str, timestamp: float, command_seq: int) -> None:
+        self._cancel_active_chunk(timestamp=timestamp, command_seq=command_seq, reason=reason)
+        self._generation_token += 1
+        self._latest_installed_inference_id = None
+        self._fresh_observation_not_before = None
+
+    def _cancel_active_chunk(self, *, timestamp: float, command_seq: int, reason: str) -> None:
+        if self._active_chunk_index is None:
+            return
+        chunk = self._policy_chunks[self._active_chunk_index]
+        suffix = chunk.remaining_actions
+        if suffix:
+            self._cancelled_chunks.append(
+                CancelledPolicyChunk(
+                    chunk_id=chunk.chunk_id,
+                    generation_token=chunk.generation_token,
+                    actions=chunk.actions,
+                    executed_prefix_length=chunk.consumed_count,
+                    cancelled_suffix=suffix,
+                    cancelled_at=timestamp,
+                    command_seq=command_seq,
+                    reason=reason,
+                )
+            )
+        self._active_chunk_index = None
+
+    def _validate_source_for_state(self, source: ControlSource) -> None:
+        if self._state is ControlState.STOPPED:
+            raise RuntimeError("commands cannot be recorded while STOPPED")
+        if self._state is ControlState.TRANSITION:
+            request = self._pending_request
+            if request is None:
+                raise RuntimeError("TRANSITION has no pending request")
+            previous_source = ControlSource(request.from_state.value)
+            if source not in (previous_source, ControlSource.TRANSITION):
+                raise ValueError(f"actual source during transition must be {previous_source.value} or transition")
+            return
+        expected = ControlSource(self._state.value)
+        if source not in (expected, ControlSource.TRANSITION):
+            raise ValueError(f"actual source {source.value} is inconsistent with state {self._state.value}")
+
+    def _timestamp(self, value: float | None) -> float:
+        result = self._clock() if value is None else value
+        if isinstance(result, bool) or not isinstance(result, int | float) or not math.isfinite(result) or result < 0:
+            raise ValueError("timestamps must be finite non-negative real numbers")
+        return float(result)
+
+    def _sequence(self, value: int | None) -> int:
+        result = self._next_command_id if value is None else value
+        if isinstance(result, bool) or not isinstance(result, int) or result < 0:
+            raise ValueError("command_seq must be a non-negative integer")
+        return result
+
+    @staticmethod
+    def _as_state(value: ControlState | str) -> ControlState:
+        try:
+            return ControlState(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid control state {value!r}") from exc
+
+    @staticmethod
+    def _as_source(value: ControlSource | ControlState | str) -> ControlSource:
+        if value in (ControlState.STOPPED, ControlSource.STOPPED, "stopped"):
+            raise ValueError("STOPPED is not a command source")
+        try:
+            return ControlSource(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid control source {value!r}") from exc
+
+    @staticmethod
+    def _as_end_reason(value: EndReason | str) -> EndReason:
+        try:
+            return EndReason(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid end reason {value!r}") from exc
+
+
+__all__ = [
+    "AutonomousBoundary",
+    "AutonomousBoundaryReason",
+    "CancelledPolicyChunk",
+    "CommandRecord",
+    "ConfirmedStateChange",
+    "ControlSource",
+    "ControlState",
+    "EndEvent",
+    "EndReason",
+    "InterventionRecord",
+    "InterventionStateMachine",
+    "PolicyChunk",
+    "PolicyInferenceTicket",
+    "QueuedPolicyAction",
+    "RejectedPolicyResult",
+    "StateChangeRequest",
+]
