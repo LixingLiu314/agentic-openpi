@@ -165,6 +165,10 @@ def test_tailrl_policy_emits_roundtrippable_full_trace_and_transforms_only_actio
         "preprocessing_version": "pi05-pytorch-inference-v1",
         "action_normalization_id": "building-block-norm-v1",
         "sampler_version": flow_sde_codec.FLOW_SDE_SAMPLER_VERSION,
+        "tailrl_network_action_horizon": 50,
+        "tailrl_network_action_dim": 32,
+        "tailrl_max_executed_action_horizon": 25,
+        "tailrl_robot_action_dim": 14,
     }
     result = policy.infer(_observation())
 

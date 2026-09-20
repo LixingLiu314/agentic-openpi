@@ -138,6 +138,10 @@ class Policy(BasePolicy):
                 "preprocessing_version": tailrl_inference_config.preprocessing_version,
                 "action_normalization_id": tailrl_inference_config.action_normalization_id,
                 "sampler_version": tailrl_inference_config.sampler_version,
+                "tailrl_network_action_horizon": TAILRL_NETWORK_ACTION_HORIZON,
+                "tailrl_network_action_dim": TAILRL_NETWORK_ACTION_DIM,
+                "tailrl_max_executed_action_horizon": tailrl_inference_config.executed_action_horizon,
+                "tailrl_robot_action_dim": TAILRL_REAL_ACTION_DIM,
             }
 
         if self._is_pytorch_model:
