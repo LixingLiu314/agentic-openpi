@@ -1,0 +1,957 @@
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from openpi.training.tailrl import dataset
+from openpi.training.tailrl import flow_sde
+from openpi.training.tailrl import flow_sde_codec
+from openpi.training.tailrl import observation_codec
+from openpi.training.tailrl import schema
+
+
+def _velocity(state: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
+    return 0.15 * state - 0.05 * time[:, None, None]
+
+
+def _trace(decision_id: str, *, observation_timestamp: float = 1.0) -> schema.FlowSDETrace:
+    sample = flow_sde.sample_flow_sde(
+        _velocity,
+        torch.linspace(-1.0, 1.0, 6, dtype=torch.float64).reshape(1, 3, 2),
+        flow_sde.FlowSDEConfig(num_steps=3, noise_level=0.35, ignore_last_step=True),
+        stochastic_step=1,
+        generator=torch.Generator().manual_seed(7),
+    )
+    return flow_sde_codec.flow_sample_to_trace(
+        sample,
+        decision_id=decision_id,
+        observation_timestamp=observation_timestamp,
+        preprocessing_version="pi05-v1",
+        action_normalization_id="building-block-v1",
+    )
+
+
+def _score(reward: float, *, timestamp: float = 1.2, scoring_version: str = "staged_terminal_v1"):
+    return schema.EpisodeScore(
+        annotation_status=schema.AnnotationStatus.ANNOTATED,
+        scoring_version=scoring_version,
+        r_autonomous=reward,
+        autonomous_success=reward == 1.0,
+        assisted_success=False,
+        score_timestamp=timestamp,
+        annotation_timestamp=timestamp + 0.1,
+    )
+
+
+def _episode(
+    group_index: int,
+    member: int,
+    *,
+    round_id: str = "round-0",
+    policy_version: str = "policy-0",
+    scoring_version: str = "staged_terminal_v1",
+) -> schema.RolloutEpisode:
+    episode_id = f"episode-{group_index}-{member}"
+    decision_id = f"{episode_id}/decision-0"
+    trace = _trace(decision_id)
+    steps = tuple(
+        schema.RolloutStep(
+            step_index=index,
+            command_id=f"{episode_id}/command-{index}",
+            observation_timestamp=1.0 + 0.05 * index,
+            command_timestamp=1.05 + 0.05 * index,
+            control_source=schema.ControlSource.POLICY,
+            observation={"state": [member, index], "image_ref": f"obs-{episode_id}-{index}"},
+            executed_action=[0.1 * index, -0.1 * index],
+            policy_decision_id=decision_id,
+            raw_policy_action=[0.1 * index, -0.1 * index],
+            action_chunk_index=index,
+        )
+        for index in range(2)
+    )
+    reward = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 0.4, 0.2)[member]
+    boundary = schema.AutonomousBoundary(
+        reason=schema.TerminationReason.TIMEOUT,
+        timestamp=1.2,
+        command_step_index=1,
+    )
+    terminal = schema.RolloutEvent(
+        event_id=f"{episode_id}/terminal",
+        event_type=schema.RolloutEventType.AUTONOMOUS_TERMINATED,
+        timestamp=1.2,
+        command_step_index=1,
+        termination_reason=schema.TerminationReason.TIMEOUT,
+    )
+    if scoring_version == "binary_v1":
+        reward = float(member == 7)
+    return schema.RolloutEpisode(
+        round_id=round_id,
+        policy_version=policy_version,
+        group_id=f"group-{group_index}",
+        episode_id=episode_id,
+        initial_config_id=f"reset-{group_index}",
+        initial_config={"slot": group_index},
+        steps=steps,
+        events=(terminal,),
+        flow_sde_traces=(trace,),
+        autonomous_boundary=boundary,
+        score=_score(reward, scoring_version=scoring_version),
+    )
+
+
+def _identity(episode: schema.RolloutEpisode, member: int) -> dict[str, object]:
+    return {
+        "round_id": episode.round_id,
+        "policy_version": episode.policy_version,
+        "group_id": episode.group_id,
+        "episode_id": episode.episode_id,
+        "initial_config_id": episode.initial_config_id,
+        "member_index": member,
+    }
+
+
+def _tailrl_wire(episode: schema.RolloutEpisode) -> dict[str, object]:
+    trace = episode.flow_sde_traces[0]
+    return {
+        "backend": "flow_sde",
+        "decision_id": trace.decision_id,
+        "policy_version": episode.policy_version,
+        "preprocessing_version": trace.preprocessing_version,
+        "action_normalization_id": trace.action_normalization_id,
+        "sampler_version": trace.sampler_version,
+        "observation_timestamp": trace.observation_timestamp,
+        "network_action_shape": [3, 2],
+        "maximum_executed_action_shape": [3, 2],
+        "flow_sde_trace": trace.to_dict(),
+    }
+
+
+def _fake_observation_ref(*, kind: str, inference_index: int, key: str) -> dict[str, object]:
+    digest = "0" * 64
+    return {
+        "codec_version": observation_codec.OBSERVATION_CODEC_VERSION,
+        "kind": kind,
+        "inference_index": inference_index,
+        "npz_path": key,
+        "npz_sha256": digest,
+        "manifest_path": f"{key}.manifest.json",
+        "manifest_sha256": digest,
+    }
+
+
+def _collection_records(episode: schema.RolloutEpisode, member: int) -> list[dict[str, object]]:
+    identity = _identity(episode, member)
+    trace = episode.flow_sde_traces[0]
+    observation_ref = _fake_observation_ref(
+        kind="policy_inference",
+        inference_index=member,
+        key=f"{episode.episode_id}/policy-observation",
+    )
+    records: list[dict[str, object]] = [
+        {
+            "record_type": "attempt_started",
+            **identity,
+            "reset_config_id": episode.initial_config_id,
+            "initial_config_metadata": episode.initial_config,
+            "monotonic_timestamp": 0.9,
+        },
+        {
+            "record_type": "policy_decision",
+            **identity,
+            "tailrl": _tailrl_wire(episode),
+            "observation_ref": observation_ref,
+            "policy_chunk_id": 0,
+            "policy_chunk_generation": 0,
+            "maximum_executed_steps": 3,
+        },
+    ]
+    records.extend(
+        [
+            {
+                "record_type": "control_step",
+                **identity,
+                "command_id": step.command_id,
+                "source": "policy",
+                "observation_timestamp": step.observation_timestamp,
+                "command_timestamp": step.command_timestamp,
+                "raw_prediction": step.raw_policy_action,
+                "executed_command": step.executed_action,
+                "action_conversion": {},
+                "observation_ref": observation_ref,
+                "chunk_metadata": {
+                    "chunk_id": 0,
+                    "chunk_index": step.action_chunk_index,
+                    "generation": 0,
+                    "policy_decision_id": trace.decision_id,
+                },
+                "correction_valid": False,
+            }
+            for step in episode.steps
+        ]
+    )
+    records.extend(
+        [
+            {
+                "record_type": "attempt_ended",
+                **identity,
+                "autonomous_boundary": {
+                    "reason": "timeout",
+                    "timestamp": 1.2,
+                    "intervention_id": None,
+                },
+                "scoring_version": episode.score.scoring_version,
+                "assisted_success": False,
+            },
+            {
+                "record_type": "terminal_annotation",
+                **identity,
+                "annotation": {
+                    "reward": episode.score.r_autonomous,
+                    "scoring_version": episode.score.scoring_version,
+                    "autonomous_boundary_timestamp": 1.2,
+                    "annotated_at": 1.3,
+                },
+            },
+        ]
+    )
+    return records
+
+
+def _collection_records_with_pending_human(
+    episode: schema.RolloutEpisode,
+    member: int,
+) -> list[dict[str, object]]:
+    records = _collection_records(episode, member)
+    identity = _identity(episode, member)
+    human = {
+        "record_type": "control_step",
+        **identity,
+        "command_id": "human-command",
+        "source": "human",
+        "observation_timestamp": 1.25,
+        "command_timestamp": 1.3,
+        "raw_prediction": None,
+        "executed_command": [0.7, -0.2],
+        "action_conversion": {},
+        "chunk_metadata": None,
+        "observation_ref": _fake_observation_ref(
+            kind=f"human_control_{episode.episode_id}",
+            inference_index=2,
+            key=f"{episode.episode_id}/human-observation",
+        ),
+        "intervention_id": "intervention-0",
+        "ever_intervened": True,
+        "correction_valid": None,
+        "correction_exclusion_reason": None,
+    }
+    ended_index = next(index for index, record in enumerate(records) if record["record_type"] == "attempt_ended")
+    records.insert(ended_index, human)
+    ended = records[ended_index + 1]
+    ended["autonomous_boundary"] = {
+        "reason": "first_human",
+        "timestamp": 1.2,
+        "intervention_id": "intervention-0",
+    }
+    return records
+
+
+def _collection_header(episode: schema.RolloutEpisode) -> dict[str, object]:
+    trace = episode.flow_sde_traces[0]
+    return {
+        "record_type": "collection_opened",
+        "round_id": episode.round_id,
+        "policy_version": episode.policy_version,
+        "group_id": None,
+        "episode_id": None,
+        "initial_config_id": None,
+        "member_index": None,
+        "tailrl_protocol": {
+            "tailrl_backend": "flow_sde",
+            "policy_version": episode.policy_version,
+            "preprocessing_version": trace.preprocessing_version,
+            "action_normalization_id": trace.action_normalization_id,
+            "sampler_version": trace.sampler_version,
+        },
+        "group_size": 8,
+        "groups_per_round": 4,
+        "scoring_version": episode.score.scoring_version,
+    }
+
+
+def _write_direct_collection(
+    path: Path,
+    records: list[dict[str, object]],
+    episode: schema.RolloutEpisode,
+) -> None:
+    all_records = [_collection_header(episode), *records]
+    path.write_text("".join(json.dumps(record) + "\n" for record in all_records))
+
+
+@pytest.fixture(scope="module")
+def complete_round() -> tuple[schema.RolloutEpisode, ...]:
+    return tuple(_episode(group, member) for group in range(4) for member in range(8))
+
+
+def test_save_and_load_collection_jsonl_with_required_trace_sidecars(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    collection = tmp_path / "collection.jsonl"
+    collection.write_text(json.dumps({"record_type": "collection_opened", "wall_timestamp": 1.0}) + "\n")
+
+    sidecars = dataset.save_rollout_jsonl(collection, complete_round, append=True)
+    loaded = dataset.load_rollout_jsonl(collection)
+
+    assert len(sidecars) == len(loaded) == 32
+    assert [episode.to_dict() for episode in loaded] == [episode.to_dict() for episode in complete_round]
+    assert json.loads(collection.read_text().splitlines()[0])["record_type"] == "collection_opened"
+
+
+def test_assembler_keeps_original_trace_and_restricts_to_executed_prefix(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    result = dataset.assemble_on_policy_round(
+        complete_round,
+        expected_scoring_version="staged_terminal_v1",
+    )
+
+    assert result.round_id == "round-0"
+    assert result.policy_version == "policy-0"
+    assert result.scoring_version == "staged_terminal_v1"
+    assert len(result.trajectories) == 32
+    trajectory = result.trajectories[0]
+    payload = trajectory.transition_payload
+    assert isinstance(payload, dataset.TrajectoryReplayPayload)
+    assert len(payload.decisions) == 1
+    decision = payload.decisions[0]
+    assert isinstance(decision, dataset.PolicyDecisionReplay)
+    assert decision.observation == {"state": [0, 0], "image_ref": "obs-episode-0-0-0"}
+    assert decision.executed_chunk_indices == (0, 1)
+    assert torch.as_tensor(decision.trace.executed_action_mask).sum().item() == 6
+    assert decision.effective_action_mask.sum().item() == 4
+    assert not decision.effective_action_mask[:, 2].any()
+    assert torch.as_tensor(decision.trace.backend_record["valid_action_mask"]).sum().item() == 6
+    torch.testing.assert_close(trajectory.saved_old_log_probs, decision.transition_record.old_logprob.cpu())
+    assert trajectory.decision_mask.tolist() == [True]
+
+
+def test_observation_loader_receives_reference_step_trace_and_episode(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    calls = []
+
+    def loader(episode, step, trace):
+        calls.append((episode.episode_id, step.action_chunk_index, trace.decision_id))
+        return {"loaded": step.observation["image_ref"]}
+
+    result = dataset.assemble_on_policy_round(complete_round, observation_loader=loader)
+    first_payload = result.trajectories[0].transition_payload
+    assert isinstance(first_payload, dataset.TrajectoryReplayPayload)
+    assert first_payload.decisions[0].observation == {"loaded": "obs-episode-0-0-0"}
+    assert len(calls) == 32
+
+
+def test_assisted_outcome_and_returned_policy_never_change_autonomous_trajectory(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    pre_trace = base.flow_sde_traces[0]
+    intervention_id = "intervention-0"
+    boundary = schema.AutonomousBoundary(
+        reason=schema.TerminationReason.FIRST_INTERVENTION,
+        timestamp=1.2,
+        command_step_index=1,
+        intervention_id=intervention_id,
+    )
+    human = schema.RolloutStep(
+        step_index=2,
+        command_id="human-2",
+        observation_timestamp=1.3,
+        command_timestamp=1.35,
+        control_source=schema.ControlSource.HUMAN,
+        observation={"state": [9]},
+        executed_action=[0.9, 0.9],
+        intervention_id=intervention_id,
+        ever_intervened=True,
+    )
+    returned_decision_id = f"{base.episode_id}/returned-decision"
+    returned = schema.RolloutStep(
+        step_index=3,
+        command_id="returned-3",
+        observation_timestamp=1.4,
+        command_timestamp=1.45,
+        control_source=schema.ControlSource.POLICY,
+        observation={"state": [10]},
+        executed_action=[1.0, 1.0],
+        policy_decision_id=returned_decision_id,
+        action_chunk_index=0,
+        ever_intervened=True,
+    )
+    returned_trace = _trace(returned_decision_id, observation_timestamp=1.4)
+    events = (
+        schema.RolloutEvent(
+            event_id="takeover",
+            event_type=schema.RolloutEventType.TAKEOVER_EFFECTIVE,
+            timestamp=1.2,
+            command_step_index=1,
+            intervention_id=intervention_id,
+        ),
+        schema.RolloutEvent(
+            event_id="terminal",
+            event_type=schema.RolloutEventType.AUTONOMOUS_TERMINATED,
+            timestamp=1.2,
+            command_step_index=1,
+            intervention_id=None,
+            termination_reason=schema.TerminationReason.FIRST_INTERVENTION,
+        ),
+    )
+    assisted_score = replace(
+        _score(0.4),
+        assisted_success=True,
+        assisted_score=1.0,
+    )
+    assisted_episode = replace(
+        base,
+        steps=(*base.steps, human, returned),
+        events=events,
+        flow_sde_traces=(pre_trace, returned_trace),
+        autonomous_boundary=boundary,
+        score=assisted_score,
+    )
+
+    trajectory = dataset.assemble_on_policy_trajectory(assisted_episode)
+    payload = trajectory.transition_payload
+    assert isinstance(payload, dataset.TrajectoryReplayPayload)
+    assert trajectory.reward == pytest.approx(0.4)
+    assert [decision.decision_id for decision in payload.decisions] == [pre_trace.decision_id]
+    assert trajectory.saved_old_log_probs.numel() == 1
+
+
+def test_noncontiguous_or_duplicate_chunk_prefix_is_rejected(complete_round: tuple[schema.RolloutEpisode, ...]) -> None:
+    base = complete_round[0]
+    bad_second = replace(base.steps[1], action_chunk_index=2)
+    bad_episode = replace(base, steps=(base.steps[0], bad_second))
+
+    with pytest.raises(ValueError, match="contiguous chunk prefix"):
+        dataset.assemble_on_policy_trajectory(bad_episode)
+
+
+def test_server_trace_and_runner_control_timestamps_are_independent(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    server_clock_trace = replace(base.flow_sde_traces[0], observation_timestamp=1_700_000_000.5)
+    episode = replace(base, flow_sde_traces=(server_clock_trace,))
+
+    trajectory = dataset.assemble_on_policy_trajectory(episode)
+
+    payload = trajectory.transition_payload
+    assert isinstance(payload, dataset.TrajectoryReplayPayload)
+    assert payload.decisions[0].trace.observation_timestamp == pytest.approx(1_700_000_000.5)
+    assert payload.decisions[0].policy_steps[0].observation_timestamp == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("case", ["pending", "truncation"])
+def test_pending_score_and_truncation_are_rejected(
+    complete_round: tuple[schema.RolloutEpisode, ...], case: str
+) -> None:
+    episodes = list(complete_round)
+    base = episodes[0]
+    if case == "pending":
+        episodes[0] = replace(base, score=schema.EpisodeScore.pending("staged_terminal_v1"))
+        match = "pending score"
+    else:
+        boundary = replace(base.autonomous_boundary, reason=schema.TerminationReason.DATA_TRUNCATION)
+        terminal = replace(
+            base.events[0],
+            termination_reason=schema.TerminationReason.DATA_TRUNCATION,
+        )
+        episodes[0] = replace(
+            base,
+            events=(terminal,),
+            autonomous_boundary=boundary,
+            score=schema.EpisodeScore(
+                annotation_status=schema.AnnotationStatus.INVALID,
+                scoring_version="staged_terminal_v1",
+            ),
+        )
+        match = "truncation"
+
+    with pytest.raises(ValueError, match=match):
+        dataset.validate_rollout_round(episodes)
+
+
+def test_scoring_version_cannot_mix_across_otherwise_complete_groups(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    episodes = list(complete_round)
+    episodes[8:16] = [_episode(1, member, scoring_version="binary_v1") for member in range(8)]
+
+    with pytest.raises(ValueError, match="mixes scoring_version"):
+        dataset.validate_rollout_round(episodes)
+
+
+def test_round_requires_exact_four_complete_compound_groups_and_one_policy(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    with pytest.raises(ValueError, match="exactly 32"):
+        dataset.validate_rollout_round(complete_round[:-1])
+
+    mixed = list(complete_round)
+    mixed[0] = replace(mixed[0], policy_version="other-policy")
+    with pytest.raises(ValueError, match="composite-key groups|complete"):
+        dataset.validate_rollout_round(mixed)
+
+    bad_reset = list(complete_round)
+    bad_reset[0] = replace(bad_reset[0], initial_config={"slot": 99})
+    with pytest.raises(ValueError, match="reset configuration metadata"):
+        dataset.validate_rollout_round(bad_reset)
+
+
+def test_round_rejects_flow_decision_id_reused_across_episodes(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    episodes = list(complete_round)
+    reused_id = episodes[0].flow_sde_traces[0].decision_id
+    copied = episodes[1]
+    episodes[1] = replace(
+        copied,
+        steps=tuple(replace(step, policy_decision_id=reused_id) for step in copied.steps),
+        flow_sde_traces=(replace(copied.flow_sde_traces[0], decision_id=reused_id),),
+    )
+
+    with pytest.raises(ValueError, match="decision_id.*duplicated across episodes"):
+        dataset.validate_rollout_round(episodes)
+
+
+def test_malformed_duplicate_and_missing_sidecar_fail_clearly(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    malformed = tmp_path / "malformed.jsonl"
+    malformed.write_text("{broken\n")
+    with pytest.raises(ValueError, match="malformed collection JSONL at line 1"):
+        dataset.load_rollout_jsonl(malformed)
+
+    collection = tmp_path / "collection.jsonl"
+    dataset.save_rollout_jsonl(collection, (complete_round[0],))
+    envelope = collection.read_text()
+    collection.write_text(envelope + envelope)
+    with pytest.raises(ValueError, match="duplicate episode_id"):
+        dataset.load_rollout_jsonl(collection)
+
+    collection.write_text(envelope)
+    for path in (tmp_path / "collection.jsonl.sidecars").iterdir():
+        path.unlink()
+    with pytest.raises(FileNotFoundError, match="missing Flow-SDE sidecar"):
+        dataset.load_rollout_jsonl(collection)
+
+
+def test_final_action_without_full_backend_record_is_rejected_on_load(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    collection = tmp_path / "collection.jsonl"
+    sidecar_paths = dataset.save_rollout_jsonl(collection, (complete_round[0],))
+    sidecar = json.loads(sidecar_paths[0].read_text())
+    sidecar["flow_sde_traces"][0]["backend_record"] = {
+        "chain_states": sidecar["flow_sde_traces"][0]["predicted_action_chunk"]
+    }
+    sidecar_paths[0].write_text(json.dumps(sidecar))
+
+    with pytest.raises(ValueError, match="probability-bearing fields"):
+        dataset.load_rollout_jsonl(collection)
+
+
+def test_collection_jsonl_to_typed_trainer_payload_with_observation_sidecar_loader(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    collection = tmp_path / "direct-collection.jsonl"
+    records = []
+    expected_observations = {}
+    for index, episode in enumerate(complete_round):
+        records.extend(_collection_records(episode, index % 8))
+        expected_observations[f"{episode.episode_id}/policy-observation"] = {
+            "state": torch.tensor([index, 0], dtype=torch.float32)
+        }
+    _write_direct_collection(collection, records, complete_round[0])
+
+    def load_reference(reference, *, expected_identity):
+        assert expected_identity["episode_id"] in reference["npz_path"]
+        return expected_observations[reference["npz_path"]]
+
+    episodes = dataset.load_collection_episodes(collection)
+    result = dataset.load_and_assemble_collection_round(
+        collection,
+        observation_ref_loader=load_reference,
+        expected_scoring_version="staged_terminal_v1",
+    )
+
+    assert len(episodes) == len(result.trajectories) == 32
+    payload = result.trajectories[3].transition_payload
+    assert isinstance(payload, dataset.TrajectoryReplayPayload)
+    torch.testing.assert_close(payload.decisions[0].observation["state"], torch.tensor([3.0, 0.0]))
+    assert payload.decisions[0].observation_reference["observation_ref"]["kind"] == "policy_inference"
+    assert payload.decisions[0].transition_record.valid_action_mask.sum().item() == 4
+    assert result.loaded_step_observations is not None
+    assert len(result.loaded_step_observations) == 64
+
+
+def test_collection_opened_protocol_and_round_shape_are_strictly_locked(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    records = _collection_records(base, 0)
+
+    missing_header = tmp_path / "missing-header.jsonl"
+    missing_header.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="exactly one collection_opened"):
+        dataset.load_collection_episodes(missing_header)
+
+    bad_protocol = _collection_header(base)
+    bad_protocol["tailrl_protocol"]["preprocessing_version"] = "wrong-preprocessing"
+    protocol_path = tmp_path / "bad-protocol.jsonl"
+    protocol_path.write_text("".join(json.dumps(record) + "\n" for record in [bad_protocol, *records]))
+    with pytest.raises(ValueError, match="protocol lock"):
+        dataset.load_collection_episodes(protocol_path)
+
+    full_records = []
+    for index, episode in enumerate(complete_round):
+        full_records.extend(_collection_records(episode, index % 8))
+    bad_shape = _collection_header(base)
+    bad_shape["group_size"] = 7
+    shape_path = tmp_path / "bad-shape.jsonl"
+    shape_path.write_text("".join(json.dumps(record) + "\n" for record in [bad_shape, *full_records]))
+    with pytest.raises(ValueError, match="group_size 7 does not match trainer group_size 8"):
+        dataset.load_and_assemble_collection_round(shape_path, observation_ref_loader=lambda *_args, **_kwargs: {})
+
+
+def test_tailrl_wire_contract_cross_checks_top_level_and_full_trace(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    wire = _tailrl_wire(complete_round[0])
+    parsed = dataset.parse_persisted_policy_decision(wire)
+    assert parsed.decision_id == complete_round[0].flow_sde_traces[0].decision_id
+    assert parsed.network_action_shape == (3, 2)
+
+    mismatched = dict(wire)
+    mismatched["preprocessing_version"] = "wrong"
+    with pytest.raises(ValueError, match="disagrees"):
+        dataset.parse_persisted_policy_decision(mismatched)
+
+    final_action_only = dict(wire)
+    final_action_only["flow_sde_trace"] = {
+        **wire["flow_sde_trace"],
+        "backend_record": {"chain_states": [[1.0, 2.0]]},
+    }
+    with pytest.raises(ValueError, match="probability-bearing fields"):
+        dataset.parse_persisted_policy_decision(final_action_only)
+
+
+def test_collection_missing_decision_or_observation_sidecar_reference_fails(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    records = _collection_records(complete_round[0], 0)
+    no_decision = [record for record in records if record["record_type"] != "policy_decision"]
+    path = tmp_path / "missing-decision.jsonl"
+    _write_direct_collection(path, no_decision, complete_round[0])
+    with pytest.raises(ValueError, match="missing full policy_decision"):
+        dataset.load_collection_episodes(path)
+
+    no_observation = _collection_records(complete_round[0], 0)
+    control = next(record for record in no_observation if record["record_type"] == "control_step")
+    control.pop("observation_ref")
+    path = tmp_path / "missing-observation-ref.jsonl"
+    _write_direct_collection(path, no_observation, complete_round[0])
+    with pytest.raises(FileNotFoundError, match="observation sidecar reference"):
+        dataset.load_collection_episodes(path)
+
+
+@pytest.mark.parametrize("case", ["active", "aborted", "duplicate"])
+def test_collection_requires_one_successful_physical_terminal(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+    case: str,
+) -> None:
+    records = _collection_records(complete_round[0], 0)
+    ended_index = next(index for index, record in enumerate(records) if record["record_type"] == "attempt_ended")
+    if case == "active":
+        records.pop(ended_index)
+        match = "exactly one physical terminal"
+    elif case == "aborted":
+        records[ended_index]["record_type"] = "attempt_aborted"
+        match = "was aborted"
+    else:
+        records.insert(ended_index + 1, dict(records[ended_index]))
+        match = "exactly one physical terminal"
+    path = tmp_path / f"{case}.jsonl"
+    _write_direct_collection(path, records, complete_round[0])
+
+    with pytest.raises(ValueError, match=match):
+        dataset.load_collection_episodes(path)
+
+
+def test_every_policy_control_step_must_reference_its_decision_artifact(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    records = _collection_records(complete_round[0], 0)
+    controls = [record for record in records if record["record_type"] == "control_step"]
+    controls[1]["observation_ref"] = _fake_observation_ref(
+        kind="policy_inference",
+        inference_index=99,
+        key="unrelated-valid-policy-artifact",
+    )
+    path = tmp_path / "changed-policy-ref.jsonl"
+    _write_direct_collection(path, records, complete_round[0])
+
+    with pytest.raises(ValueError, match="observation_ref does not match policy_decision"):
+        dataset.load_collection_episodes(path)
+
+
+def test_collection_observation_loader_missing_sidecar_has_decision_context(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    records = []
+    for index, episode in enumerate(complete_round):
+        records.extend(_collection_records(episode, index % 8))
+    path = tmp_path / "collection.jsonl"
+    _write_direct_collection(path, records, complete_round[0])
+
+    def missing(_reference, *, expected_identity):
+        del expected_identity
+        raise FileNotFoundError("manifest entry absent")
+
+    with pytest.raises(FileNotFoundError, match="episode-0-0.*step 0.*observation sidecar"):
+        dataset.load_and_assemble_collection_round(path, observation_ref_loader=missing)
+
+
+def test_collection_rejects_duplicate_episode_member_index(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    records = []
+    for index, episode in enumerate(complete_round):
+        member = index % 8
+        if index == 1:
+            member = 0
+        records.extend(_collection_records(episode, member))
+    path = tmp_path / "duplicate-member.jsonl"
+    _write_direct_collection(path, records, complete_round[0])
+
+    episodes = dataset.load_collection_episodes(path)
+    with pytest.raises(ValueError, match="collection member indices"):
+        dataset.validate_rollout_round(episodes)
+
+
+def test_collection_preserves_and_loads_human_correction_observation_reference(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    base = complete_round[0]
+    records = _collection_records(base, 0)
+    identity = _identity(base, 0)
+    human_ref = _fake_observation_ref(
+        kind=f"human_control_{base.episode_id}",
+        inference_index=2,
+        key=f"{base.episode_id}/human-observation",
+    )
+    human = {
+        "record_type": "control_step",
+        **identity,
+        "command_id": "human-command",
+        "source": "human",
+        "observation_timestamp": 1.25,
+        "command_timestamp": 1.3,
+        "raw_prediction": None,
+        "executed_command": [0.7, -0.2],
+        "action_conversion": {},
+        "chunk_metadata": None,
+        "observation_ref": human_ref,
+        "intervention_id": "intervention-0",
+        "ever_intervened": True,
+        "correction_valid": None,
+        "correction_exclusion_reason": None,
+    }
+    transition_ref = _fake_observation_ref(
+        kind=f"transition_control_{base.episode_id}",
+        inference_index=3,
+        key=f"{base.episode_id}/transition-observation",
+    )
+    transition = {
+        "record_type": "control_step",
+        **identity,
+        "command_id": "transition-command",
+        "source": "transition",
+        "observation_timestamp": 1.35,
+        "command_timestamp": 1.4,
+        "raw_prediction": None,
+        "executed_command": [0.6, -0.1],
+        "action_conversion": {},
+        "chunk_metadata": None,
+        "observation_ref": transition_ref,
+        "intervention_id": "intervention-0",
+        "ever_intervened": True,
+        "correction_valid": False,
+        "correction_exclusion_reason": None,
+    }
+    review = {
+        "record_type": "correction_reviewed",
+        **identity,
+        "intervention": {
+            "intervention_id": "intervention-0",
+            "correction_valid": True,
+            "exclusion_reason": None,
+        },
+    }
+    ended_index = next(index for index, record in enumerate(records) if record["record_type"] == "attempt_ended")
+    records[ended_index:ended_index] = [human, transition, review]
+    ended = next(record for record in records if record["record_type"] == "attempt_ended")
+    ended["autonomous_boundary"] = {
+        "reason": "first_human",
+        "timestamp": 1.2,
+        "intervention_id": "intervention-0",
+    }
+    ended["assisted_success"] = True
+    annotation = next(record for record in records if record["record_type"] == "terminal_annotation")
+    annotation["annotation"]["reward"] = 0.4
+    path = tmp_path / "human.jsonl"
+    _write_direct_collection(path, records, base)
+
+    episodes = dataset.load_collection_episodes(path)
+    refs = {}
+    for record in records:
+        if record["record_type"] == "policy_decision":
+            refs[record["observation_ref"]["npz_path"]] = {"kind": "policy-inference"}
+        elif record["record_type"] == "control_step":
+            refs[record["observation_ref"]["npz_path"]] = {"kind": record["source"]}
+
+    def load_reference(reference, *, expected_identity):
+        assert expected_identity == _identity(base, 0)
+        return refs[reference["npz_path"]]
+
+    loaded = dataset.load_collection_observations(
+        episodes,
+        observation_ref_loader=load_reference,
+    )
+
+    episode = episodes[0]
+    human_step = episode.steps[-2]
+    transition_step = episode.steps[-1]
+    assert human_step.control_source is schema.ControlSource.HUMAN
+    assert human_step.observation == {"observation_ref": human_ref}
+    assert human_step.correction_valid is True
+    assert loaded[(episode.episode_id, human_step.step_index)] == {"kind": "human"}
+    assert transition_step.control_source is schema.ControlSource.TRANSITION
+    assert transition_step.intervention_id == "intervention-0"
+    assert transition_step.correction_valid is False
+    assert episode.score.r_autonomous == pytest.approx(0.4)
+    assert episode.score.assisted_success is True
+
+
+@pytest.mark.parametrize("case", ["missing_valid", "unknown", "conflicting"])
+def test_collection_correction_reviews_fail_closed(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+    case: str,
+) -> None:
+    base = complete_round[0]
+    records = _collection_records_with_pending_human(base, 0)
+    identity = _identity(base, 0)
+    intervention: dict[str, object] = {
+        "intervention_id": "intervention-0",
+        "correction_valid": True,
+        "exclusion_reason": None,
+    }
+    match = "missing correction_valid"
+    if case == "missing_valid":
+        intervention.pop("correction_valid")
+    elif case == "unknown":
+        intervention["intervention_id"] = "unknown-intervention"
+        match = "unknown HUMAN intervention_id"
+    else:
+        match = "conflicting correction reviews"
+    records.append(
+        {
+            "record_type": "correction_reviewed",
+            **identity,
+            "intervention": intervention,
+        }
+    )
+    if case == "conflicting":
+        records.append(
+            {
+                "record_type": "correction_reviewed",
+                **identity,
+                "intervention": {
+                    "intervention_id": "intervention-0",
+                    "correction_valid": False,
+                    "exclusion_reason": "unsafe_motion",
+                },
+            }
+        )
+    path = tmp_path / f"correction-{case}.jsonl"
+    _write_direct_collection(path, records, base)
+
+    with pytest.raises(ValueError, match=match):
+        dataset.load_collection_episodes(path)
+
+
+def test_human_observation_reference_must_match_control_step_index(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    records = _collection_records_with_pending_human(complete_round[0], 0)
+    human = next(
+        record for record in records if record["record_type"] == "control_step" and record["source"] == "human"
+    )
+    human["observation_ref"]["inference_index"] = 7
+    path = tmp_path / "human-index.jsonl"
+    _write_direct_collection(path, records, complete_round[0])
+
+    with pytest.raises(ValueError, match="inference_index 7 does not match control step index 2"):
+        dataset.load_collection_episodes(path)
+
+
+def test_default_observation_loader_verifies_npz_manifest_and_hash(
+    tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
+) -> None:
+    base = complete_round[0]
+    store = observation_codec.LosslessObservationStore(tmp_path / "observations")
+    reference = store.write(
+        {"image": np.full((2, 2, 3), 7, dtype=np.uint8), "state": np.array([7])},
+        kind="policy_inference",
+        inference_index=17,
+        identity=_identity(base, 0),
+    )
+    steps = tuple(replace(step, observation={"observation_ref": reference.to_dict()}) for step in base.steps)
+    episode = replace(base, steps=steps, metadata={"collection_group_member_index": 0})
+
+    loaded = dataset.load_collection_observations((episode,))
+
+    assert loaded[(episode.episode_id, 0)]["image"].shape == (2, 2, 3)
+    np.testing.assert_array_equal(loaded[(episode.episode_id, 1)]["state"], np.array([7]))
+
+    manifest = Path(steps[0].observation["observation_ref"]["manifest_path"])
+    manifest.write_text(manifest.read_text() + "corrupt")
+    with pytest.raises(ValueError, match="invalid observation sidecar.*sha256 mismatch"):
+        dataset.load_collection_observations((episode,))
+
+
+def test_valid_observation_artifact_from_another_episode_is_rejected(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    wrong_identity = {**_identity(base, 0), "episode_id": "different-episode"}
+    store = observation_codec.LosslessObservationStore(tmp_path / "observations")
+    reference = store.write(
+        {"state": np.array([3.0], dtype=np.float32)},
+        kind="policy_inference",
+        inference_index=4,
+        identity=wrong_identity,
+    )
+    steps = tuple(replace(step, observation={"observation_ref": reference.to_dict()}) for step in base.steps)
+    episode = replace(base, steps=steps, metadata={"collection_group_member_index": 0})
+
+    with pytest.raises(ValueError, match="manifest identity differs from expected log identity"):
+        dataset.load_collection_observations((episode,))
