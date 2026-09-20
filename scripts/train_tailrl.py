@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -27,7 +28,7 @@ from openpi.training.tailrl.losses import GradientNormReport
 from openpi.training.tailrl.losses import suggest_static_weights
 from openpi.training.tailrl.runtime import CorrectionFlowMatchingSource
 from openpi.training.tailrl.runtime import create_pi05_runtime
-from openpi.training.tailrl.runtime import summarize_evaluation
+from openpi.training.tailrl.runtime import summarize_collection_evaluation
 from openpi.training.tailrl.runtime import trainer_config_from_experiment
 
 DEFAULT_EXPERIMENT_CONFIG = "examples/aloha_real/tailrl_building_block.json"
@@ -44,6 +45,7 @@ class Dependencies:
         self.create_runtime: Callable[..., Any] = create_pi05_runtime
         self.extract_corrections: Callable[..., Any] = extract_correction_segments
         self.create_demo_source: Callable[..., Any] = create_lerobot_demo_source
+        self.summarize_collection_evaluation: Callable[..., Any] = summarize_collection_evaluation
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -77,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     evaluate = subparsers.add_parser(
         "eval",
-        help="summarize autonomous/assisted success and mean staged score without running a robot",
+        help="read-only summary of scored, aborted, and interrupted attempts without running a robot",
     )
     evaluate.add_argument("--collection-jsonl", type=Path, required=True)
     return parser
@@ -99,7 +101,7 @@ def main(
     deps = Dependencies() if dependencies is None else dependencies
     stream = sys.stdout if output is None else output
     if args.command == "eval":
-        report = summarize_evaluation(deps.load_episodes(args.collection_jsonl))
+        report = deps.summarize_collection_evaluation(args.collection_jsonl)
     else:
         config = deps.load_config(args.config, repo_root=args.repo_root)
         if args.command == "validate-data":
@@ -179,6 +181,7 @@ def _update_once(args: argparse.Namespace, config: Any, deps: Dependencies) -> d
         correction_source=correction_source,
         demo_source=demo_source,
         episodes=assembled.episodes,
+        source_sampling_metadata=_source_sampling_metadata(args, config, assembled),
     )
     return {
         "status": "updated",
@@ -277,7 +280,12 @@ def _prepare_runtime_inputs(
             action_horizon=config.actions.network_action_horizon,
             network_action_dim=config.actions.network_action_dim,
             robot_action_dim=config.actions.robot_action_dim,
-            seed=args.seed,
+            seed=_derive_source_seed(
+                args.seed,
+                assembled.round_id,
+                assembled.policy_version,
+                "correction",
+            ),
         )
 
     demo_source = None
@@ -289,10 +297,52 @@ def _prepare_runtime_inputs(
             network_action_dim=config.actions.network_action_dim,
             robot_action_dim=config.actions.robot_action_dim,
             expected_episodes=config.expected_demo_episodes,
-            seed=args.seed + 1,
+            seed=_derive_source_seed(
+                args.seed,
+                assembled.round_id,
+                assembled.policy_version,
+                "demo",
+            ),
         )
 
     return assembled, runtime, correction_source, demo_source
+
+
+def _derive_source_seed(base_seed: int, round_id: str, policy_version: str, source: str) -> int:
+    """Derive a stable per-round/source seed without Python's salted hash."""
+
+    payload = json.dumps(
+        {
+            "base_seed": base_seed,
+            "policy_version": policy_version,
+            "round_id": round_id,
+            "source": source,
+            "version": "tailrl_source_seed_sha256_v1",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big") & ((1 << 63) - 1)
+
+
+def _source_sampling_metadata(args: argparse.Namespace, config: Any, assembled: Any) -> dict[str, Any]:
+    return {
+        "derivation": "tailrl_source_seed_sha256_v1",
+        "base_seed": args.seed,
+        "round_id": assembled.round_id,
+        "policy_version": assembled.policy_version,
+        "correction_seed": (
+            _derive_source_seed(args.seed, assembled.round_id, assembled.policy_version, "correction")
+            if config.sources.correction_enabled
+            else None
+        ),
+        "demo_seed": (
+            _derive_source_seed(args.seed, assembled.round_id, assembled.policy_version, "demo")
+            if config.sources.demo_enabled
+            else None
+        ),
+    }
 
 
 if __name__ == "__main__":

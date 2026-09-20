@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +28,7 @@ from openpi.training.tailrl.runtime import TailRLTrainingRuntime
 from openpi.training.tailrl.runtime import read_and_validate_runtime_metadata
 from openpi.training.tailrl.runtime import require_parent_sft_checkpoint
 from openpi.training.tailrl.runtime import restore_deployable_checkpoint
+from openpi.training.tailrl.runtime import summarize_collection_evaluation
 from openpi.training.tailrl.runtime import summarize_evaluation
 from openpi.training.tailrl.runtime import validate_demo_dataset_binding
 from openpi.training.tailrl.schema import ControlSource
@@ -55,6 +57,18 @@ class _TinyJointPolicy(nn.Module):
     def forward(self, observation, actions, *, valid_action_mask):
         del observation, valid_action_mask
         return (actions - self.weight.to(actions.dtype)).square()
+
+
+class _StochasticJointPolicy(_TinyJointPolicy):
+    def __init__(self, value: float = 0.2) -> None:
+        super().__init__(value)
+        self.sampled_noises: list[float] = []
+
+    def forward(self, observation, actions, *, valid_action_mask):
+        del observation, valid_action_mask
+        noise = torch.randn((), device=actions.device, dtype=actions.dtype)
+        self.sampled_noises.append(float(noise.detach().cpu()))
+        return (actions - self.weight.to(actions.dtype) * noise).square()
 
 
 class _FixedSource:
@@ -206,6 +220,47 @@ def test_runtime_executes_one_4x8_step_clips_and_exports_deployable_checkpoint(t
     assert all(raw_norms[name] is not None for name in ("tail", "correction", "demo"))
     assert weighted_norms["correction"] == pytest.approx(raw_norms["correction"])
     assert weighted_norms["demo"] == pytest.approx(0.2 * raw_norms["demo"])
+    assert result.log["gradient_norm"]["same_step_joint_pre_clip"] == pytest.approx(optimizer.last_pre_clip_grad_norm)
+    assert result.log["gradient_norm"]["same_step_joint_reconstruction_error"] == pytest.approx(0.0)
+
+
+def test_training_diagnostics_use_the_exact_stochastic_flow_matching_realization(tmp_path: Path) -> None:
+    torch.manual_seed(20260920)
+    experiment = _experiment(tmp_path)
+    model = _StochasticJointPolicy()
+    optimizer = GradientClippedAdamW(model.parameters(), max_grad_norm=0.05, lr=0.03)
+    runtime = TailRLTrainingRuntime(
+        experiment=experiment,
+        model=model,
+        optimizer=optimizer,
+        parameter_audit=ParameterAudit(("weight",), (), 1, 0),
+        current_logprob_fn=_logprob_fn(model),
+        device="cpu",
+        expected_policy_version="policy-0",
+    )
+    initial_weight = float(model.weight.detach())
+
+    result = runtime.train_round(
+        _round(model),
+        next_policy_version="policy-1",
+        correction_source=_FixedSource(0.7),
+        demo_source=_FixedSource(-0.3),
+    )
+
+    # One correction and one demo forward: diagnostics did not replay either
+    # stochastic loss with a second noise/time sample.
+    assert len(model.sampled_noises) == 2
+    correction_noise, demo_noise = model.sampled_noises
+    expected_correction_raw = abs(-2 * correction_noise * (0.7 - initial_weight * correction_noise))
+    expected_demo_raw = abs(-2 * demo_noise * (-0.3 - initial_weight * demo_noise))
+    norms = result.log["gradient_norm"]
+    assert norms["source_raw"]["correction"] == pytest.approx(expected_correction_raw, rel=1e-5)
+    assert norms["source_raw"]["demo"] == pytest.approx(expected_demo_raw, rel=1e-5)
+    assert norms["source_weighted"]["demo"] == pytest.approx(0.2 * expected_demo_raw, rel=1e-5)
+    assert norms["same_step_joint_pre_clip"] == pytest.approx(norms["pre_clip"])
+    assert norms["same_step_reconstructed_joint_pre_clip"] == pytest.approx(norms["pre_clip"])
+    assert norms["same_step_joint_reconstruction_error"] == pytest.approx(0.0, abs=1e-12)
+    assert norms["same_step_optimizer_pre_clip_error"] == pytest.approx(0.0, abs=1e-12)
 
 
 def test_missing_parent_sft_never_falls_back_to_base(tmp_path: Path) -> None:
@@ -326,6 +381,73 @@ def test_explicit_gradient_diagnostic_never_steps_or_leaves_gradients(tmp_path: 
     assert diagnostic.raw["tail"] is not None
     assert diagnostic.raw["correction"] is not None
     assert diagnostic.raw["demo"] is not None
+
+
+def test_gradient_diagnostic_rejects_off_policy_weights_before_advice(tmp_path: Path) -> None:
+    experiment = _experiment(tmp_path, correction=False, demo=False)
+    model = _TinyJointPolicy()
+    saved_round = _round(model)
+    optimizer = GradientClippedAdamW(model.parameters(), max_grad_norm=0.05, lr=0.03)
+    runtime = TailRLTrainingRuntime(
+        experiment=experiment,
+        model=model,
+        optimizer=optimizer,
+        parameter_audit=ParameterAudit(("weight",), (), 1, 0),
+        current_logprob_fn=_logprob_fn(model),
+        device="cpu",
+        expected_policy_version="policy-0",
+    )
+    with torch.no_grad():
+        model.weight.add_(0.4)
+
+    with pytest.raises(RuntimeError, match="refusing off-policy gradient advice"):
+        runtime.diagnose_round(saved_round)
+
+    assert optimizer.step_calls == 0
+    assert model.weight.grad is None
+
+
+@pytest.mark.parametrize("mismatch", ["sampler", "action_layout"])
+def test_fresh_runtime_rejects_collection_contract_mismatch_before_diagnostic(
+    tmp_path: Path,
+    mismatch: str,
+) -> None:
+    experiment = _experiment(tmp_path, correction=False, demo=False)
+    model = _TinyJointPolicy()
+    optimizer = GradientClippedAdamW(model.parameters(), max_grad_norm=0.05, lr=0.03)
+    runtime = TailRLTrainingRuntime(
+        experiment=experiment,
+        model=model,
+        optimizer=optimizer,
+        parameter_audit=ParameterAudit(("weight",), (), 1, 0),
+        current_logprob_fn=_logprob_fn(model),
+        device="cpu",
+        expected_policy_version="policy-0",
+    )
+    sampler = (
+        replace(experiment.sampler, noise_level=experiment.sampler.noise_level + 0.1)
+        if mismatch == "sampler"
+        else experiment.sampler
+    )
+    network_shape = (3, 2) if mismatch == "action_layout" else (3, 1)
+    decision = SimpleNamespace(
+        trace=SimpleNamespace(
+            preprocessing_version="pre-v1",
+            action_normalization_id="norm-v1",
+            sampler_version="sampler-v1",
+            noise_config={"noise_method": "flow_sde"},
+        ),
+        transition_record=SimpleNamespace(config=sampler),
+        network_action_shape=network_shape,
+        maximum_executed_action_shape=(2, 1),
+    )
+    records = tuple(
+        replace(trajectory, transition_payload=SimpleNamespace(decisions=(decision,))) for trajectory in _round(model)
+    )
+
+    message = "Flow-SDE config" if mismatch == "sampler" else "action layout"
+    with pytest.raises(ValueError, match=message):
+        runtime.diagnose_round(records)
 
 
 def test_demo_path_must_match_train_config_loader_path(tmp_path: Path) -> None:
@@ -455,8 +577,22 @@ def test_correction_source_transforms_whole_future_chunk_from_offset_state() -> 
 
 def test_evaluation_keeps_autonomous_and_assisted_metrics_separate() -> None:
     episodes = [
-        SimpleNamespace(score=SimpleNamespace(r_autonomous=0.6, autonomous_success=False, assisted_success=True)),
-        SimpleNamespace(score=SimpleNamespace(r_autonomous=1.0, autonomous_success=True, assisted_success=False)),
+        SimpleNamespace(
+            score=SimpleNamespace(
+                r_autonomous=0.6,
+                autonomous_success=False,
+                assisted_success=True,
+                scoring_version="staged_terminal_v1",
+            )
+        ),
+        SimpleNamespace(
+            score=SimpleNamespace(
+                r_autonomous=1.0,
+                autonomous_success=True,
+                assisted_success=False,
+                scoring_version="staged_terminal_v1",
+            )
+        ),
         SimpleNamespace(score=None),
     ]
 
@@ -464,5 +600,92 @@ def test_evaluation_keeps_autonomous_and_assisted_metrics_separate() -> None:
 
     assert result["autonomous_success_rate"] == 0.5
     assert result["assisted_success_rate"] == 0.5
+    assert result["mean_autonomous_score"] == 0.8
     assert result["mean_staged_score"] == 0.8
     assert result["pending_or_invalid_episodes"] == 1
+
+
+def test_evaluation_names_binary_score_generically_and_groups_mixed_versions() -> None:
+    binary = SimpleNamespace(
+        score=SimpleNamespace(
+            r_autonomous=0.0,
+            autonomous_success=False,
+            assisted_success=False,
+            scoring_version="binary_v1",
+        )
+    )
+    staged = SimpleNamespace(
+        score=SimpleNamespace(
+            r_autonomous=0.6,
+            autonomous_success=False,
+            assisted_success=True,
+            scoring_version="staged_terminal_v1",
+        )
+    )
+
+    binary_result = summarize_evaluation((binary,))
+    assert binary_result["mean_autonomous_score"] == 0.0
+    assert "mean_staged_score" not in binary_result
+    assert binary_result["scoring_version_counts"] == {"binary_v1": 1}
+
+    mixed = summarize_evaluation((binary, staged))
+    assert mixed["mixed_scoring_versions"] is True
+    assert mixed["mean_autonomous_score"] is None
+    assert mixed["autonomous_success_rate"] is None
+    assert set(mixed["metrics_by_scoring_version"]) == {"binary_v1", "staged_terminal_v1"}
+
+
+def test_read_only_collection_evaluation_counts_device_abort_without_training_parse(tmp_path: Path) -> None:
+    records = [
+        {"record_type": "attempt_started", "episode_id": "success"},
+        {
+            "record_type": "attempt_ended",
+            "episode_id": "success",
+            "end_event": {"reason": "success"},
+            "autonomous_boundary": {"reason": "success"},
+            "assisted_success": False,
+            "scoring_version": "staged_terminal_v1",
+        },
+        {
+            "record_type": "terminal_annotation",
+            "episode_id": "success",
+            "annotation": {"reward": 1.0, "scoring_version": "staged_terminal_v1"},
+        },
+        {"record_type": "attempt_started", "episode_id": "assisted"},
+        {
+            "record_type": "attempt_ended",
+            "episode_id": "assisted",
+            "end_event": {"reason": "success"},
+            "autonomous_boundary": {"reason": "first_human"},
+            "assisted_success": True,
+            "scoring_version": "staged_terminal_v1",
+        },
+        {
+            "record_type": "terminal_annotation",
+            "episode_id": "assisted",
+            "annotation": {"reward": 0.4, "scoring_version": "staged_terminal_v1"},
+        },
+        {"record_type": "attempt_started", "episode_id": "device-cut"},
+        {
+            "record_type": "attempt_aborted",
+            "episode_id": "device-cut",
+            "end_event": {"reason": "device_interruption"},
+            "scoring_version": "staged_terminal_v1",
+        },
+    ]
+    collection = tmp_path / "evaluation.jsonl"
+    collection.write_text("\n".join(json.dumps(record) for record in records) + "\n")
+
+    result = summarize_collection_evaluation(collection)
+
+    assert result["episodes"] == 3
+    assert result["completed_attempts"] == 2
+    assert result["aborted_attempts"] == 1
+    assert result["device_or_data_interrupted_attempts"] == 1
+    assert result["aborted_reason_counts"] == {"device_interruption": 1}
+    assert result["annotated_episodes"] == 2
+    assert result["pending_or_invalid_episodes"] == 1
+    assert result["autonomous_success_rate"] == 0.5
+    assert result["assisted_success_rate"] == 0.5
+    assert result["mean_autonomous_score"] == pytest.approx(0.7)
+    assert result["mean_staged_score"] == pytest.approx(0.7)

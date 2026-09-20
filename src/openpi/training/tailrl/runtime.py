@@ -15,6 +15,7 @@ No function in this module collects data or talks to robot hardware.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import asdict
@@ -206,6 +207,8 @@ class MaskedFlowMatchingLoss:
         *,
         device: torch.device | str,
         prepared_batch: FlowMatchingBatch | None = None,
+        gradient_recorder: _SameStepGradientRecorder | None = None,
+        source_name: str | None = None,
     ) -> None:
         if (source is None) == (prepared_batch is None):
             raise ValueError("provide exactly one of source or prepared_batch")
@@ -213,6 +216,12 @@ class MaskedFlowMatchingLoss:
         self.source = source
         self.device = torch.device(device)
         self.prepared_batch = prepared_batch
+        if (gradient_recorder is None) != (source_name is None):
+            raise ValueError("gradient_recorder and source_name must be provided together")
+        if source_name is not None and source_name not in {"correction", "demo"}:
+            raise ValueError("flow-matching diagnostic source_name must be correction or demo")
+        self.gradient_recorder = gradient_recorder
+        self.source_name = source_name
         self.last_loss: SourceLoss | None = None
 
     def __call__(self) -> SourceLoss:
@@ -222,6 +231,8 @@ class MaskedFlowMatchingLoss:
             batch = _coerce_flow_matching_batch(self.source.sample(device=self.device))
         else:
             batch = self.prepared_batch
+        if self.gradient_recorder is not None:
+            self.gradient_recorder.begin_source(self.source_name)
         actions = batch.actions.to(device=self.device, dtype=torch.float32)
         mask = batch.valid_action_mask.to(device=self.device)
         was_training = self.model.training
@@ -237,6 +248,8 @@ class MaskedFlowMatchingLoss:
         if not isinstance(elementwise, torch.Tensor) or elementwise.shape != actions.shape:
             raise ValueError("pi0.5 forward must return elementwise [B,H,A] flow-matching loss")
         self.last_loss = masked_flow_matching_loss(elementwise, mask)
+        if self.gradient_recorder is not None:
+            self.gradient_recorder.record_source_loss(self.source_name, self.last_loss)
         return self.last_loss
 
 
@@ -286,6 +299,134 @@ class SourceGradientDiagnostics:
     weighted: Mapping[str, float | None]
     effective_samples: Mapping[str, int]
     trajectory_reductions: Mapping[str, str]
+    joint_pre_clip: float | None = None
+    reconstructed_joint_pre_clip: float | None = None
+    joint_reconstruction_error: float | None = None
+
+
+class _SameStepGradientRecorder:
+    """Split the actual joint-step gradient without replaying stochastic losses.
+
+    The trainer backpropagates TailRL, correction, and demo losses in that
+    order. At each source boundary this recorder snapshots the already
+    accumulated parameter gradients. Consecutive snapshot differences are
+    therefore the exact weighted gradients from the same forward/backward
+    realization that reaches ``optimizer.step``. It never calls a model
+    forward and never takes an optimizer step itself.
+    """
+
+    _SOURCE_NAMES = ("tail", "correction", "demo")
+
+    def __init__(
+        self,
+        parameters: Sequence[nn.Parameter],
+        *,
+        coefficients: Mapping[str, float],
+        tail_effective_samples: int,
+    ) -> None:
+        self._parameters = tuple(parameters)
+        if not self._parameters:
+            raise ValueError("same-step gradient diagnostics require trainable parameters")
+        if set(coefficients) != set(self._SOURCE_NAMES):
+            raise ValueError("same-step gradient coefficients must cover tail/correction/demo")
+        self._coefficients = {name: float(coefficients[name]) for name in self._SOURCE_NAMES}
+        self._baseline: list[torch.Tensor] | None = None
+        self._pending_source: str | None = None
+        self._raw: dict[str, float | None] = dict.fromkeys(self._SOURCE_NAMES)
+        self._weighted: dict[str, float | None] = dict.fromkeys(self._SOURCE_NAMES)
+        self._effective_samples = {
+            "tail": tail_effective_samples,
+            "correction": 0,
+            "demo": 0,
+        }
+        self._reductions = {
+            "tail": "valid policy decisions sum, then trajectory mean within group and group mean",
+        }
+        self._joint_pre_clip: float | None = None
+        self._reconstructed_joint_pre_clip: float | None = None
+        self._reconstruction_error_squared = 0.0
+        self._finished = False
+
+    def begin_source(self, source_name: str | None) -> None:
+        if source_name not in {"correction", "demo"}:
+            raise ValueError("same-step auxiliary source must be correction or demo")
+        if self._finished:
+            raise RuntimeError("cannot begin a source after optimizer-step diagnostics were finalized")
+        if self._baseline is None:
+            self._finalize_initial_source("tail")
+            self._baseline = self._clone_current_gradients()
+        else:
+            if self._pending_source is None:
+                raise RuntimeError("same-step gradient source boundary is missing its previous source")
+            self._finalize_delta_source(self._pending_source)
+        self._pending_source = source_name
+
+    def record_source_loss(self, source_name: str | None, loss: SourceLoss) -> None:
+        if source_name not in {"correction", "demo"}:
+            raise ValueError("same-step auxiliary source must be correction or demo")
+        if source_name != self._pending_source:
+            raise RuntimeError("flow-matching loss was recorded outside its gradient source boundary")
+        self._effective_samples[source_name] = loss.effective_samples
+        self._reductions[source_name] = loss.trajectory_reduction
+
+    def finish_before_step(self) -> None:
+        if self._finished:
+            raise RuntimeError("optimizer attempted to finalize same-step diagnostics more than once")
+        if self._baseline is None:
+            self._finalize_initial_source("tail")
+            self._baseline = self._clone_current_gradients()
+        else:
+            if self._pending_source is None:
+                raise RuntimeError("same-step gradient recorder has no pending auxiliary source")
+            self._finalize_delta_source(self._pending_source)
+        self._joint_pre_clip = _total_gradient_norm(self._parameters)
+        self._reconstructed_joint_pre_clip = _tensor_sequence_norm(self._baseline)
+        self._finished = True
+
+    def result(self) -> SourceGradientDiagnostics:
+        if not self._finished:
+            raise RuntimeError("same-step gradient diagnostics were not finalized by optimizer.step")
+        return SourceGradientDiagnostics(
+            raw=dict(self._raw),
+            weighted=dict(self._weighted),
+            effective_samples=dict(self._effective_samples),
+            trajectory_reductions=dict(self._reductions),
+            joint_pre_clip=self._joint_pre_clip,
+            reconstructed_joint_pre_clip=self._reconstructed_joint_pre_clip,
+            joint_reconstruction_error=math.sqrt(self._reconstruction_error_squared),
+        )
+
+    def _finalize_initial_source(self, source_name: str) -> None:
+        self._record_norm(source_name, _total_gradient_norm(self._parameters))
+
+    def _finalize_delta_source(self, source_name: str) -> None:
+        if self._baseline is None:  # pragma: no cover - caller invariant
+            raise RuntimeError("cannot calculate a source delta without a gradient baseline")
+        norm_squared = 0.0
+        error_squared = 0.0
+        for parameter, previous in zip(self._parameters, self._baseline, strict=True):
+            current = parameter.grad
+            current_tensor = torch.zeros_like(previous) if current is None else current.detach()
+            delta = current_tensor.to(dtype=torch.float64) - previous.to(dtype=torch.float64)
+            norm_squared += float(delta.square().sum().item())
+            reconstructed = previous.to(dtype=torch.float64) + delta
+            error_squared += float((reconstructed - current_tensor.to(dtype=torch.float64)).square().sum().item())
+            previous.copy_(current_tensor)
+        self._reconstruction_error_squared += error_squared
+        self._record_norm(source_name, math.sqrt(norm_squared))
+
+    def _record_norm(self, source_name: str, weighted_norm: float) -> None:
+        if self._weighted[source_name] is not None:
+            raise RuntimeError(f"same-step gradient source {source_name!r} was finalized twice")
+        coefficient = self._coefficients[source_name]
+        self._weighted[source_name] = weighted_norm
+        self._raw[source_name] = None if coefficient == 0 else weighted_norm / abs(coefficient)
+
+    def _clone_current_gradients(self) -> list[torch.Tensor]:
+        return [
+            torch.zeros_like(parameter) if parameter.grad is None else parameter.grad.detach().clone()
+            for parameter in self._parameters
+        ]
 
 
 class TailRLTrainingRuntime:
@@ -337,6 +478,11 @@ class TailRLTrainingRuntime:
         versions = {trajectory.group_key.policy_version for trajectory in records}
         if versions != {self.expected_policy_version}:
             raise ValueError("diagnostic collection policy_version does not match the loaded actor weights")
+        observed_sampling_contract = _validate_experiment_sampling_contract(records, self.experiment)
+        if self.sampling_contract is not None and (
+            _canonical_json(observed_sampling_contract) != _canonical_json(self.sampling_contract)
+        ):
+            raise ValueError("diagnostic sampling/preprocessing contract differs from the loaded actor lineage")
         config = trainer_config_from_experiment(self.experiment)
         return diagnose_source_gradients(
             self.model,
@@ -358,6 +504,7 @@ class TailRLTrainingRuntime:
         correction_source: FlowMatchingBatchSource | None = None,
         demo_source: FlowMatchingBatchSource | None = None,
         episodes: Sequence[object] | None = None,
+        source_sampling_metadata: Mapping[str, Any] | None = None,
     ) -> RuntimeRoundResult:
         records = tuple(trajectories)
         if not records:
@@ -371,7 +518,7 @@ class TailRLTrainingRuntime:
                 "collection policy_version does not match the loaded actor weights: "
                 f"{sampled_policy_version!r} != {self.expected_policy_version!r}"
             )
-        observed_sampling_contract = _extract_sampling_contract(records)
+        observed_sampling_contract = _validate_experiment_sampling_contract(records, self.experiment)
         if self.sampling_contract is not None and (
             _canonical_json(observed_sampling_contract) != _canonical_json(self.sampling_contract)
         ):
@@ -379,15 +526,15 @@ class TailRLTrainingRuntime:
         trainer_config = trainer_config_from_experiment(self.experiment)
         prepared_correction = _sample_source(correction_source, self.device)
         prepared_demo = _sample_source(demo_source, self.device)
-        gradient_diagnostics = diagnose_source_gradients(
-            self.model,
-            records,
-            self.current_logprob_fn,
-            trainer_config,
-            microbatch_size=self.experiment.optimization.trajectory_microbatch_size,
-            correction_batch=prepared_correction,
-            demo_batch=prepared_demo,
-            device=self.device,
+        trainable_parameters = tuple(parameter for parameter in self.model.parameters() if parameter.requires_grad)
+        gradient_recorder = _SameStepGradientRecorder(
+            trainable_parameters,
+            coefficients={
+                "tail": trainer_config.tail_loss_coef,
+                "correction": trainer_config.lambda_corr,
+                "demo": trainer_config.beta_demo,
+            },
+            tail_effective_samples=len(records),
         )
         trainer = SynchronousTailRLTrainer(
             self.model,
@@ -399,22 +546,43 @@ class TailRLTrainingRuntime:
             completed_rounds=self.completed_rounds,
         )
         correction_loss = (
-            MaskedFlowMatchingLoss(self.model, None, device=self.device, prepared_batch=prepared_correction)
+            MaskedFlowMatchingLoss(
+                self.model,
+                None,
+                device=self.device,
+                prepared_batch=prepared_correction,
+                gradient_recorder=gradient_recorder,
+                source_name="correction",
+            )
             if prepared_correction is not None
             else None
         )
         demo_loss = (
-            MaskedFlowMatchingLoss(self.model, None, device=self.device, prepared_batch=prepared_demo)
+            MaskedFlowMatchingLoss(
+                self.model,
+                None,
+                device=self.device,
+                prepared_batch=prepared_demo,
+                gradient_recorder=gradient_recorder,
+                source_name="demo",
+            )
             if prepared_demo is not None
             else None
         )
-        update = trainer.train_round(
-            records,
-            next_policy_version=next_policy_version,
-            microbatch_size=self.experiment.optimization.trajectory_microbatch_size,
-            correction_loss_fn=correction_loss,
-            demo_loss_fn=demo_loss,
+        pre_step_hook = self.optimizer.register_step_pre_hook(
+            lambda _optimizer, _args, _kwargs: gradient_recorder.finish_before_step()
         )
+        try:
+            update = trainer.train_round(
+                records,
+                next_policy_version=next_policy_version,
+                microbatch_size=self.experiment.optimization.trajectory_microbatch_size,
+                correction_loss_fn=correction_loss,
+                demo_loss_fn=demo_loss,
+            )
+        finally:
+            pre_step_hook.remove()
+        gradient_diagnostics = gradient_recorder.result()
         log = build_round_log(
             records,
             update,
@@ -424,6 +592,10 @@ class TailRLTrainingRuntime:
             optimizer=self.optimizer,
             source_gradient_diagnostics=gradient_diagnostics,
         )
+        if source_sampling_metadata is not None:
+            source_sampling_metadata = dict(source_sampling_metadata)
+            _strict_json(source_sampling_metadata, "source sampling metadata")
+        log["source_sampling"] = source_sampling_metadata
         target = (
             self.experiment.output_dir / next_policy_version
             if checkpoint_dir is None
@@ -439,6 +611,7 @@ class TailRLTrainingRuntime:
             "trainer_config": asdict(trainer_config),
             "sampler_config": asdict(self.experiment.sampler),
             "sampling_contract": observed_sampling_contract,
+            "source_sampling": source_sampling_metadata,
             "actual_loss_weights": trainer_config.actual_loss_weights(),
             "global_step": update.global_step,
             "completed_rounds": update.completed_rounds,
@@ -755,6 +928,7 @@ def read_and_validate_runtime_metadata(
         "trainer_config",
         "sampler_config",
         "sampling_contract",
+        "source_sampling",
         "actual_loss_weights",
         "optimizer",
         "parameter_audit",
@@ -815,6 +989,13 @@ def read_and_validate_runtime_metadata(
             raise ValueError("resume sampling_contract must be an object or null")
         if _canonical_json(sampling_contract.get("flow_sde_config")) != _canonical_json(asdict(experiment.sampler)):
             raise ValueError("strict TailRL resume metadata mismatch: sampling_contract")
+        if _canonical_json(sampling_contract.get("action_layout")) != _canonical_json(asdict(experiment.actions)):
+            raise ValueError("strict TailRL resume metadata mismatch: sampling_contract action_layout")
+    source_sampling = raw["source_sampling"]
+    if source_sampling is not None and not isinstance(source_sampling, Mapping):
+        raise ValueError("resume source_sampling must be an object or null")
+    if source_sampling is not None:
+        _canonical_json(source_sampling)
     return raw
 
 
@@ -854,13 +1035,14 @@ def diagnose_source_gradients(
     demo_batch: FlowMatchingBatch | None,
     device: torch.device | str,
 ) -> SourceGradientDiagnostics:
-    """Measure each unweighted source gradient without taking an optimizer step.
+    """Measure each source in an explicit offline diagnostic without a step.
 
     Tail gradients are accumulated with the exact full-round group reduction,
     so this diagnostic has the same value as a non-microbatched backward while
-    retaining only one trajectory microbatch graph at a time.  Gradients are
-    always cleared before returning; the real update recomputes all losses and
-    still performs exactly one optimizer step.
+    retaining only one trajectory microbatch graph at a time. Gradients are
+    always cleared before returning. Production ``train_round`` does not call
+    this function: it records per-source gradients from its one actual joint
+    step, avoiding a second stochastic flow-matching realization.
     """
 
     records = tuple(trajectories)
@@ -908,7 +1090,12 @@ def diagnose_source_gradients(
             stop = min(start + microbatch_size, len(records))
             microbatch = records[start:stop]
             current = current_logprob_fn(microbatch)
-            mask = _decision_mask(microbatch, current)
+            mask = _validate_diagnostic_same_parameter_logprobs(
+                microbatch,
+                current,
+                atol=config.old_logprob_atol,
+                rtol=config.old_logprob_rtol,
+            )
             source = tail_policy_loss(
                 current,
                 mask,
@@ -987,7 +1174,8 @@ def build_round_log(
         "correction": _source_loss_log(correction_loss),
         "demo": _source_loss_log(demo_loss),
     }
-    return {
+    optimizer_pre_clip = getattr(optimizer, "last_pre_clip_grad_norm", None)
+    result = {
         "round_id": update.round_id,
         "previous_policy_version": update.previous_policy_version,
         "policy_version": update.policy_version,
@@ -995,7 +1183,9 @@ def build_round_log(
         "zero_signal_group_fraction": update.zero_signal_group_fraction,
         "autonomous_success_rate": outcome["autonomous_success_rate"],
         "assisted_success_rate": outcome["assisted_success_rate"],
-        "mean_staged_score": outcome["mean_staged_score"],
+        "mean_autonomous_score": outcome["mean_autonomous_score"],
+        "scoring_version_counts": outcome["scoring_version_counts"],
+        "metrics_by_scoring_version": outcome["metrics_by_scoring_version"],
         "raw_losses": dict(update.raw_losses),
         "weighted_losses": dict(update.weighted_losses),
         "actual_loss_weights": dict(update.actual_loss_weights),
@@ -1005,45 +1195,265 @@ def build_round_log(
             "source_weighted": dict(source_gradient_diagnostics.weighted),
             "source_effective_samples": dict(source_gradient_diagnostics.effective_samples),
             "source_trajectory_reductions": dict(source_gradient_diagnostics.trajectory_reductions),
-            "pre_clip": getattr(optimizer, "last_pre_clip_grad_norm", None),
+            "same_step_joint_pre_clip": source_gradient_diagnostics.joint_pre_clip,
+            "same_step_reconstructed_joint_pre_clip": (source_gradient_diagnostics.reconstructed_joint_pre_clip),
+            "same_step_joint_reconstruction_error": source_gradient_diagnostics.joint_reconstruction_error,
+            "same_step_optimizer_pre_clip_error": (
+                None
+                if source_gradient_diagnostics.joint_pre_clip is None or optimizer_pre_clip is None
+                else abs(source_gradient_diagnostics.joint_pre_clip - optimizer_pre_clip)
+            ),
+            "pre_clip": optimizer_pre_clip,
             "post_clip": getattr(optimizer, "last_post_clip_grad_norm", None),
             "clip_threshold": getattr(optimizer, "max_grad_norm", None),
         },
         "optimizer_steps": update.optimizer_steps,
     }
+    if "mean_staged_score" in outcome:
+        result["mean_staged_score"] = outcome["mean_staged_score"]
+    return result
 
 
 def summarize_evaluation(episodes: Sequence[object], *, allow_empty: bool = False) -> dict[str, Any]:
     """Summarize autonomous and assisted outcomes without touching hardware."""
 
     records = tuple(episodes)
-    annotated = []
+    outcomes: list[tuple[float, bool, bool, str]] = []
+    scoring_versions: Counter[str] = Counter()
     pending = 0
     for episode in records:
         score = getattr(episode, "score", None)
+        scoring_version = _normalized_scoring_version(getattr(score, "scoring_version", None))
+        if score is not None:
+            scoring_versions[scoring_version] += 1
         if score is None or getattr(score, "r_autonomous", None) is None:
             pending += 1
             continue
-        annotated.append(score)
-    if not annotated:
+        outcomes.append(
+            (
+                float(score.r_autonomous),
+                bool(score.autonomous_success),
+                bool(score.assisted_success),
+                scoring_version,
+            )
+        )
+    if not outcomes:
         if not allow_empty:
             raise ValueError("evaluation contains no annotated autonomous outcomes")
+        metrics = _summarize_evaluation_outcomes(())
         return {
             "episodes": len(records),
             "annotated_episodes": 0,
             "pending_or_invalid_episodes": pending,
-            "autonomous_success_rate": None,
-            "assisted_success_rate": None,
-            "mean_staged_score": None,
+            "scoring_version_counts": dict(sorted(scoring_versions.items())),
+            **metrics,
         }
+    metrics = _summarize_evaluation_outcomes(outcomes)
     return {
         "episodes": len(records),
-        "annotated_episodes": len(annotated),
+        "annotated_episodes": len(outcomes),
         "pending_or_invalid_episodes": pending,
-        "autonomous_success_rate": sum(bool(score.autonomous_success) for score in annotated) / len(annotated),
-        "assisted_success_rate": sum(bool(score.assisted_success) for score in annotated) / len(annotated),
-        "mean_staged_score": sum(float(score.r_autonomous) for score in annotated) / len(annotated),
+        "scoring_version_counts": dict(sorted(scoring_versions.items())),
+        **metrics,
     }
+
+
+def summarize_collection_evaluation(jsonl_path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Read collection JSONL for evaluation without applying trainability rules.
+
+    In particular, ``attempt_aborted`` records caused by device interruption or
+    data truncation are valid evaluation outcomes and are counted here. The
+    strict training loader remains separate and continues to reject them.
+    """
+
+    path = Path(jsonl_path).expanduser().resolve(strict=False)
+    by_episode: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+    identity_record_types = {
+        "attempt_started",
+        "autonomous_boundary_sealed",
+        "attempt_ended",
+        "attempt_aborted",
+        "terminal_annotation",
+    }
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise FileNotFoundError(f"cannot read evaluation collection JSONL: {path}") from exc
+    for line_number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON at evaluation JSONL line {line_number}") from exc
+        if not isinstance(record, Mapping):
+            raise ValueError(f"evaluation JSONL line {line_number} must be an object")
+        record_type = record.get("record_type")
+        if record_type not in identity_record_types:
+            continue
+        identity = record.get("rollout_identity", record)
+        if not isinstance(identity, Mapping):
+            raise ValueError(f"evaluation identity at JSONL line {line_number} must be an object")
+        episode_id = identity.get("episode_id", record.get("episode_id"))
+        if not isinstance(episode_id, str) or not episode_id.strip():
+            raise ValueError(f"evaluation record at JSONL line {line_number} has no episode_id")
+        by_episode.setdefault(episode_id, []).append((line_number, record))
+    if not by_episode:
+        raise ValueError("evaluation collection JSONL contains no episode records")
+
+    physical_reasons: Counter[str] = Counter()
+    boundary_reasons: Counter[str] = Counter()
+    aborted_reasons: Counter[str] = Counter()
+    outcomes: list[tuple[float, bool, bool, str]] = []
+    scoring_versions: Counter[str] = Counter()
+    completed = 0
+    aborted = 0
+    incomplete = 0
+    malformed_terminal = 0
+    interrupted_reasons = {"data_truncation", "device_interruption", "device_truncation"}
+    device_or_data_interrupted = 0
+    for events in by_episode.values():
+        scoring_version = _evaluation_episode_scoring_version(events)
+        scoring_versions[scoring_version] += 1
+        terminals = [
+            record for _, record in events if record.get("record_type") in {"attempt_ended", "attempt_aborted"}
+        ]
+        if len(terminals) == 0:
+            incomplete += 1
+            continue
+        if len(terminals) != 1:
+            malformed_terminal += 1
+            continue
+        terminal = terminals[0]
+        physical_reason = _evaluation_reason(terminal.get("end_event"))
+        if physical_reason is not None:
+            physical_reasons[physical_reason] += 1
+        if terminal.get("record_type") == "attempt_aborted":
+            aborted += 1
+            aborted_reasons[physical_reason or "unknown"] += 1
+            if physical_reason in interrupted_reasons:
+                device_or_data_interrupted += 1
+            continue
+
+        completed += 1
+        boundary_reason = _evaluation_reason(terminal.get("autonomous_boundary"))
+        if boundary_reason is not None:
+            boundary_reasons[boundary_reason] += 1
+        if physical_reason in interrupted_reasons or boundary_reason in interrupted_reasons:
+            device_or_data_interrupted += 1
+        annotations = [record for _, record in events if record.get("record_type") == "terminal_annotation"]
+        if not annotations:
+            continue
+        annotation = annotations[-1].get("annotation")
+        if not isinstance(annotation, Mapping):
+            continue
+        reward = annotation.get("reward")
+        if isinstance(reward, bool) or not isinstance(reward, int | float):
+            continue
+        reward = float(reward)
+        if not math.isfinite(reward) or not 0.0 <= reward <= 1.0:
+            continue
+        outcomes.append(
+            (
+                reward,
+                math.isclose(reward, 1.0, rel_tol=0.0, abs_tol=1e-9),
+                bool(terminal.get("assisted_success", False)),
+                scoring_version,
+            )
+        )
+
+    annotated = len(outcomes)
+    total = len(by_episode)
+    return {
+        "episodes": total,
+        "completed_attempts": completed,
+        "aborted_attempts": aborted,
+        "incomplete_attempts": incomplete,
+        "malformed_terminal_attempts": malformed_terminal,
+        "annotated_episodes": annotated,
+        "pending_or_invalid_episodes": total - annotated,
+        "scoring_version_counts": dict(sorted(scoring_versions.items())),
+        **_summarize_evaluation_outcomes(outcomes),
+        "physical_terminal_reason_counts": dict(sorted(physical_reasons.items())),
+        "autonomous_boundary_reason_counts": dict(sorted(boundary_reasons.items())),
+        "aborted_reason_counts": dict(sorted(aborted_reasons.items())),
+        "device_or_data_interrupted_attempts": device_or_data_interrupted,
+    }
+
+
+def _summarize_evaluation_outcomes(
+    outcomes: Sequence[tuple[float, bool, bool, str]],
+) -> dict[str, Any]:
+    grouped: dict[str, list[tuple[float, bool, bool]]] = {}
+    for reward, autonomous_success, assisted_success, scoring_version in outcomes:
+        grouped.setdefault(scoring_version, []).append((reward, autonomous_success, assisted_success))
+
+    metrics_by_version = {
+        version: {
+            "annotated_episodes": len(rows),
+            "autonomous_success_rate": sum(row[1] for row in rows) / len(rows),
+            "assisted_success_rate": sum(row[2] for row in rows) / len(rows),
+            "mean_autonomous_score": sum(row[0] for row in rows) / len(rows),
+        }
+        for version, rows in sorted(grouped.items())
+    }
+    mixed = len(grouped) > 1
+    if not outcomes or mixed:
+        result: dict[str, Any] = {
+            "mixed_scoring_versions": mixed,
+            "autonomous_success_rate": None,
+            "assisted_success_rate": None,
+            "mean_autonomous_score": None,
+            "metrics_by_scoring_version": metrics_by_version,
+        }
+        return result
+
+    version = next(iter(grouped))
+    only = metrics_by_version[version]
+    result = {
+        "mixed_scoring_versions": False,
+        "autonomous_success_rate": only["autonomous_success_rate"],
+        "assisted_success_rate": only["assisted_success_rate"],
+        "mean_autonomous_score": only["mean_autonomous_score"],
+        "metrics_by_scoring_version": metrics_by_version,
+    }
+    if version == "staged_terminal_v1":
+        result["mean_staged_score"] = only["mean_autonomous_score"]
+    return result
+
+
+def _evaluation_episode_scoring_version(
+    events: Sequence[tuple[int, Mapping[str, Any]]],
+) -> str:
+    versions: set[str] = set()
+    for line_number, record in events:
+        value = record.get("scoring_version")
+        if value is not None:
+            versions.add(_validated_scoring_version(value, line_number=line_number))
+        if record.get("record_type") == "terminal_annotation":
+            annotation = record.get("annotation")
+            if isinstance(annotation, Mapping) and annotation.get("scoring_version") is not None:
+                versions.add(_validated_scoring_version(annotation["scoring_version"], line_number=line_number))
+    if len(versions) > 1:
+        raise ValueError(f"evaluation episode mixes scoring versions: {sorted(versions)}")
+    return next(iter(versions), "unknown")
+
+
+def _validated_scoring_version(value: object, *, line_number: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"evaluation scoring_version at JSONL line {line_number} must be a non-empty string")
+    return value.strip()
+
+
+def _normalized_scoring_version(value: object) -> str:
+    return value.strip() if isinstance(value, str) and value.strip() else "unknown"
+
+
+def _evaluation_reason(value: object) -> str | None:
+    if not isinstance(value, Mapping):
+        return None
+    reason = value.get("reason")
+    return reason if isinstance(reason, str) and reason else None
 
 
 def save_deployable_checkpoint(
@@ -1120,6 +1530,34 @@ def _decision_mask(
     return mask
 
 
+def _validate_diagnostic_same_parameter_logprobs(
+    trajectories: Sequence[OnPolicyTrajectory],
+    current_log_probs: torch.Tensor,
+    *,
+    atol: float,
+    rtol: float,
+) -> torch.Tensor:
+    """Apply the trainer's fail-closed old/current audit before diagnostics."""
+
+    mask = _decision_mask(trajectories, current_log_probs)
+    old = torch.zeros_like(current_log_probs)
+    for index, trajectory in enumerate(trajectories):
+        length = trajectory.saved_old_log_probs.numel()
+        old[index, :length] = trajectory.saved_old_log_probs.to(
+            device=current_log_probs.device,
+            dtype=current_log_probs.dtype,
+        )
+    if not torch.isfinite(current_log_probs[mask]).all():
+        raise ValueError("current saved-transition log-probabilities contain NaN or Inf")
+    if torch.allclose(current_log_probs.detach()[mask], old[mask], atol=atol, rtol=rtol):
+        return mask
+    maximum_error = float((current_log_probs.detach()[mask] - old[mask]).abs().max().cpu())
+    raise RuntimeError(
+        "old/current saved-transition log-probabilities differ before diagnostic "
+        f"(maximum absolute error {maximum_error:.6g}); refusing off-policy gradient advice"
+    )
+
+
 def _extract_sampling_contract(trajectories: Sequence[OnPolicyTrajectory]) -> dict[str, Any] | None:
     observed: dict[str, Any] | None = None
     saw_model_specific_payload = False
@@ -1135,12 +1573,27 @@ def _extract_sampling_contract(trajectories: Sequence[OnPolicyTrajectory]) -> di
             record = getattr(decision, "transition_record", None)
             if trace is None or record is None:
                 raise ValueError("policy decision is missing its trace or transition record")
+            network_action_shape = getattr(decision, "network_action_shape", None)
+            maximum_executed_action_shape = getattr(decision, "maximum_executed_action_shape", None)
+            if (
+                not isinstance(network_action_shape, tuple)
+                or len(network_action_shape) != 2
+                or not isinstance(maximum_executed_action_shape, tuple)
+                or len(maximum_executed_action_shape) != 2
+            ):
+                raise ValueError("policy decision is missing its validated network/executed action shapes")
             candidate = {
                 "preprocessing_version": trace.preprocessing_version,
                 "action_normalization_id": trace.action_normalization_id,
                 "sampler_version": trace.sampler_version,
                 "noise_config": dict(trace.noise_config),
                 "flow_sde_config": asdict(record.config),
+                "action_layout": {
+                    "network_action_horizon": network_action_shape[0],
+                    "execution_chunk_horizon": maximum_executed_action_shape[0],
+                    "network_action_dim": network_action_shape[1],
+                    "robot_action_dim": maximum_executed_action_shape[1],
+                },
             }
             if observed is None:
                 observed = candidate
@@ -1148,6 +1601,24 @@ def _extract_sampling_contract(trajectories: Sequence[OnPolicyTrajectory]) -> di
                 raise ValueError("round mixes sampling, preprocessing, or action-normalization contracts")
     if saw_model_specific_payload and observed is None:  # pragma: no cover - guarded above
         raise ValueError("model-specific rollout contains no sampling contract")
+    return observed
+
+
+def _validate_experiment_sampling_contract(
+    trajectories: Sequence[OnPolicyTrajectory],
+    experiment: TailRLExperimentConfig,
+) -> dict[str, Any] | None:
+    """Bind even a fresh round to the declared sampler and action layout."""
+
+    observed = _extract_sampling_contract(trajectories)
+    if observed is None:
+        # Generic CPU/unit-test trajectories have intentionally opaque payloads.
+        # Production collection payloads always expose validated decisions.
+        return None
+    if _canonical_json(observed["flow_sde_config"]) != _canonical_json(asdict(experiment.sampler)):
+        raise ValueError("collection Flow-SDE config differs from the experiment sampler")
+    if _canonical_json(observed["action_layout"]) != _canonical_json(asdict(experiment.actions)):
+        raise ValueError("collection action layout differs from the experiment action contract")
     return observed
 
 
@@ -1201,6 +1672,13 @@ def _total_gradient_norm(parameters: Sequence[nn.Parameter]) -> float:
         contribution = parameter.grad.detach().to(dtype=torch.float64).square().sum()
         total = contribution if total is None else total + contribution.to(total.device)
     return float(torch.sqrt(total).item()) if found and total is not None else 0.0
+
+
+def _tensor_sequence_norm(tensors: Sequence[torch.Tensor]) -> float:
+    total = 0.0
+    for tensor in tensors:
+        total += float(tensor.detach().to(dtype=torch.float64).square().sum().item())
+    return math.sqrt(total)
 
 
 def _clear_gradients(parameters: Sequence[nn.Parameter]) -> None:
@@ -1260,6 +1738,7 @@ __all__ = [
     "require_parent_sft_checkpoint",
     "restore_deployable_checkpoint",
     "save_deployable_checkpoint",
+    "summarize_collection_evaluation",
     "summarize_evaluation",
     "trainer_config_from_experiment",
     "validate_demo_dataset_binding",

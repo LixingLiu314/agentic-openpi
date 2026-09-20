@@ -28,14 +28,49 @@ def test_cli_exposes_offline_validation_update_diagnostic_and_eval_commands() ->
 
 def test_eval_only_loads_saved_episodes_and_separates_outcomes(tmp_path: Path) -> None:
     deps = train_tailrl.Dependencies()
-    deps.load_episodes = lambda path: (
-        SimpleNamespace(score=SimpleNamespace(r_autonomous=0.4, autonomous_success=False, assisted_success=True)),
-        SimpleNamespace(score=SimpleNamespace(r_autonomous=1.0, autonomous_success=True, assisted_success=False)),
-    )
+    records = [
+        {"record_type": "attempt_started", "episode_id": "a"},
+        {
+            "record_type": "attempt_ended",
+            "episode_id": "a",
+            "end_event": {"reason": "success"},
+            "autonomous_boundary": {"reason": "first_human"},
+            "assisted_success": True,
+            "scoring_version": "staged_terminal_v1",
+        },
+        {
+            "record_type": "terminal_annotation",
+            "episode_id": "a",
+            "annotation": {"reward": 0.4, "scoring_version": "staged_terminal_v1"},
+        },
+        {"record_type": "attempt_started", "episode_id": "b"},
+        {
+            "record_type": "attempt_ended",
+            "episode_id": "b",
+            "end_event": {"reason": "success"},
+            "autonomous_boundary": {"reason": "success"},
+            "assisted_success": False,
+            "scoring_version": "staged_terminal_v1",
+        },
+        {
+            "record_type": "terminal_annotation",
+            "episode_id": "b",
+            "annotation": {"reward": 1.0, "scoring_version": "staged_terminal_v1"},
+        },
+        {"record_type": "attempt_started", "episode_id": "cut"},
+        {
+            "record_type": "attempt_aborted",
+            "episode_id": "cut",
+            "end_event": {"reason": "device_interruption"},
+            "scoring_version": "staged_terminal_v1",
+        },
+    ]
+    collection = tmp_path / "saved.jsonl"
+    collection.write_text("\n".join(json.dumps(record) for record in records) + "\n")
     output = io.StringIO()
 
     status = train_tailrl.main(
-        ["eval", "--collection-jsonl", str(tmp_path / "saved.jsonl")],
+        ["eval", "--collection-jsonl", str(collection)],
         dependencies=deps,
         output=output,
     )
@@ -44,7 +79,10 @@ def test_eval_only_loads_saved_episodes_and_separates_outcomes(tmp_path: Path) -
     report = json.loads(output.getvalue())
     assert report["autonomous_success_rate"] == 0.5
     assert report["assisted_success_rate"] == 0.5
+    assert report["mean_autonomous_score"] == 0.7
     assert report["mean_staged_score"] == 0.7
+    assert report["aborted_attempts"] == 1
+    assert report["device_or_data_interrupted_attempts"] == 1
 
 
 def test_offline_update_passes_explicit_initial_and_resume_identity(tmp_path: Path) -> None:
@@ -59,7 +97,13 @@ def test_offline_update_passes_explicit_initial_and_resume_identity(tmp_path: Pa
         demo_dataset_dir=tmp_path / "demo",
         sources=SourceConfig(correction_enabled=False, demo_enabled=False),
     )
-    assembled = SimpleNamespace(trajectories=(object(),), episodes=(object(),), loaded_step_observations={})
+    assembled = SimpleNamespace(
+        round_id="round-1",
+        policy_version="policy-1",
+        trajectories=(object(),),
+        episodes=(object(),),
+        loaded_step_observations={},
+    )
     captured = {}
 
     class FakeRuntime:
@@ -101,7 +145,22 @@ def test_offline_update_passes_explicit_initial_and_resume_identity(tmp_path: Pa
     assert captured["runtime"][1]["expected_initial_policy_version"] == "policy-1"
     assert captured["runtime"][1]["resume_checkpoint"] == resume
     assert captured["train"][1]["next_policy_version"] == "policy-2"
+    sampling = captured["train"][1]["source_sampling_metadata"]
+    assert sampling["round_id"] == "round-1"
+    assert sampling["correction_seed"] is None
+    assert sampling["demo_seed"] is None
     assert json.loads(output.getvalue())["status"] == "updated"
+
+
+def test_source_seed_is_stable_per_round_and_differs_across_rounds_and_sources() -> None:
+    first = train_tailrl._derive_source_seed(42, "round-1", "policy-1", "correction")  # noqa: SLF001
+    repeated = train_tailrl._derive_source_seed(42, "round-1", "policy-1", "correction")  # noqa: SLF001
+    next_round = train_tailrl._derive_source_seed(42, "round-2", "policy-1", "correction")  # noqa: SLF001
+    demo = train_tailrl._derive_source_seed(42, "round-1", "policy-1", "demo")  # noqa: SLF001
+
+    assert first == repeated
+    assert first != next_round
+    assert first != demo
 
 
 def test_calibration_refuses_to_divide_by_zero_gradient(monkeypatch) -> None:
