@@ -111,14 +111,10 @@ class ObservationArtifactRef:
             or not isinstance(reference.inference_index, int)
             or reference.inference_index < 0
         ):
-            raise ObservationArtifactCodecError(
-                "observation reference inference_index must be a non-negative integer"
-            )
+            raise ObservationArtifactCodecError("observation reference inference_index must be a non-negative integer")
         for name in ("npz_path", "npz_sha256", "manifest_path", "manifest_sha256"):
             if not isinstance(getattr(reference, name), str) or not getattr(reference, name):
-                raise ObservationArtifactCodecError(
-                    f"observation reference {name} must be a non-empty string"
-                )
+                raise ObservationArtifactCodecError(f"observation reference {name} must be a non-empty string")
         return reference
 
 
@@ -159,10 +155,7 @@ def _encode_payload(value: Any, arrays: dict[str, np.ndarray], path: str = "payl
     if isinstance(value, list | tuple):
         return {
             "type": "tuple" if isinstance(value, tuple) else "list",
-            "items": [
-                _encode_payload(item, arrays, f"{path}[{index}]")
-                for index, item in enumerate(value)
-            ],
+            "items": [_encode_payload(item, arrays, f"{path}[{index}]") for index, item in enumerate(value)],
         }
     raise ObservationArtifactCodecError(f"{path} cannot be encoded without pickle: {type(value).__name__}")
 
@@ -256,9 +249,7 @@ class LosslessObservationStore:
                 separators=(",", ":"),
                 allow_nan=False,
             ).encode("utf-8")
-            fd, temporary_manifest_name = tempfile.mkstemp(
-                prefix=f".{stem}.", suffix=".manifest.json", dir=self.root
-            )
+            fd, temporary_manifest_name = tempfile.mkstemp(prefix=f".{stem}.", suffix=".manifest.json", dir=self.root)
             os.close(fd)
             temporary_manifest = pathlib.Path(temporary_manifest_name)
             try:
@@ -295,9 +286,7 @@ class LosslessObservationStore:
         if not isinstance(reference, ObservationArtifactRef):
             reference = ObservationArtifactRef.from_dict(reference)
         if reference.codec_version != OBSERVATION_CODEC_VERSION:
-            raise ObservationArtifactCodecError(
-                f"unsupported observation codec {reference.codec_version!r}"
-            )
+            raise ObservationArtifactCodecError(f"unsupported observation codec {reference.codec_version!r}")
         npz_path = pathlib.Path(reference.npz_path)
         manifest_path = pathlib.Path(reference.manifest_path)
         for path in (npz_path, manifest_path):
@@ -316,9 +305,7 @@ class LosslessObservationStore:
         if manifest.get("kind") != reference.kind:
             raise ObservationArtifactIntegrityError("observation manifest kind differs from reference")
         if manifest.get("inference_index") != reference.inference_index:
-            raise ObservationArtifactIntegrityError(
-                "observation manifest inference_index differs from reference"
-            )
+            raise ObservationArtifactIntegrityError("observation manifest inference_index differs from reference")
         if manifest.get("npz_file") != npz_path.name:
             raise ObservationArtifactIntegrityError("observation manifest NPZ filename mismatch")
         if manifest.get("npz_sha256") != reference.npz_sha256:
@@ -352,8 +339,8 @@ class LosslessObservationStore:
 
 
 __all__ = [
-    "LosslessObservationStore",
     "OBSERVATION_CODEC_VERSION",
+    "LosslessObservationStore",
     "ObservationArtifactCodecError",
     "ObservationArtifactError",
     "ObservationArtifactIntegrityError",

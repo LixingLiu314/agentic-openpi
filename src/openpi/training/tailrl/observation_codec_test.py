@@ -78,9 +78,7 @@ def test_missing_and_tampered_artifacts_are_rejected(tmp_path) -> None:
         ("inference_index", 9, "inference_index"),
     ],
 )
-def test_reference_manifest_cross_fields_cannot_be_swapped(
-    tmp_path, field, value, message
-) -> None:
+def test_reference_manifest_cross_fields_cannot_be_swapped(tmp_path, field, value, message) -> None:
     store = LosslessObservationStore(tmp_path)
     reference = store.write(
         _payload(),
