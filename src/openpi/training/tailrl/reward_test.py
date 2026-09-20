@@ -131,6 +131,27 @@ def test_assisted_success_never_overwrites_first_takeover_score() -> None:
     assert score.annotation_timestamp == 30.0
 
 
+def test_first_takeover_boundary_may_already_satisfy_autonomous_success() -> None:
+    boundary = _schema.AutonomousBoundary(
+        reason=_schema.TerminationReason.FIRST_INTERVENTION,
+        timestamp=12.5,
+        command_step_index=8,
+        intervention_id="intervention-late",
+    )
+    already_complete = _reward.StagedTerminalState(
+        correct_block=True,
+        fully_inserted=True,
+        gripper_released=True,
+        stable_after_release_seconds=1.0,
+    )
+
+    score = _reward.annotate_autonomous_boundary(boundary, already_complete)
+
+    assert score.r_autonomous == 1.0
+    assert score.autonomous_success
+    assert not score.assisted_success
+
+
 def test_termination_reason_must_match_complete_success_state() -> None:
     complete = _reward.StagedTerminalState(
         correct_block=True,
@@ -152,7 +173,7 @@ def test_termination_reason_must_match_complete_success_state() -> None:
 
     with pytest.raises(ValueError, match="does not satisfy"):
         _reward.annotate_autonomous_boundary(success_boundary, failed)
-    with pytest.raises(ValueError, match="must terminate"):
+    with pytest.raises(ValueError, match="failure or timeout"):
         _reward.annotate_autonomous_boundary(timeout_boundary, complete)
 
 

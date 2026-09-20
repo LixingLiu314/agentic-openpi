@@ -221,8 +221,8 @@ def annotate_autonomous_boundary(
     evaluation = evaluate_terminal_state(state, mode=mode)
     if boundary.reason is TerminationReason.SUCCESS and not evaluation.autonomous_success:
         raise ValueError("success termination does not satisfy release-and-hold success conditions")
-    if boundary.reason is not TerminationReason.SUCCESS and evaluation.autonomous_success:
-        raise ValueError("an autonomous success must terminate with reason=success")
+    if boundary.reason in {TerminationReason.TASK_FAILURE, TerminationReason.TIMEOUT} and evaluation.autonomous_success:
+        raise ValueError("a task failure or timeout cannot be annotated as autonomous success")
     if annotation_timestamp is None:
         annotation_timestamp = boundary.timestamp
     return EpisodeScore(
