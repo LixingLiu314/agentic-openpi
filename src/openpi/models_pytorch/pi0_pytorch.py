@@ -81,6 +81,34 @@ def make_att_2d_masks(pad_masks, att_masks):
     return att_2d_masks & pad_2d_masks
 
 
+def prepare_flow_matching_inputs(
+    actions: torch.Tensor,
+    noise: torch.Tensor,
+    valid_action_mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Zero padded action coordinates and derive the valid action-token mask.
+
+    Action values may legitimately be zero, so validity must be supplied
+    explicitly.  ``None`` preserves the historical SFT behavior exactly.
+    """
+
+    if actions.shape != noise.shape:
+        raise ValueError(f"noise shape {tuple(noise.shape)} must match actions shape {tuple(actions.shape)}")
+    if valid_action_mask is None:
+        return actions, noise, None
+    if valid_action_mask.dtype != torch.bool or valid_action_mask.shape != actions.shape:
+        raise ValueError(
+            "valid_action_mask must be boolean with the same [batch, action_horizon, action_dim] shape as actions"
+        )
+    if valid_action_mask.device != actions.device:
+        raise ValueError("valid_action_mask and actions must be on the same device")
+    if not valid_action_mask.flatten(start_dim=1).any(dim=1).all():
+        raise ValueError("every sample must contain at least one valid action target")
+    masked_actions = torch.where(valid_action_mask, actions, torch.zeros_like(actions))
+    masked_noise = torch.where(valid_action_mask, noise, torch.zeros_like(noise))
+    return masked_actions, masked_noise, valid_action_mask.any(dim=-1)
+
+
 class PI0Pytorch(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -235,7 +263,7 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks
 
-    def embed_suffix(self, state, noisy_actions, timestep):
+    def embed_suffix(self, state, noisy_actions, timestep, action_token_mask=None):
         """Embed state, noisy_actions, timestep to prepare for Expert Gemma processing."""
         embs = []
         pad_masks = []
@@ -301,7 +329,16 @@ class PI0Pytorch(nn.Module):
         embs.append(action_time_emb)
 
         bsize, action_time_dim = action_time_emb.shape[:2]
-        action_time_mask = torch.ones(bsize, action_time_dim, dtype=torch.bool, device=timestep.device)
+        if action_token_mask is None:
+            action_time_mask = torch.ones(bsize, action_time_dim, dtype=torch.bool, device=timestep.device)
+        else:
+            if (
+                action_token_mask.shape != (bsize, action_time_dim)
+                or action_token_mask.dtype != torch.bool
+                or action_token_mask.device != timestep.device
+            ):
+                raise ValueError("action_token_mask must be boolean with shape [batch, action_horizon]")
+            action_time_mask = action_token_mask
         pad_masks.append(action_time_mask)
 
         # Set attention masks so that image, language and state inputs do not attend to action tokens
@@ -314,12 +351,14 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, observation, actions, noise=None, time=None) -> Tensor:
+    def forward(self, observation, actions, noise=None, time=None, valid_action_mask=None) -> Tensor:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
 
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
+
+        actions, noise, action_token_mask = prepare_flow_matching_inputs(actions, noise, valid_action_mask)
 
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)
@@ -329,7 +368,12 @@ class PI0Pytorch(nn.Module):
         u_t = noise - actions
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
+            state,
+            x_t,
+            time,
+            action_token_mask=action_token_mask,
+        )
         if (
             self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
             == torch.bfloat16
