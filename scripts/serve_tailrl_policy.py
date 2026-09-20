@@ -124,11 +124,28 @@ def _runtime_checkpoint_contract(checkpoint_dir: pathlib.Path) -> dict[str, Any]
     if not isinstance(sampling, Mapping) or not isinstance(sampler, Mapping) or not isinstance(experiment, Mapping):
         raise ValueError("TailRL checkpoint sampling/config metadata must be JSON objects")
     flow_config = sampling.get("flow_sde_config")
+    collected_action_layout = sampling.get("action_layout")
     actions = experiment.get("actions")
-    if not isinstance(flow_config, Mapping) or not isinstance(actions, Mapping):
+    if (
+        not isinstance(flow_config, Mapping)
+        or not isinstance(collected_action_layout, Mapping)
+        or not isinstance(actions, Mapping)
+    ):
         raise ValueError("TailRL checkpoint is missing Flow-SDE or action-layout metadata")
     if dict(flow_config) != dict(sampler):
         raise ValueError("TailRL checkpoint sampler_config disagrees with its collected sampling contract")
+    if dict(collected_action_layout) != dict(actions):
+        raise ValueError("TailRL checkpoint experiment action layout disagrees with its collected contract")
+    supported_layout = {
+        "network_action_horizon": _policy.TAILRL_NETWORK_ACTION_HORIZON,
+        "network_action_dim": _policy.TAILRL_NETWORK_ACTION_DIM,
+        "robot_action_dim": _policy.TAILRL_REAL_ACTION_DIM,
+    }
+    for name, expected in supported_layout.items():
+        if actions.get(name) != expected:
+            raise ValueError(
+                f"TailRL checkpoint {name}={actions.get(name)!r} is incompatible with this policy ({expected})"
+            )
     contract = {
         "train_config_name": metadata["train_config_name"],
         "policy_version": metadata["policy_version"],
@@ -139,7 +156,7 @@ def _runtime_checkpoint_contract(checkpoint_dir: pathlib.Path) -> dict[str, Any]
         "noise_level": flow_config.get("noise_level"),
         "ignore_last_step": flow_config.get("ignore_last_step"),
         "step_sampling": flow_config.get("step_sampling"),
-        "executed_action_horizon": actions.get("execution_chunk_horizon"),
+        "executed_action_horizon": collected_action_layout.get("execution_chunk_horizon"),
     }
     for name, value in contract.items():
         if value is None:

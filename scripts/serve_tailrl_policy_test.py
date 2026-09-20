@@ -18,6 +18,12 @@ def _write_runtime_metadata(checkpoint: pathlib.Path) -> None:
         "logprob_reduction": "sum_valid",
         "noise_method": "flow_sde",
     }
+    action_layout = {
+        "network_action_horizon": 50,
+        "execution_chunk_horizon": 19,
+        "network_action_dim": 32,
+        "robot_action_dim": 14,
+    }
     (checkpoint / "metadata.json").write_text(
         json.dumps(
             {
@@ -30,9 +36,10 @@ def _write_runtime_metadata(checkpoint: pathlib.Path) -> None:
                     "action_normalization_id": "norm-v4",
                     "sampler_version": "flow-sde-v9",
                     "flow_sde_config": sampler,
+                    "action_layout": action_layout,
                 },
                 "experiment_config": {
-                    "actions": {"execution_chunk_horizon": 19},
+                    "actions": action_layout,
                 },
             }
         ),
@@ -164,6 +171,23 @@ def test_malformed_tailrl_checkpoint_metadata_fails_closed(tmp_path: pathlib.Pat
     )
 
     with pytest.raises(ValueError, match="missing fields"):
+        serve_tailrl_policy.resolve_inference_contract(
+            serve_tailrl_policy.Args(checkpoint_dir=str(checkpoint)),
+            checkpoint,
+        )
+
+
+def test_checkpoint_rejects_action_layout_disagreement(tmp_path: pathlib.Path) -> None:
+    checkpoint = tmp_path / "round-0001"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"test-placeholder")
+    _write_runtime_metadata(checkpoint)
+    metadata_path = checkpoint / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["sampling_contract"]["action_layout"]["execution_chunk_horizon"] = 18
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="action layout disagrees"):
         serve_tailrl_policy.resolve_inference_contract(
             serve_tailrl_policy.Args(checkpoint_dir=str(checkpoint)),
             checkpoint,
