@@ -150,9 +150,20 @@ def test_disabled_sources_have_zero_actual_weights(tmp_path: Path) -> None:
     )
 
 
-def test_checked_in_building_block_config_matches_known_pipeline() -> None:
+@pytest.mark.parametrize(
+    ("filename", "scoring_version", "output_name"),
+    [
+        ("tailrl_building_block.json", "staged_terminal_v1", "pi05_aloha_building_block_tailrl"),
+        ("tailrl_building_block_binary.json", "binary_v1", "pi05_aloha_building_block_tailrl_binary"),
+    ],
+)
+def test_checked_in_building_block_configs_match_known_pipeline(
+    filename: str,
+    scoring_version: str,
+    output_name: str,
+) -> None:
     repository_root = Path(__file__).resolve().parents[4]
-    config_path = repository_root / "examples/aloha_real/tailrl_building_block.json"
+    config_path = repository_root / "examples/aloha_real" / filename
     config = load_experiment_config(config_path, repo_root=repository_root)
 
     assert config.train_config_name == "pi05_aloha_building_block_baseline"
@@ -160,4 +171,5 @@ def test_checked_in_building_block_config_matches_known_pipeline() -> None:
         "checkpoints/pi05_aloha_building_block_baseline/building_block_baseline_2500/2500"
     )
     assert config.demo_dataset_dir == repository_root / "Datasets/building_block-2_lerobot"
-    assert config.output_dir == repository_root / "checkpoints/pi05_aloha_building_block_tailrl"
+    assert config.scoring_version == scoring_version
+    assert config.output_dir == repository_root / "checkpoints" / output_name
