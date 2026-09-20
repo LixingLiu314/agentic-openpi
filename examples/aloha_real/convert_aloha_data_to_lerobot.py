@@ -41,13 +41,6 @@ def create_empty_dataset(
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
 ) -> LeRobotDataset:
     motors = [
-        "left_waist",
-        "left_shoulder",
-        "left_elbow",
-        "left_forearm_roll",
-        "left_wrist_angle",
-        "left_wrist_rotate",
-        "left_gripper",
         "right_waist",
         "right_shoulder",
         "right_elbow",
@@ -55,6 +48,13 @@ def create_empty_dataset(
         "right_wrist_angle",
         "right_wrist_rotate",
         "right_gripper",
+        "left_waist",
+        "left_shoulder",
+        "left_elbow",
+        "left_forearm_roll",
+        "left_wrist_angle",
+        "left_wrist_rotate",
+        "left_gripper",
     ]
     cameras = [
         "cam_high",
