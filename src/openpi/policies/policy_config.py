@@ -4,6 +4,7 @@ import pathlib
 from typing import Any
 
 import jax.numpy as jnp
+import torch
 
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
@@ -22,6 +23,7 @@ def create_trained_policy(
     default_prompt: str | None = None,
     norm_stats: dict[str, transforms.NormStats] | None = None,
     pytorch_device: str | None = None,
+    tailrl_inference_config: _policy.TailRLInferenceConfig | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
 
@@ -37,17 +39,35 @@ def create_trained_policy(
             from the checkpoint directory.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
+        tailrl_inference_config: Explicitly enable π0.5 PyTorch Flow-SDE
+            rollout inference. A missing/non-PyTorch checkpoint fails instead
+            of falling back to a base or JAX model.
 
     Note:
         The function automatically detects whether the model is PyTorch-based by checking for the
         presence of "model.safensors" in the checkpoint directory.
     """
     repack_transforms = repack_transforms or transforms.Group()
-    checkpoint_dir = download.maybe_download(str(checkpoint_dir))
+    requested_checkpoint = str(checkpoint_dir)
+    try:
+        checkpoint_dir = download.maybe_download(requested_checkpoint)
+    except FileNotFoundError as exc:
+        if tailrl_inference_config is not None:
+            raise FileNotFoundError(
+                f"TailRL SFT checkpoint not found at {requested_checkpoint!r}; refusing to fall back to base weights"
+            ) from exc
+        raise
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
+    if tailrl_inference_config is not None:
+        if not bool(getattr(train_config.model, "pi05", False)):
+            raise ValueError("TailRL Flow-SDE serving requires a π0.5 training config")
+        if not is_pytorch:
+            raise FileNotFoundError(
+                f"TailRL requires SFT model.safetensors at {weight_path!r}; refusing to fall back to base/JAX weights"
+            )
 
     logging.info("Loading model...")
     if is_pytorch:
@@ -65,12 +85,7 @@ def create_trained_policy(
 
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
-        try:
-            import torch
-
-            pytorch_device = "cuda" if torch.cuda.is_available() else "cpu"
-        except ImportError:
-            pytorch_device = "cpu"
+        pytorch_device = "cuda" if torch.cuda.is_available() else "cpu"
 
     return _policy.Policy(
         model,
@@ -91,4 +106,5 @@ def create_trained_policy(
         metadata=train_config.policy_metadata,
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
+        tailrl_inference_config=tailrl_inference_config,
     )

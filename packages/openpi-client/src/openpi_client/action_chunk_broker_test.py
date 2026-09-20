@@ -41,6 +41,35 @@ def test_slices_only_action_fields_and_preserves_trace() -> None:
     assert policy.calls == [{"observation": 1}, {"observation": 3}]
 
 
+def test_preserves_nested_tailrl_wire_metadata_for_every_action_in_chunk() -> None:
+    tailrl_metadata = {
+        "decision_id": "round-0/decision-0",
+        "policy_version": "sft50",
+        "flow_sde_trace": {
+            "predicted_action_chunk": [[float(row), float(column)] for row, column in zip(range(50), range(50))],
+            "backend_record": {"chain_states": [[[1.0, 2.0]]]},
+        },
+    }
+
+    class _TailRLPolicy(_Policy):
+        def infer(self, obs: dict) -> dict:
+            del obs
+            return {
+                "actions": np.arange(42).reshape(3, 14),
+                "tailrl": tailrl_metadata,
+            }
+
+    broker = _broker.ActionChunkBroker(_TailRLPolicy(), action_horizon=2)
+    first = broker.infer({})
+    second = broker.infer({})
+
+    assert first["tailrl"] == tailrl_metadata
+    assert second["tailrl"] == tailrl_metadata
+    assert len(first["tailrl"]["flow_sde_trace"]["predicted_action_chunk"]) == 50
+    np.testing.assert_array_equal(first["actions"], np.arange(14))
+    np.testing.assert_array_equal(second["actions"], np.arange(14, 28))
+
+
 def test_reset_cancels_cached_chunk_and_forces_new_observation() -> None:
     policy = _Policy()
     broker = _broker.ActionChunkBroker(policy, action_horizon=3)
