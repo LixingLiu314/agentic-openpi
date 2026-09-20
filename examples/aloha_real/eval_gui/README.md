@@ -16,17 +16,23 @@ the connection.  By default one round admits four groups of eight reserved
 members (the runner configuration can override these with group size at least
 two and a positive group count).  A slot
 is occupied before reset I/O, including a failed reset/start, and all members
-of a group must reuse the same reset identifier and metadata.  The terminal controls
+of a group must reuse the same reset identifier and metadata, while different
+groups in the same round must use different reset identifiers.  The terminal controls
 record `SUCCESS`, `FAILURE`, or `TIMEOUT`; the six-level
 `staged_terminal_v1` score can be submitted or corrected once the autonomous
-boundary has been sealed.
+boundary has been sealed.  The reward selector may instead lock the whole
+round to `binary_v1`; its UI exposes only failure `0` and fully autonomous
+success `1`.  The selected scoring version is written on every audit event and
+cannot change after connection.
 
 The first effective HUMAN acknowledgement seals the autonomous boundary even
 while the physical episode continues under human assistance.  Its staged score
 can be entered immediately.  A later assisted physical success is displayed
 separately and never auto-selects or overwrites the autonomous score.  Each
 intervention also has an explicit correction review: mark it eligible for
-correction SFT, or exclude it with a required reason.
+correction SFT, or exclude it with a required reason.  Reviews are replaceable
+through append-only revision events; dataset assembly validates the revision
+chain and applies the last review.
 
 The **Request HUMAN** and **Request POLICY** buttons (shortcuts are editable in
 the panel) only create handover requests.  They do not change the logged command
@@ -43,9 +49,15 @@ CPU tests or explicit dry-run harnesses.
 
 Collection refuses an ordinary ODE policy server.  On connect it requires and
 locks `tailrl_enabled=true`, the `flow_sde` backend, policy/preprocessing/
-normalization/sampler versions, then cross-checks every policy response.  A
-missing trace or version change cancels the chunk and stops before sending the
-command.
+normalization/sampler versions and the flat action-layout fields
+`tailrl_network_action_horizon=50`, `tailrl_network_action_dim=32`,
+`tailrl_robot_action_dim=14`, plus
+`tailrl_max_executed_action_horizon` in `[1,25]`.  The last value must equal the
+GUI runner action horizon and every response must carry matching network and
+maximum executed shapes.  A missing trace or version change cancels the chunk and stops before sending the
+command.  Enabling TailRL also disables the GUI's ordinary
+`serve_policy_pytorch.py` launcher; start `scripts/serve_tailrl_policy.py`
+separately with the exact checkpoint.
 
 The collection JSONL contains round/policy/group/episode/reset/member identity,
 request/effective timestamps and, for every executed step, the actual source,
@@ -58,6 +70,14 @@ debug JSONL.  Every real policy inference writes its exact post-handler wire
 payload (three lossless image arrays, state, prompt, and extra inputs) to an
 uncompressed lossless NPZ plus a strict JSON manifest.  Every HUMAN control step writes a
 separate model-ready lossless payload so correction SFT may start at any offset.
+At the first effective HUMAN ACK, or immediately before an autonomous
+SUCCESS/FAILURE/TIMEOUT ending, the runner acquires a new environment
+observation at that control boundary and writes a dedicated
+`autonomous_boundary_<episode>` artifact.  Boundary and annotation records
+reference that exact immutable artifact.  The GUI displays its independently
+frozen `cam_high` preview and NPZ/manifest paths; it never substitutes the
+later live camera image.  The panel also keeps the collection JSONL and
+observation directory visible after connection.
 JSONL `observation_ref` objects carry both paths, SHA-256 hashes, codec/kind and
 index; loading verifies the hashes, reference-to-manifest fields, NPZ filename,
 and round/group/episode identity with `allow_pickle=False`.  Camera pixels are

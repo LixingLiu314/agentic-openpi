@@ -34,10 +34,20 @@ from openpi.training.tailrl.intervention import ControlState
 from openpi.training.tailrl.intervention import EndReason
 from openpi.training.tailrl.intervention import InterventionStateMachine
 from openpi.training.tailrl.intervention import StateChangeRequest
+from openpi.training.tailrl.reward import BINARY_V1
 from openpi.training.tailrl.reward import STAGED_TERMINAL_V1
 from openpi.training.tailrl.reward import STAGED_TERMINAL_V1_SCORES
 from openpi.training.tailrl.reward import StagedProgress
 from openpi.training.tailrl.schema import ControlSource
+
+TAILRL_ACTION_LAYOUT: dict[str, int] = {
+    "tailrl_network_action_horizon": 50,
+    "tailrl_network_action_dim": 32,
+    "tailrl_max_executed_action_horizon": 25,
+    "tailrl_robot_action_dim": 14,
+}
+TAILRL_MAX_EXECUTION_HORIZON = 25
+SUPPORTED_SCORING_VERSIONS = frozenset({STAGED_TERMINAL_V1, BINARY_V1})
 
 
 class ControllerUnavailableError(RuntimeError):
@@ -269,6 +279,7 @@ class TerminalAnnotation:
     progress: StagedProgress
     reward: float
     scoring_version: str
+    autonomous_boundary_observation_ref: dict[str, Any]
     annotated_at: float
     annotator: str | None
 
@@ -294,6 +305,8 @@ class CollectionSnapshot:
     episode_id: str | None
     initial_config_id: str | None
     member_index: int | None
+    scoring_version: str
+    autonomous_boundary_observation_ref: dict[str, Any] | None
 
 
 @dataclass
@@ -319,7 +332,8 @@ class TailRLCollectionSession:
         logger: JsonlCollectionLogger,
         round_id: str,
         policy_version: str,
-        protocol_metadata: Mapping[str, str],
+        protocol_metadata: Mapping[str, Any],
+        scoring_version: str = STAGED_TERMINAL_V1,
         group_size: int = TAILRL_GROUP_SIZE,
         groups_per_round: int = TAILRL_GROUPS_PER_ROUND,
         clock: Callable[[], float] = time.monotonic,
@@ -335,7 +349,12 @@ class TailRLCollectionSession:
             group_size=group_size,
             groups_per_round=groups_per_round,
         )
-        self._protocol_metadata: dict[str, str] = {
+        if not isinstance(scoring_version, str) or scoring_version not in SUPPORTED_SCORING_VERSIONS:
+            raise ValueError(
+                f"scoring_version must be one of {sorted(SUPPORTED_SCORING_VERSIONS)}, got {scoring_version!r}"
+            )
+        self._scoring_version = scoring_version
+        self._protocol_metadata: dict[str, str | int] = {
             "tailrl_backend": "flow_sde",
             "policy_version": self._ledger.policy_version,
         }
@@ -350,6 +369,19 @@ class TailRLCollectionSession:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"protocol_metadata {key} must be a non-empty string")
             self._protocol_metadata[key] = value.strip()
+        for key, expected in TAILRL_ACTION_LAYOUT.items():
+            value = protocol_metadata.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"protocol_metadata {key} must be an integer")
+            if key == "tailrl_max_executed_action_horizon":
+                if not 1 <= value <= TAILRL_MAX_EXECUTION_HORIZON:
+                    raise ValueError(
+                        f"protocol_metadata {key} must be in [1, {TAILRL_MAX_EXECUTION_HORIZON}], got {value}"
+                    )
+            elif value != expected:
+                raise ValueError(f"protocol_metadata {key} must be {expected}, got {value}")
+            self._protocol_metadata[key] = value
+        self._action_layout = {key: int(self._protocol_metadata[key]) for key in TAILRL_ACTION_LAYOUT}
         if self._protocol_metadata["tailrl_backend"] != "flow_sde":
             raise ValueError("TailRL collection protocol backend must be flow_sde")
         if self._protocol_metadata["policy_version"] != self._ledger.policy_version:
@@ -365,7 +397,9 @@ class TailRLCollectionSession:
         self._pending_reservation: AttemptIdentity | None = None
         self._end_reason_by_attempt: dict[int, EndReason] = {}
         self._autonomous_boundary_by_attempt: dict[int, AutonomousBoundary] = {}
+        self._autonomous_boundary_observation_by_attempt: dict[int, dict[str, Any]] = {}
         self._annotations: dict[int, TerminalAnnotation] = {}
+        self._correction_review_revision: dict[str, int] = {}
         self._unscorable_attempts: set[int] = set()
         self._policy_observation_not_before: float | None = None
         self._policy_decisions: dict[str, _PolicyDecisionState] = {}
@@ -379,9 +413,9 @@ class TailRLCollectionSession:
             controller_available=self._controller.available,
             controller_status=self._controller.status,
             tailrl_protocol=self._protocol_metadata,
+            action_layout=dict(self._action_layout),
             group_size=self._ledger.group_size,
             groups_per_round=self._ledger.groups_per_round,
-            scoring_version=STAGED_TERMINAL_V1,
         )
 
     def _emit(
@@ -399,10 +433,18 @@ class TailRLCollectionSession:
             "episode_id": None,
             "initial_config_id": None,
             "member_index": None,
+            "scoring_version": self._scoring_version,
         }
         if selected is not None:
             context.update(selected.log_context())
-        self._logger.emit(record_type, **context, **payload)
+        supplied_scoring_version = payload.get("scoring_version", self._scoring_version)
+        if supplied_scoring_version != self._scoring_version:
+            raise ValueError(
+                f"event {record_type!r} scoring_version {supplied_scoring_version!r} "
+                f"differs from collection lock {self._scoring_version!r}"
+            )
+        context.update(payload)
+        self._logger.emit(record_type, **context)
 
     @property
     def controller(self) -> ControllerAdapter:
@@ -454,6 +496,12 @@ class TailRLCollectionSession:
                 episode_id=None if identity is None else identity.episode_id,
                 initial_config_id=None if identity is None else identity.initial_config_id,
                 member_index=None if identity is None else identity.member_index,
+                scoring_version=self._scoring_version,
+                autonomous_boundary_observation_ref=(
+                    None
+                    if attempt not in self._autonomous_boundary_observation_by_attempt
+                    else dict(self._autonomous_boundary_observation_by_attempt[attempt])
+                ),
             )
 
     def start_attempt(
@@ -633,8 +681,18 @@ class TailRLCollectionSession:
             )
             return request
 
-    def poll_controller(self) -> ControllerConfirmation | None:
-        """Apply at most one adapter acknowledgement at a control boundary."""
+    def poll_controller(
+        self,
+        *,
+        boundary_observation_provider: Callable[[], Mapping[str, Any]] | None = None,
+    ) -> ControllerConfirmation | None:
+        """Apply at most one adapter acknowledgement at a control boundary.
+
+        The first effective HUMAN transition must synchronously freeze the
+        observation *before* the state change becomes effective.  A provider
+        is used instead of a previously cached GUI frame so the evidence is
+        sampled at the same command boundary as the controller ACK.
+        """
 
         confirmation = self._controller.poll_confirmation()
         if confirmation is None:
@@ -653,12 +711,24 @@ class TailRLCollectionSession:
                     f"controller confirmed request {confirmation.request_id}, "
                     f"but pending request is {pending.request_id}"
                 )
+            boundary_observation_ref = None
+            if (
+                confirmation.target_state is ControlState.HUMAN
+                and pending.attempt_number not in self._autonomous_boundary_by_attempt
+            ):
+                if boundary_observation_provider is None:
+                    raise ValueError(
+                        "the first effective HUMAN transition requires an exact autonomous "
+                        "boundary observation provider"
+                    )
+                boundary_observation_ref = self._validate_boundary_observation_ref(
+                    boundary_observation_provider(),
+                    expected_inference_index=confirmation.effective_command_seq,
+                )
             # Both directions invalidate the old chunk.  On return to POLICY,
             # InterventionStateMachine additionally enforces a post-boundary
             # observation timestamp before a new inference can be installed.
-            self._close_active_policy_decision(
-                reason=f"control_effective:{confirmation.target_state.value}"
-            )
+            self._close_active_policy_decision(reason=f"control_effective:{confirmation.target_state.value}")
             generation = self._broker.cancel_pending()
             change = self._machine.confirm_state_change(
                 confirmation.request_id,
@@ -669,31 +739,78 @@ class TailRLCollectionSession:
                 self._policy_observation_not_before = confirmation.effective_at
             elif confirmation.target_state is ControlState.HUMAN:
                 self._policy_observation_not_before = None
-                self._seal_autonomous_boundary_if_needed()
+                self._seal_autonomous_boundary_if_needed(boundary_observation_ref)
             self._emit(
                 "control_effective",
                 change=change,
                 broker_generation=generation,
+                autonomous_boundary_observation_ref=boundary_observation_ref,
                 monotonic_timestamp=confirmation.effective_at,
                 wall_timestamp=self._wall_clock(),
             )
             return confirmation
 
-    def _seal_autonomous_boundary_if_needed(self) -> None:
+    def _validate_boundary_observation_ref(
+        self,
+        observation_ref: Mapping[str, Any],
+        *,
+        expected_inference_index: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(observation_ref, Mapping):
+            raise TypeError("autonomous boundary observation reference must be a mapping")
+        required = (
+            "codec_version",
+            "kind",
+            "inference_index",
+            "npz_path",
+            "npz_sha256",
+            "manifest_path",
+            "manifest_sha256",
+        )
+        for key in required:
+            if key not in observation_ref:
+                raise ValueError(f"autonomous boundary observation reference is missing {key!r}")
+        identity = self._current_identity
+        if identity is None:
+            raise RuntimeError("autonomous boundary observation requires an active attempt identity")
+        expected_kind = f"autonomous_boundary_{identity.episode_id}"
+        if observation_ref.get("kind") != expected_kind:
+            raise ValueError(f"autonomous boundary observation artifact kind must be {expected_kind!r}")
+        inference_index = observation_ref.get("inference_index")
+        if isinstance(inference_index, bool) or not isinstance(inference_index, int) or inference_index < 0:
+            raise ValueError("autonomous boundary observation inference_index must be a non-negative integer")
+        if expected_inference_index is not None and inference_index != expected_inference_index:
+            raise ValueError(
+                "autonomous boundary observation inference_index must equal the effective "
+                f"command boundary {expected_inference_index}, got {inference_index}"
+            )
+        return dict(observation_ref)
+
+    def _seal_autonomous_boundary_if_needed(
+        self,
+        observation_ref: Mapping[str, Any] | None,
+    ) -> None:
         boundary = self._machine.autonomous_boundary
         if boundary is None:
             raise RuntimeError("effective HUMAN control did not seal an autonomous boundary")
         attempt = boundary.attempt_number
         if attempt in self._autonomous_boundary_by_attempt:
             return
+        if observation_ref is None:
+            raise ValueError("a scorable autonomous boundary requires an exact observation artifact")
+        verified_ref = self._validate_boundary_observation_ref(
+            observation_ref,
+            expected_inference_index=boundary.command_seq,
+        )
         self._autonomous_boundary_by_attempt[attempt] = boundary
+        self._autonomous_boundary_observation_by_attempt[attempt] = verified_ref
         self._emit(
             "autonomous_boundary_sealed",
             attempt_number=attempt,
             boundary=boundary,
             reset_config_id=self._reset_config_by_attempt[attempt],
+            autonomous_boundary_observation_ref=verified_ref,
             annotation_status="pending",
-            scoring_version=STAGED_TERMINAL_V1,
             wall_timestamp=self._wall_clock(),
         )
 
@@ -770,20 +887,25 @@ class TailRLCollectionSession:
                 )
         if not isinstance(tailrl["flow_sde_trace"], Mapping):
             raise TypeError("tailrl flow_sde_trace must be a mapping")
+        expected_maximum_shape = [
+            self._protocol_metadata["tailrl_max_executed_action_horizon"],
+            self._protocol_metadata["tailrl_robot_action_dim"],
+        ]
         maximum_shape = tailrl.get("maximum_executed_action_shape")
-        if (
-            not isinstance(maximum_shape, list | tuple)
-            or len(maximum_shape) != 2
-            or isinstance(maximum_shape[0], bool)
-            or not isinstance(maximum_shape[0], int)
-            or not 1 <= maximum_shape[0] <= 25
-            or isinstance(maximum_shape[1], bool)
-            or not isinstance(maximum_shape[1], int)
-            or maximum_shape[1] != 14
-        ):
-            raise ValueError("tailrl maximum_executed_action_shape must be [horizon<=25, 14]")
-        if tailrl.get("network_action_shape") != [50, 32]:
-            raise ValueError("tailrl network_action_shape must be [50, 32]")
+        if maximum_shape != expected_maximum_shape:
+            raise ValueError(
+                "tailrl maximum_executed_action_shape must match the locked server layout "
+                f"{expected_maximum_shape}, got {maximum_shape!r}"
+            )
+        expected_network_shape = [
+            self._protocol_metadata["tailrl_network_action_horizon"],
+            self._protocol_metadata["tailrl_network_action_dim"],
+        ]
+        if tailrl.get("network_action_shape") != expected_network_shape:
+            raise ValueError(
+                "tailrl network_action_shape must match the locked server layout "
+                f"{expected_network_shape}, got {tailrl.get('network_action_shape')!r}"
+            )
         return decision_id.strip(), maximum_shape[0]
 
     @staticmethod
@@ -851,6 +973,7 @@ class TailRLCollectionSession:
                 policy_chunk_id=chunk_id,
                 policy_chunk_generation=generation,
                 maximum_executed_steps=maximum_steps,
+                action_layout=dict(self._action_layout),
                 wall_timestamp=self._wall_clock(),
             )
             return decision_id
@@ -914,11 +1037,7 @@ class TailRLCollectionSession:
         chunk_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         with self._lock:
-            active = (
-                None
-                if self._active_decision_id is None
-                else self._policy_decisions[self._active_decision_id]
-            )
+            active = None if self._active_decision_id is None else self._policy_decisions[self._active_decision_id]
             executed_prefix_length = 0 if active is None else active.executed_prefix_length
             self._emit(
                 "policy_protocol_failure",
@@ -1044,6 +1163,7 @@ class TailRLCollectionSession:
         self,
         reason: EndReason | str,
         *,
+        boundary_observation_ref: Mapping[str, Any] | None = None,
         timestamp: float | None = None,
     ) -> int:
         """End an attempt with a pending score that may be supplied later."""
@@ -1053,6 +1173,22 @@ class TailRLCollectionSession:
             raise ValueError("the collection UI only accepts SUCCESS, FAILURE, or TIMEOUT")
         when = self._clock() if timestamp is None else timestamp
         with self._lock:
+            attempt_before_end = self._machine.attempt_number
+            if attempt_before_end in self._autonomous_boundary_by_attempt:
+                if boundary_observation_ref is not None:
+                    existing = self._autonomous_boundary_observation_by_attempt.get(attempt_before_end)
+                    supplied = self._validate_boundary_observation_ref(
+                        boundary_observation_ref,
+                    )
+                    if existing != supplied:
+                        raise ValueError("cannot replace an already frozen autonomous boundary observation")
+            else:
+                if boundary_observation_ref is None:
+                    raise ValueError("task termination requires an exact autonomous boundary observation artifact")
+                boundary_observation_ref = self._validate_boundary_observation_ref(
+                    boundary_observation_ref,
+                    expected_inference_index=self._machine.next_command_id,
+                )
             event = self._machine.end_attempt(reason, timestamp=when)
             self._close_active_policy_decision(reason=f"attempt_ended:{reason.value}")
             self._broker.cancel_pending()
@@ -1061,23 +1197,24 @@ class TailRLCollectionSession:
             if boundary is None:  # pragma: no cover - state-machine invariant
                 raise RuntimeError("ending an attempt did not seal an autonomous boundary")
             self._autonomous_boundary_by_attempt.setdefault(event.attempt_number, boundary)
+            if event.attempt_number not in self._autonomous_boundary_observation_by_attempt:
+                if boundary_observation_ref is None:  # pragma: no cover - checked above
+                    raise RuntimeError("autonomous boundary observation was not frozen")
+                self._autonomous_boundary_observation_by_attempt[event.attempt_number] = dict(boundary_observation_ref)
+            frozen_observation_ref = self._autonomous_boundary_observation_by_attempt[event.attempt_number]
             annotation = self._annotations.get(event.attempt_number)
-            autonomous_success = (
-                boundary.reason is AutonomousBoundaryReason.SUCCESS
-                or (
-                    annotation is not None
-                    and annotation.progress is StagedProgress.RELEASED_AND_STABLE
-                )
+            autonomous_success = boundary.reason is AutonomousBoundaryReason.SUCCESS or (
+                annotation is not None and math.isclose(annotation.reward, 1.0, rel_tol=0.0, abs_tol=1e-9)
             )
             self._emit(
                 "attempt_ended",
                 end_event=event,
                 autonomous_boundary=boundary,
+                autonomous_boundary_observation_ref=frozen_observation_ref,
                 autonomous_success=autonomous_success,
                 assisted_success=(event.ever_intervened and reason is EndReason.SUCCESS),
                 reset_config_id=self._reset_config_by_attempt[event.attempt_number],
                 annotation_status="pending",
-                scoring_version=STAGED_TERMINAL_V1,
                 monotonic_timestamp=when,
                 wall_timestamp=self._wall_clock(),
             )
@@ -1110,7 +1247,6 @@ class TailRLCollectionSession:
                 end_event=event,
                 reset_config_id=self._reset_config_by_attempt[event.attempt_number],
                 annotation_status="invalid",
-                scoring_version=STAGED_TERMINAL_V1,
                 monotonic_timestamp=when,
                 wall_timestamp=self._wall_clock(),
             )
@@ -1124,7 +1260,7 @@ class TailRLCollectionSession:
         annotator: str | None = None,
         timestamp: float | None = None,
     ) -> TerminalAnnotation:
-        """Attach or replace a six-level staged score after termination."""
+        """Attach or replace a score tied to the frozen boundary artifact."""
 
         progress = StagedProgress(progress)
         when = self._clock() if timestamp is None else timestamp
@@ -1144,14 +1280,23 @@ class TailRLCollectionSession:
             boundary_is_success = boundary.reason is AutonomousBoundaryReason.SUCCESS
             if boundary.reason is not AutonomousBoundaryReason.FIRST_HUMAN and boundary_is_success != is_success:
                 raise ValueError("SUCCESS requires released_and_stable; non-success endings must use an earlier stage")
+            reward = (
+                STAGED_TERMINAL_V1_SCORES[progress]
+                if self._scoring_version == STAGED_TERMINAL_V1
+                else float(is_success)
+            )
+            frozen_observation_ref = self._autonomous_boundary_observation_by_attempt.get(attempt)
+            if frozen_observation_ref is None:
+                raise RuntimeError(f"attempt {attempt} has no exact autonomous boundary observation artifact")
             annotation = TerminalAnnotation(
                 attempt_number=attempt,
                 autonomous_boundary_reason=boundary.reason,
                 autonomous_boundary_timestamp=boundary.timestamp,
                 physical_end_reason=physical_end_reason,
                 progress=progress,
-                reward=STAGED_TERMINAL_V1_SCORES[progress],
-                scoring_version=STAGED_TERMINAL_V1,
+                reward=reward,
+                scoring_version=self._scoring_version,
+                autonomous_boundary_observation_ref=dict(frozen_observation_ref),
                 annotated_at=when,
                 annotator=annotator,
             )
@@ -1163,6 +1308,7 @@ class TailRLCollectionSession:
                 annotation=annotation,
                 replaced=replaced,
                 autonomous_success=is_success,
+                autonomous_boundary_observation_ref=frozen_observation_ref,
                 wall_timestamp=self._wall_clock(),
             )
             return annotation
@@ -1182,10 +1328,16 @@ class TailRLCollectionSession:
                 valid=valid,
                 exclusion_reason=exclusion_reason,
             )
+            previous_revision = self._correction_review_revision.get(intervention_id)
+            revision = 1 if previous_revision is None else previous_revision + 1
+            self._correction_review_revision[intervention_id] = revision
             self._emit(
                 "correction_reviewed",
                 identity=self._identity_by_attempt[reviewed.attempt_number],
                 intervention=reviewed,
+                review_revision=revision,
+                replaces_review_revision=previous_revision,
+                replacement=previous_revision is not None,
                 wall_timestamp=self._wall_clock(),
             )
 
@@ -1204,6 +1356,8 @@ class TailRLCollectionSession:
 
 
 __all__ = [
+    "SUPPORTED_SCORING_VERSIONS",
+    "TAILRL_ACTION_LAYOUT",
     "CollectionSnapshot",
     "ControllerAdapter",
     "ControllerCommand",

@@ -56,7 +56,7 @@ class TailRLCollectionProtocolError(RuntimeError):
     """Fail-closed error for a non-TailRL server or malformed policy decision."""
 
 
-def _validate_tailrl_server_metadata(metadata: Mapping[str, Any]) -> dict[str, str]:
+def _validate_tailrl_server_metadata(metadata: Mapping[str, Any]) -> dict[str, str | int]:
     if not isinstance(metadata, Mapping):
         raise TailRLCollectionProtocolError("policy server metadata must be a mapping")
     if metadata.get("tailrl_enabled") is not True:
@@ -67,7 +67,7 @@ def _validate_tailrl_server_metadata(metadata: Mapping[str, Any]) -> dict[str, s
         raise TailRLCollectionProtocolError(
             "TailRL collection requires server metadata tailrl_backend='flow_sde'"
         )
-    protocol: dict[str, str] = {"tailrl_backend": "flow_sde"}
+    protocol: dict[str, str | int] = {"tailrl_backend": "flow_sde"}
     for key in (
         "policy_version",
         "preprocessing_version",
@@ -80,6 +80,19 @@ def _validate_tailrl_server_metadata(metadata: Mapping[str, Any]) -> dict[str, s
                 f"TailRL collection requires non-empty server metadata {key}"
             )
         protocol[key] = value.strip()
+    for key, expected in _collection.TAILRL_ACTION_LAYOUT.items():
+        value = metadata.get(key)
+        valid = not isinstance(value, bool) and isinstance(value, int)
+        if key == "tailrl_max_executed_action_horizon":
+            valid = valid and 1 <= value <= 25
+        else:
+            valid = valid and value == expected
+        if not valid:
+            requirement = "an integer in [1, 25]" if key == "tailrl_max_executed_action_horizon" else str(expected)
+            raise TailRLCollectionProtocolError(
+                f"TailRL collection requires server metadata {key}={requirement}, got {value!r}"
+            )
+        protocol[key] = value
     return protocol
 
 
@@ -117,6 +130,7 @@ class RunnerConfig:
     tailrl_reset_config_id: str = ""
     tailrl_reset_confirmed: bool = False
     tailrl_reset_confirmed_by: str = "operator"
+    tailrl_scoring_version: str = "staged_terminal_v1"
 
 
 def _safe_filename_part(text: str) -> str:
@@ -226,6 +240,8 @@ def _tailrl_session_status(session: _collection.TailRLCollectionSession) -> dict
         "episode_id": snapshot.episode_id,
         "initial_config_id": snapshot.initial_config_id,
         "member_index": snapshot.member_index,
+        "scoring_version": snapshot.scoring_version,
+        "autonomous_boundary_observation_ref": snapshot.autonomous_boundary_observation_ref,
     }
 
 
@@ -943,6 +959,8 @@ class EvalRunner:
         self._broker: Optional[_broker.ActionChunkBroker] = None
         self._tailrl_session: Optional[_collection.TailRLCollectionSession] = None
         self._tailrl_observation_store: Optional[_observation_codec.LosslessObservationStore] = None
+        self._tailrl_log_path: Optional[pathlib.Path] = None
+        self._tailrl_observation_dir: Optional[pathlib.Path] = None
 
         self._thread: Optional[threading.Thread] = None
         self._running = threading.Event()
@@ -969,6 +987,8 @@ class EvalRunner:
         self._latest_model_raw_obs: Optional[Dict[str, Any]] = None
         self._latest_model_inference_index = -1
         self._latest_model_frame_index: Optional[int] = None
+        self._tailrl_boundary_preview_ref: Optional[dict[str, Any]] = None
+        self._tailrl_boundary_preview_image: Optional[np.ndarray] = None
 
     # ------------------------------------------------------------------ #
     def connect(self) -> dict:
@@ -983,13 +1003,17 @@ class EvalRunner:
         if self._cfg.tailrl_collection:
             tailrl_protocol = _validate_tailrl_server_metadata(metadata)
             policy_version = tailrl_protocol["policy_version"]
+            expected_execution_horizon = int(
+                tailrl_protocol["tailrl_max_executed_action_horizon"]
+            )
             if (
                 isinstance(self._cfg.action_horizon, bool)
                 or not isinstance(self._cfg.action_horizon, int)
-                or not 1 <= self._cfg.action_horizon <= 25
+                or self._cfg.action_horizon != expected_execution_horizon
             ):
                 raise TailRLCollectionProtocolError(
-                    "TailRL collection action_horizon must be an integer in [1, 25]"
+                    "TailRL collection action_horizon must exactly match the locked server "
+                    f"execution horizon {expected_execution_horizon}"
                 )
             round_id = self._cfg.tailrl_round_id.strip()
             if not round_id:
@@ -1035,6 +1059,8 @@ class EvalRunner:
             self._tailrl_observation_store = _observation_codec.LosslessObservationStore(
                 observation_root
             )
+            self._tailrl_log_path = log_path.resolve()
+            self._tailrl_observation_dir = observation_root
             self._tailrl_session = _collection.TailRLCollectionSession(
                 broker=self._broker,
                 controller=self._controller_adapter,
@@ -1044,13 +1070,14 @@ class EvalRunner:
                 group_size=self._cfg.tailrl_group_size,
                 groups_per_round=self._cfg.tailrl_groups_per_round,
                 protocol_metadata=tailrl_protocol,
+                scoring_version=self._cfg.tailrl_scoring_version,
             )
             self._on_event(
                 "tailrl_status",
                 {
                     **_tailrl_session_status(self._tailrl_session),
-                    "log_path": str(log_path),
-                    "observation_dir": str(observation_root),
+                    "log_path": str(self._tailrl_log_path),
+                    "observation_dir": str(self._tailrl_observation_dir),
                 },
             )
 
@@ -1230,11 +1257,23 @@ class EvalRunner:
         session = self._tailrl_session
         if session is None:
             return
+        status = _tailrl_session_status(session)
+        log_path = getattr(self, "_tailrl_log_path", None)
+        observation_dir = getattr(self, "_tailrl_observation_dir", None)
+        if log_path is not None:
+            status["log_path"] = str(log_path)
+        if observation_dir is not None:
+            status["observation_dir"] = str(observation_dir)
+        frozen_ref = status.get("autonomous_boundary_observation_ref")
+        cached_ref = getattr(self, "_tailrl_boundary_preview_ref", None)
+        cached_preview = getattr(self, "_tailrl_boundary_preview_image", None)
+        if frozen_ref is not None and frozen_ref == cached_ref and cached_preview is not None:
+            status["autonomous_boundary_preview"] = cached_preview.copy()
         self._on_event(
             "tailrl_status",
             {
                 "msg": message,
-                **_tailrl_session_status(session),
+                **status,
             },
         )
 
@@ -1243,11 +1282,17 @@ class EvalRunner:
         if session is None:
             return False
         try:
-            confirmation = session.poll_controller()
+            confirmation = session.poll_controller(
+                boundary_observation_provider=self._capture_autonomous_boundary_observation,
+            )
         except Exception as e:  # noqa: BLE001
             logger.exception("TailRL controller acknowledgement failed")
+            session.record_collection_failure(str(e), stage="autonomous_boundary_capture")
+            if self._broker is not None:
+                self._broker.cancel_pending()
+            self._running.clear()
             self._on_event("error", {"msg": f"TailRL controller acknowledgement failed: {e}"})
-            return False
+            return True
         if confirmation is not None:
             self._emit_tailrl_status(
                 f"Controller confirmed {confirmation.target_state.value} at command boundary "
@@ -1267,7 +1312,7 @@ class EvalRunner:
                 return
             try:
                 if operation == "end":
-                    attempt = session.end_attempt(payload["reason"])
+                    attempt = self._end_tailrl_attempt(session, payload["reason"])
                     self._running.clear()
                     assisted = session.state_machine.ever_intervened
                     outcome = (
@@ -1313,6 +1358,18 @@ class EvalRunner:
                 self._emit_tailrl_status(
                     f"TailRL {operation} failed: {e}. Any reserved member slot remains occupied."
                 )
+
+    def _end_tailrl_attempt(
+        self,
+        session: _collection.TailRLCollectionSession,
+        reason: _EndReason | str,
+    ) -> int:
+        """Freeze the exact boundary sample before a normal task ending."""
+
+        reference = None
+        if session.snapshot().autonomous_boundary_observation_ref is None:
+            reference = self._capture_autonomous_boundary_observation()
+        return session.end_attempt(reason, boundary_observation_ref=reference)
 
     def _close_env(self) -> None:
         env = self._env
@@ -1534,6 +1591,70 @@ class EvalRunner:
             identity=identity.log_context(),
         )
         return reference.to_dict()
+
+    @staticmethod
+    def _boundary_cam_high(payload: Mapping[str, Any]) -> np.ndarray:
+        images = payload.get("images")
+        if not isinstance(images, Mapping) or "cam_high" not in images:
+            raise TailRLCollectionProtocolError(
+                "autonomous boundary observation has no cam_high image for frozen review"
+            )
+        image = np.asarray(images["cam_high"])
+        if image.ndim != 3:
+            raise TailRLCollectionProtocolError(
+                f"autonomous boundary cam_high must be rank 3, got {image.shape}"
+            )
+        if image.shape[0] in (1, 3, 4) and image.shape[-1] not in (1, 3, 4):
+            image = np.transpose(image, (1, 2, 0))
+        if image.shape[-1] not in (1, 3, 4):
+            raise TailRLCollectionProtocolError(
+                f"autonomous boundary cam_high has unsupported channel layout {image.shape}"
+            )
+        if image.shape[-1] == 1:
+            image = np.repeat(image, 3, axis=-1)
+        elif image.shape[-1] == 4:
+            image = image[..., :3]
+        return np.ascontiguousarray(image).copy()
+
+    def _write_autonomous_boundary_observation_artifact(
+        self,
+        raw_obs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Freeze and verify model-ready evidence sampled at the control boundary."""
+
+        session = self._require_tailrl_session()
+        store = self._tailrl_observation_store
+        identity = session.current_identity
+        if store is None or identity is None:
+            raise TailRLCollectionProtocolError(
+                "TailRL lossless observation store/attempt identity is unavailable"
+            )
+        with self._handler_lock:
+            payload = self._handler.build_obs(dict(raw_obs), self._runtime)
+        reference = store.write(
+            payload,
+            kind=f"autonomous_boundary_{identity.episode_id}",
+            inference_index=session.state_machine.next_command_id,
+            identity=identity.log_context(),
+        ).to_dict()
+        decoded = _observation_codec.LosslessObservationStore.load_verified(
+            reference,
+            expected_identity=identity.log_context(),
+        )
+        self._tailrl_boundary_preview_ref = dict(reference)
+        self._tailrl_boundary_preview_image = self._boundary_cam_high(decoded)
+        return reference
+
+    def _capture_autonomous_boundary_observation(self) -> dict[str, Any]:
+        """Sample hardware now; never substitute the GUI's latest/live cache."""
+
+        if self._env is None:
+            raise TailRLCollectionProtocolError(
+                "cannot freeze an autonomous boundary observation without a robot environment"
+            )
+        with self._env_lock:
+            raw_obs = self._env.get_observation()
+        return self._write_autonomous_boundary_observation_artifact(raw_obs)
 
     def _log_step_model_input(self, step: int) -> None:
         with self._artifact_lock:
@@ -1889,7 +2010,10 @@ class EvalRunner:
                         and self._step_count >= self._cfg.max_steps
                         and self._tailrl_session.snapshot().attempt_active
                     ):
-                        self._tailrl_session.end_attempt(_EndReason.TIMEOUT)
+                        self._end_tailrl_attempt(
+                            self._tailrl_session,
+                            _EndReason.TIMEOUT,
+                        )
                         self._running.clear()
                         self._emit_tailrl_status(
                             "Maximum step count reached; attempt ended as timeout."
@@ -1943,7 +2067,7 @@ class EvalRunner:
                     else _EndReason.OPERATOR_STOP
                 )
                 if reason is _EndReason.TIMEOUT:
-                    self._tailrl_session.end_attempt(reason)
+                    self._end_tailrl_attempt(self._tailrl_session, reason)
                     self._emit_tailrl_status("Maximum step count reached; attempt ended as timeout.")
                 else:
                     self._tailrl_session.abort_attempt(reason)

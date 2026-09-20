@@ -74,6 +74,8 @@ class _CollectionContract:
     preprocessing_version: str
     action_normalization_id: str
     sampler_version: str
+    network_action_shape: tuple[int, int]
+    maximum_executed_action_shape: tuple[int, int]
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,8 @@ class PolicyDecisionReplay:
     transition_record: flow_sde.FlowSDETransitionRecord
     policy_steps: tuple[schema.RolloutStep, ...]
     executed_chunk_indices: tuple[int, ...]
+    network_action_shape: tuple[int, int] | None
+    maximum_executed_action_shape: tuple[int, int] | None
 
     @property
     def effective_action_mask(self) -> torch.Tensor:
@@ -129,6 +133,7 @@ class AssembledOnPolicyRound:
     episodes: tuple[schema.RolloutEpisode, ...]
     trajectories: tuple[OnPolicyTrajectory, ...]
     loaded_step_observations: Mapping[tuple[str, int], object] | None = None
+    loaded_boundary_observations: Mapping[str, object] | None = None
 
 
 def save_rollout_jsonl(
@@ -370,7 +375,7 @@ def load_collection_episodes(jsonl_path: str | os.PathLike[str]) -> tuple[schema
     if not by_episode:
         raise ValueError("collection JSONL contains no identity-bearing TailRL episode records")
 
-    episodes = tuple(_episode_from_collection_records(items) for items in by_episode.values())
+    episodes = tuple(_episode_from_collection_records(items, contract=contract) for items in by_episode.values())
     ids = [episode.episode_id for episode in episodes]
     if len(ids) != len(set(ids)):  # pragma: no cover - mapping construction invariant
         raise ValueError("collection JSONL produced duplicate episode_id values")
@@ -418,6 +423,10 @@ def load_and_assemble_collection_round(
         episodes,
         observation_ref_loader=observation_ref_loader,
     )
+    loaded_boundary_observations = load_collection_boundary_observations(
+        episodes,
+        observation_ref_loader=observation_ref_loader,
+    )
 
     def resolve_observation(
         episode: schema.RolloutEpisode,
@@ -435,7 +444,11 @@ def load_and_assemble_collection_round(
         expected_scoring_version=expected_scoring_version,
         observation_loader=resolve_observation,
     )
-    return replace(assembled, loaded_step_observations=loaded_observations)
+    return replace(
+        assembled,
+        loaded_step_observations=loaded_observations,
+        loaded_boundary_observations=loaded_boundary_observations,
+    )
 
 
 def load_collection_observations(
@@ -462,7 +475,8 @@ def load_collection_observations(
         for step in episode.steps:
             if set(step.observation) != {"observation_ref"}:
                 raise FileNotFoundError(
-                    f"episode {episode.episode_id!r} step {step.step_index} is missing its observation sidecar reference"
+                    f"episode {episode.episode_id!r} step {step.step_index} is missing its "
+                    "observation sidecar reference"
                 )
             reference = step.observation["observation_ref"]
             try:
@@ -497,6 +511,56 @@ def load_collection_observations(
                     f"episode {episode.episode_id!r} step {step.step_index} observation loader returned None"
                 )
             loaded[(episode.episode_id, step.step_index)] = observation
+    return loaded
+
+
+def load_collection_boundary_observations(
+    episodes: Sequence[schema.RolloutEpisode],
+    *,
+    observation_ref_loader: ObservationReferenceLoader | None = None,
+) -> dict[str, object]:
+    """Verify/load each immutable autonomous-boundary observation artifact."""
+
+    if observation_ref_loader is None:
+        observation_ref_loader = observation_codec.LosslessObservationStore.load_verified
+    if not callable(observation_ref_loader):
+        raise TypeError("observation_ref_loader must be callable")
+    loaded: dict[str, object] = {}
+    for episode in episodes:
+        reference = episode.metadata.get("autonomous_boundary_observation_ref")
+        if not isinstance(reference, Mapping):
+            raise FileNotFoundError(
+                f"episode {episode.episode_id!r} is missing its autonomous boundary observation reference"
+            )
+        parsed = _observation_artifact_reference(
+            reference,
+            context=f"episode {episode.episode_id!r} autonomous boundary",
+        )
+        expected_kind = f"autonomous_boundary_{episode.episode_id}"
+        if parsed.kind != expected_kind:
+            raise ValueError(
+                f"episode {episode.episode_id!r} autonomous boundary artifact kind must be {expected_kind!r}"
+            )
+        try:
+            observation = observation_ref_loader(
+                reference,
+                expected_identity=_episode_observation_identity(episode),
+            )
+        except (FileNotFoundError, observation_codec.ObservationArtifactMissingError) as exc:
+            raise FileNotFoundError(
+                f"episode {episode.episode_id!r} is missing its autonomous boundary observation sidecar"
+            ) from exc
+        except observation_codec.ObservationArtifactError as exc:
+            raise ValueError(
+                f"episode {episode.episode_id!r} has an invalid autonomous boundary observation sidecar: {exc}"
+            ) from exc
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"episode {episode.episode_id!r} has an invalid autonomous boundary observation sidecar: {exc}"
+            ) from exc
+        if observation is None:
+            raise ValueError(f"episode {episode.episode_id!r} autonomous boundary observation loader returned None")
+        loaded[episode.episode_id] = observation
     return loaded
 
 
@@ -559,10 +623,21 @@ def validate_rollout_round(
         raise ValueError(f"rollout round mixes scoring_version values: {sorted(scoring_versions)}")
 
     reset_configs: dict[str, schema.JsonObject] = {}
+    reset_config_groups: dict[str, str] = {}
     for episode in records:
         previous = reset_configs.setdefault(episode.initial_config_id, episode.initial_config)
         if previous != episode.initial_config:
             raise ValueError(f"initial_config_id {episode.initial_config_id!r} is reused with different reset metadata")
+        previous_group = reset_config_groups.setdefault(
+            episode.initial_config_id,
+            episode.group_id,
+        )
+        if previous_group != episode.group_id:
+            raise ValueError(
+                f"initial_config_id {episode.initial_config_id!r} is reused across groups "
+                f"{previous_group!r} and {episode.group_id!r}; every group requires a distinct "
+                "initial configuration"
+            )
     for group in validated_groups:
         member_values = [episode.metadata.get("collection_group_member_index") for episode in group.episodes]
         if any(value is not None for value in member_values):
@@ -760,6 +835,14 @@ def _assemble_decision(
         ) from exc
     if observation is None:
         raise ValueError(f"observation_loader returned None for decision {trace.decision_id!r}")
+    network_action_shape = _optional_episode_action_shape(
+        episode,
+        "collection_network_action_shape",
+    )
+    maximum_executed_action_shape = _optional_episode_action_shape(
+        episode,
+        "collection_maximum_executed_action_shape",
+    )
     return PolicyDecisionReplay(
         decision_id=trace.decision_id,
         observation=observation,
@@ -768,7 +851,22 @@ def _assemble_decision(
         transition_record=restricted,
         policy_steps=steps,
         executed_chunk_indices=concrete_indices,
+        network_action_shape=network_action_shape,
+        maximum_executed_action_shape=maximum_executed_action_shape,
     )
+
+
+def _optional_episode_action_shape(
+    episode: schema.RolloutEpisode,
+    name: str,
+) -> tuple[int, int] | None:
+    value = episode.metadata.get(name)
+    if value is None:
+        return None
+    try:
+        return _action_shape(value, name)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"episode {episode.episode_id!r} metadata {name} is invalid: {exc}") from exc
 
 
 def _validate_replay_distribution(trajectories: Sequence[OnPolicyTrajectory]) -> None:
@@ -798,6 +896,8 @@ def _validate_replay_distribution(trajectories: Sequence[OnPolicyTrajectory]) ->
 
 def _episode_from_collection_records(
     items: Sequence[tuple[int, Mapping[str, Any], _CollectionIdentity]],
+    *,
+    contract: _CollectionContract,
 ) -> schema.RolloutEpisode:
     first_identity = items[0][2]
     for line_number, _, identity in items[1:]:
@@ -857,6 +957,29 @@ def _episode_from_collection_records(
                 f"policy_decision {decision.decision_id!r} uses policy_version {decision.policy_version!r}, "
                 f"expected {first_identity.policy_version!r}"
             )
+        expected_action_layout = {
+            "tailrl_network_action_horizon": contract.network_action_shape[0],
+            "tailrl_network_action_dim": contract.network_action_shape[1],
+            "tailrl_max_executed_action_horizon": contract.maximum_executed_action_shape[0],
+            "tailrl_robot_action_dim": contract.maximum_executed_action_shape[1],
+        }
+        action_layout = record.get("action_layout")
+        if not isinstance(action_layout, Mapping) or dict(action_layout) != expected_action_layout:
+            raise ValueError(
+                f"policy_decision {decision.decision_id!r} action_layout disagrees with collection_opened protocol lock"
+            )
+        if decision.network_action_shape != contract.network_action_shape:
+            raise ValueError(
+                f"policy_decision {decision.decision_id!r} network_action_shape "
+                f"{decision.network_action_shape} disagrees with collection_opened layout "
+                f"{contract.network_action_shape}"
+            )
+        if decision.maximum_executed_action_shape != contract.maximum_executed_action_shape:
+            raise ValueError(
+                f"policy_decision {decision.decision_id!r} maximum_executed_action_shape "
+                f"{decision.maximum_executed_action_shape} disagrees with collection_opened layout "
+                f"{contract.maximum_executed_action_shape}"
+            )
         if decision.decision_id in decisions:
             raise ValueError(
                 f"episode {first_identity.episode_id!r} contains duplicate policy_decision {decision.decision_id!r}"
@@ -893,7 +1016,10 @@ def _episode_from_collection_records(
             )
         decision_chunk_keys[decision.decision_id] = (generation, chunk_id)
 
-    boundary_data, boundary_scoring_version = _collection_boundary(items, first_identity.episode_id)
+    boundary_data, boundary_scoring_version, boundary_observation_ref = _collection_boundary(
+        items,
+        first_identity.episode_id,
+    )
     boundary_reason, boundary_timestamp, intervention_id = boundary_data
     control_records = [(line, record) for line, record, _ in items if record.get("record_type") == "control_step"]
     if not control_records:
@@ -1076,6 +1202,7 @@ def _episode_from_collection_records(
         episode_id=first_identity.episode_id,
         boundary=boundary,
         default_scoring_version=boundary_scoring_version,
+        boundary_observation_ref=boundary_observation_ref,
     )
     events: list[schema.RolloutEvent] = [
         schema.RolloutEvent(
@@ -1124,6 +1251,9 @@ def _episode_from_collection_records(
             metadata={
                 "collection_group_member_index": first_identity.group_member_index,
                 "collection_source": "jsonl_with_vla_observation_sidecar",
+                "autonomous_boundary_observation_ref": boundary_observation_ref,
+                "collection_network_action_shape": list(contract.network_action_shape),
+                "collection_maximum_executed_action_shape": list(contract.maximum_executed_action_shape),
             },
         )
     except (TypeError, ValueError) as exc:
@@ -1134,9 +1264,10 @@ def _collection_correction_reviews(
     items: Sequence[tuple[int, Mapping[str, Any], _CollectionIdentity]],
     episode_id: str,
 ) -> dict[str, tuple[bool, str | None]]:
-    """Return immutable correction quality after validating audit reviews."""
+    """Return append-only, last-review-wins correction quality."""
 
     reviews: dict[str, tuple[bool, str | None]] = {}
+    revisions: dict[str, int] = {}
     for line_number, record, _ in items:
         if record.get("record_type") != "correction_reviewed":
             continue
@@ -1163,12 +1294,30 @@ def _collection_correction_reviews(
                 "non-empty exclusion_reason"
             )
         quality = (valid, exclusion_reason)
-        previous = reviews.setdefault(intervention_id, quality)
-        if previous != quality:
+        revision_fields_present = any(
+            name in record for name in ("review_revision", "replaces_review_revision", "replacement")
+        )
+        if revision_fields_present:
+            revision = record.get("review_revision")
+            if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+                raise ValueError(f"correction_reviewed at JSONL line {line_number} has invalid review_revision")
+            expected_revision = revisions.get(intervention_id, 0) + 1
+            if revision != expected_revision:
+                raise ValueError(
+                    f"episode {episode_id!r} correction review revision for {intervention_id!r} "
+                    f"must be {expected_revision}, got {revision}"
+                )
+            expected_previous = None if revision == 1 else revision - 1
+            if record.get("replaces_review_revision") != expected_previous:
+                raise ValueError(f"correction_reviewed at JSONL line {line_number} has an invalid replacement link")
+            if record.get("replacement") is not (revision > 1):
+                raise ValueError(f"correction_reviewed at JSONL line {line_number} has an invalid replacement flag")
+            revisions[intervention_id] = revision
+        elif intervention_id in revisions:
             raise ValueError(
-                f"episode {episode_id!r} contains conflicting correction reviews for "
-                f"intervention_id {intervention_id!r}"
+                f"episode {episode_id!r} mixes revisioned and legacy correction reviews for {intervention_id!r}"
             )
+        reviews[intervention_id] = quality
     return reviews
 
 
@@ -1265,6 +1414,26 @@ def _collection_contract(
     protocol_policy_version = identifier(protocol, "policy_version")
     if protocol_policy_version != policy_version:
         raise ValueError("collection_opened tailrl_protocol policy_version disagrees with the round policy_version")
+    layout_fields = {
+        "tailrl_network_action_horizon": 50,
+        "tailrl_network_action_dim": 32,
+        "tailrl_max_executed_action_horizon": None,
+        "tailrl_robot_action_dim": 14,
+    }
+    parsed_layout: dict[str, int] = {}
+    for name, fixed_value in layout_fields.items():
+        value = _required_nonnegative_int(protocol.get(name), name, line_number)
+        if fixed_value is not None and value != fixed_value:
+            raise ValueError(f"collection_opened tailrl_protocol {name} must be {fixed_value}, got {value}")
+        parsed_layout[name] = value
+    execution_horizon = parsed_layout["tailrl_max_executed_action_horizon"]
+    if not 1 <= execution_horizon <= 25:
+        raise ValueError("collection_opened tailrl_max_executed_action_horizon must be in [1, 25]")
+    action_layout = record.get("action_layout")
+    if not isinstance(action_layout, Mapping):
+        raise ValueError("collection_opened requires an action_layout object")
+    if dict(action_layout) != parsed_layout:
+        raise ValueError("collection_opened action_layout disagrees with its flat tailrl_protocol layout")
     return _CollectionContract(
         round_id=round_id,
         policy_version=policy_version,
@@ -1274,6 +1443,14 @@ def _collection_contract(
         preprocessing_version=identifier(protocol, "preprocessing_version"),
         action_normalization_id=identifier(protocol, "action_normalization_id"),
         sampler_version=identifier(protocol, "sampler_version"),
+        network_action_shape=(
+            parsed_layout["tailrl_network_action_horizon"],
+            parsed_layout["tailrl_network_action_dim"],
+        ),
+        maximum_executed_action_shape=(
+            execution_horizon,
+            parsed_layout["tailrl_robot_action_dim"],
+        ),
     )
 
 
@@ -1340,8 +1517,20 @@ def _collection_identity(record: Mapping[str, Any], *, line_number: int) -> _Col
 def _collection_boundary(
     items: Sequence[tuple[int, Mapping[str, Any], _CollectionIdentity]],
     episode_id: str,
-) -> tuple[tuple[schema.TerminationReason, float, str | None], str]:
-    candidates: list[tuple[schema.TerminationReason, float, str | None, str]] = []
+) -> tuple[
+    tuple[schema.TerminationReason, float, str | None],
+    str,
+    dict[str, schema.JsonValue],
+]:
+    candidates: list[
+        tuple[
+            schema.TerminationReason,
+            float,
+            str | None,
+            str,
+            dict[str, schema.JsonValue],
+        ]
+    ] = []
     for line_number, record, _ in items:
         record_type = record.get("record_type")
         if record_type == "autonomous_boundary_sealed":
@@ -1360,14 +1549,32 @@ def _collection_boundary(
         scoring_version = record.get("scoring_version")
         if not isinstance(scoring_version, str) or not scoring_version:
             raise ValueError(f"boundary record at JSONL line {line_number} has no scoring_version")
-        candidates.append((reason, timestamp, intervention_id, scoring_version))
+        command_seq = _required_nonnegative_int(
+            value.get("command_seq"),
+            "boundary.command_seq",
+            line_number,
+        )
+        observation_ref = record.get("autonomous_boundary_observation_ref")
+        parsed_ref = _observation_artifact_reference(
+            observation_ref,
+            context=f"autonomous boundary at JSONL line {line_number}",
+        )
+        expected_kind = f"autonomous_boundary_{episode_id}"
+        if parsed_ref.kind != expected_kind:
+            raise ValueError(f"autonomous boundary at JSONL line {line_number} artifact kind must be {expected_kind!r}")
+        if parsed_ref.inference_index != command_seq:
+            raise ValueError(
+                f"autonomous boundary at JSONL line {line_number} observation index "
+                f"{parsed_ref.inference_index} does not match command_seq {command_seq}"
+            )
+        candidates.append((reason, timestamp, intervention_id, scoring_version, dict(observation_ref)))
     if not candidates:
         raise ValueError(f"episode {episode_id!r} has no sealed autonomous boundary")
     first = candidates[0]
     for candidate in candidates[1:]:
         if candidate != first:
             raise ValueError(f"episode {episode_id!r} contains conflicting autonomous boundary records")
-    return first[:3], first[3]
+    return first[:3], first[3], first[4]
 
 
 def _collection_score(
@@ -1376,6 +1583,7 @@ def _collection_score(
     episode_id: str,
     boundary: schema.AutonomousBoundary,
     default_scoring_version: str,
+    boundary_observation_ref: Mapping[str, schema.JsonValue],
 ) -> schema.EpisodeScore:
     annotations = [(line, record) for line, record, _ in items if record.get("record_type") == "terminal_annotation"]
     ended = [record for _, record, _ in items if record.get("record_type") == "attempt_ended"]
@@ -1396,6 +1604,12 @@ def _collection_score(
     scoring_version = annotation.get("scoring_version")
     if scoring_version != default_scoring_version:
         raise ValueError(f"episode {episode_id!r} annotation scoring_version does not match its autonomous boundary")
+    annotation_ref = annotation.get("autonomous_boundary_observation_ref")
+    event_ref = record.get("autonomous_boundary_observation_ref")
+    if annotation_ref != boundary_observation_ref or event_ref != boundary_observation_ref:
+        raise ValueError(
+            f"episode {episode_id!r} annotation does not reference the frozen autonomous boundary observation"
+        )
     reward = annotation.get("reward")
     if isinstance(reward, bool) or not isinstance(reward, int | float) or not math.isfinite(reward):
         raise ValueError(f"terminal_annotation at JSONL line {line_number} has an invalid autonomous reward")
@@ -1617,6 +1831,7 @@ __all__ = [
     "assemble_on_policy_round",
     "assemble_on_policy_trajectory",
     "load_and_assemble_collection_round",
+    "load_collection_boundary_observations",
     "load_collection_episodes",
     "load_collection_observations",
     "load_rollout_jsonl",

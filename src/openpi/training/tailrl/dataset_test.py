@@ -18,19 +18,23 @@ def _velocity(state: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
 
 
 def _trace(decision_id: str, *, observation_timestamp: float = 1.0) -> schema.FlowSDETrace:
+    initial_state = torch.linspace(-1.0, 1.0, 50 * 32, dtype=torch.float64).reshape(1, 50, 32)
     sample = flow_sde.sample_flow_sde(
         _velocity,
-        torch.linspace(-1.0, 1.0, 6, dtype=torch.float64).reshape(1, 3, 2),
+        initial_state,
         flow_sde.FlowSDEConfig(num_steps=3, noise_level=0.35, ignore_last_step=True),
         stochastic_step=1,
         generator=torch.Generator().manual_seed(7),
     )
+    executed_mask = torch.zeros((50, 32), dtype=torch.bool)
+    executed_mask[:3, :14] = True
     return flow_sde_codec.flow_sample_to_trace(
         sample,
         decision_id=decision_id,
         observation_timestamp=observation_timestamp,
         preprocessing_version="pi05-v1",
         action_normalization_id="building-block-v1",
+        executed_action_mask=executed_mask,
     )
 
 
@@ -123,8 +127,8 @@ def _tailrl_wire(episode: schema.RolloutEpisode) -> dict[str, object]:
         "action_normalization_id": trace.action_normalization_id,
         "sampler_version": trace.sampler_version,
         "observation_timestamp": trace.observation_timestamp,
-        "network_action_shape": [3, 2],
-        "maximum_executed_action_shape": [3, 2],
+        "network_action_shape": [50, 32],
+        "maximum_executed_action_shape": [3, 14],
         "flow_sde_trace": trace.to_dict(),
     }
 
@@ -150,6 +154,11 @@ def _collection_records(episode: schema.RolloutEpisode, member: int) -> list[dic
         inference_index=member,
         key=f"{episode.episode_id}/policy-observation",
     )
+    boundary_observation_ref = _fake_observation_ref(
+        kind=f"autonomous_boundary_{episode.episode_id}",
+        inference_index=2,
+        key=f"{episode.episode_id}/autonomous-boundary-observation",
+    )
     records: list[dict[str, object]] = [
         {
             "record_type": "attempt_started",
@@ -166,6 +175,12 @@ def _collection_records(episode: schema.RolloutEpisode, member: int) -> list[dic
             "policy_chunk_id": 0,
             "policy_chunk_generation": 0,
             "maximum_executed_steps": 3,
+            "action_layout": {
+                "tailrl_network_action_horizon": 50,
+                "tailrl_network_action_dim": 32,
+                "tailrl_max_executed_action_horizon": 3,
+                "tailrl_robot_action_dim": 14,
+            },
         },
     ]
     records.extend(
@@ -200,9 +215,11 @@ def _collection_records(episode: schema.RolloutEpisode, member: int) -> list[dic
                 "autonomous_boundary": {
                     "reason": "timeout",
                     "timestamp": 1.2,
+                    "command_seq": 2,
                     "intervention_id": None,
                 },
                 "scoring_version": episode.score.scoring_version,
+                "autonomous_boundary_observation_ref": boundary_observation_ref,
                 "assisted_success": False,
             },
             {
@@ -212,8 +229,10 @@ def _collection_records(episode: schema.RolloutEpisode, member: int) -> list[dic
                     "reward": episode.score.r_autonomous,
                     "scoring_version": episode.score.scoring_version,
                     "autonomous_boundary_timestamp": 1.2,
+                    "autonomous_boundary_observation_ref": boundary_observation_ref,
                     "annotated_at": 1.3,
                 },
+                "autonomous_boundary_observation_ref": boundary_observation_ref,
             },
         ]
     )
@@ -253,6 +272,7 @@ def _collection_records_with_pending_human(
     ended["autonomous_boundary"] = {
         "reason": "first_human",
         "timestamp": 1.2,
+        "command_seq": 2,
         "intervention_id": "intervention-0",
     }
     return records
@@ -274,6 +294,16 @@ def _collection_header(episode: schema.RolloutEpisode) -> dict[str, object]:
             "preprocessing_version": trace.preprocessing_version,
             "action_normalization_id": trace.action_normalization_id,
             "sampler_version": trace.sampler_version,
+            "tailrl_network_action_horizon": 50,
+            "tailrl_network_action_dim": 32,
+            "tailrl_max_executed_action_horizon": 3,
+            "tailrl_robot_action_dim": 14,
+        },
+        "action_layout": {
+            "tailrl_network_action_horizon": 50,
+            "tailrl_network_action_dim": 32,
+            "tailrl_max_executed_action_horizon": 3,
+            "tailrl_robot_action_dim": 14,
         },
         "group_size": 8,
         "groups_per_round": 4,
@@ -329,10 +359,10 @@ def test_assembler_keeps_original_trace_and_restricts_to_executed_prefix(
     assert isinstance(decision, dataset.PolicyDecisionReplay)
     assert decision.observation == {"state": [0, 0], "image_ref": "obs-episode-0-0-0"}
     assert decision.executed_chunk_indices == (0, 1)
-    assert torch.as_tensor(decision.trace.executed_action_mask).sum().item() == 6
-    assert decision.effective_action_mask.sum().item() == 4
+    assert torch.as_tensor(decision.trace.executed_action_mask).sum().item() == 42
+    assert decision.effective_action_mask.sum().item() == 28
     assert not decision.effective_action_mask[:, 2].any()
-    assert torch.as_tensor(decision.trace.backend_record["valid_action_mask"]).sum().item() == 6
+    assert torch.as_tensor(decision.trace.backend_record["valid_action_mask"]).sum().item() == 42
     torch.testing.assert_close(trajectory.saved_old_log_probs, decision.transition_record.old_logprob.cpu())
     assert trajectory.decision_mask.tolist() == [True]
 
@@ -510,6 +540,21 @@ def test_round_requires_exact_four_complete_compound_groups_and_one_policy(
         dataset.validate_rollout_round(bad_reset)
 
 
+def test_round_rejects_initial_config_id_reused_by_different_groups(
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    episodes = list(complete_round)
+    for index in range(8, 16):
+        episodes[index] = replace(
+            episodes[index],
+            initial_config_id="reset-0",
+            initial_config={"slot": 0},
+        )
+
+    with pytest.raises(ValueError, match="reused across groups.*distinct initial configuration"):
+        dataset.validate_rollout_round(episodes)
+
+
 def test_round_rejects_flow_decision_id_reused_across_episodes(
     complete_round: tuple[schema.RolloutEpisode, ...],
 ) -> None:
@@ -574,6 +619,9 @@ def test_collection_jsonl_to_typed_trainer_payload_with_observation_sidecar_load
         expected_observations[f"{episode.episode_id}/policy-observation"] = {
             "state": torch.tensor([index, 0], dtype=torch.float32)
         }
+        expected_observations[f"{episode.episode_id}/autonomous-boundary-observation"] = {
+            "frozen_boundary": torch.tensor([index], dtype=torch.float32)
+        }
     _write_direct_collection(collection, records, complete_round[0])
 
     def load_reference(reference, *, expected_identity):
@@ -592,9 +640,13 @@ def test_collection_jsonl_to_typed_trainer_payload_with_observation_sidecar_load
     assert isinstance(payload, dataset.TrajectoryReplayPayload)
     torch.testing.assert_close(payload.decisions[0].observation["state"], torch.tensor([3.0, 0.0]))
     assert payload.decisions[0].observation_reference["observation_ref"]["kind"] == "policy_inference"
-    assert payload.decisions[0].transition_record.valid_action_mask.sum().item() == 4
+    assert payload.decisions[0].transition_record.valid_action_mask.sum().item() == 28
+    assert payload.decisions[0].network_action_shape == (50, 32)
+    assert payload.decisions[0].maximum_executed_action_shape == (3, 14)
     assert result.loaded_step_observations is not None
     assert len(result.loaded_step_observations) == 64
+    assert result.loaded_boundary_observations is not None
+    assert len(result.loaded_boundary_observations) == 32
 
 
 def test_collection_opened_protocol_and_round_shape_are_strictly_locked(
@@ -616,6 +668,17 @@ def test_collection_opened_protocol_and_round_shape_are_strictly_locked(
     with pytest.raises(ValueError, match="protocol lock"):
         dataset.load_collection_episodes(protocol_path)
 
+    bad_layout = _collection_header(base)
+    bad_layout["tailrl_protocol"]["tailrl_max_executed_action_horizon"] = 4
+    bad_layout["action_layout"]["tailrl_max_executed_action_horizon"] = 4
+    layout_records = _collection_records(base, 0)
+    layout_decision = next(record for record in layout_records if record["record_type"] == "policy_decision")
+    layout_decision["action_layout"]["tailrl_max_executed_action_horizon"] = 4
+    layout_path = tmp_path / "bad-layout.jsonl"
+    layout_path.write_text("".join(json.dumps(record) + "\n" for record in [bad_layout, *layout_records]))
+    with pytest.raises(ValueError, match="maximum_executed_action_shape.*collection_opened"):
+        dataset.load_collection_episodes(layout_path)
+
     full_records = []
     for index, episode in enumerate(complete_round):
         full_records.extend(_collection_records(episode, index % 8))
@@ -633,7 +696,7 @@ def test_tailrl_wire_contract_cross_checks_top_level_and_full_trace(
     wire = _tailrl_wire(complete_round[0])
     parsed = dataset.parse_persisted_policy_decision(wire)
     assert parsed.decision_id == complete_round[0].flow_sde_traces[0].decision_id
-    assert parsed.network_action_shape == (3, 2)
+    assert parsed.network_action_shape == (50, 32)
 
     mismatched = dict(wire)
     mismatched["preprocessing_version"] = "wrong"
@@ -665,6 +728,26 @@ def test_collection_missing_decision_or_observation_sidecar_reference_fails(
     path = tmp_path / "missing-observation-ref.jsonl"
     _write_direct_collection(path, no_observation, complete_round[0])
     with pytest.raises(FileNotFoundError, match="observation sidecar reference"):
+        dataset.load_collection_episodes(path)
+
+    no_boundary = _collection_records(complete_round[0], 0)
+    ended = next(record for record in no_boundary if record["record_type"] == "attempt_ended")
+    ended.pop("autonomous_boundary_observation_ref")
+    path = tmp_path / "missing-boundary-ref.jsonl"
+    _write_direct_collection(path, no_boundary, complete_round[0])
+    with pytest.raises(ValueError, match="autonomous boundary.*reference"):
+        dataset.load_collection_episodes(path)
+
+    wrong_annotation = _collection_records(complete_round[0], 0)
+    annotation = next(record for record in wrong_annotation if record["record_type"] == "terminal_annotation")
+    annotation["annotation"]["autonomous_boundary_observation_ref"] = _fake_observation_ref(
+        kind=f"autonomous_boundary_{complete_round[0].episode_id}",
+        inference_index=9,
+        key="later-live-frame",
+    )
+    path = tmp_path / "changed-boundary-ref.jsonl"
+    _write_direct_collection(path, wrong_annotation, complete_round[0])
+    with pytest.raises(ValueError, match="does not reference the frozen autonomous boundary"):
         dataset.load_collection_episodes(path)
 
 
@@ -809,6 +892,7 @@ def test_collection_preserves_and_loads_human_correction_observation_reference(
     ended["autonomous_boundary"] = {
         "reason": "first_human",
         "timestamp": 1.2,
+        "command_seq": 2,
         "intervention_id": "intervention-0",
     }
     ended["assisted_success"] = True
@@ -848,7 +932,7 @@ def test_collection_preserves_and_loads_human_correction_observation_reference(
     assert episode.score.assisted_success is True
 
 
-@pytest.mark.parametrize("case", ["missing_valid", "unknown", "conflicting"])
+@pytest.mark.parametrize("case", ["missing_valid", "unknown"])
 def test_collection_correction_reviews_fail_closed(
     tmp_path: Path,
     complete_round: tuple[schema.RolloutEpisode, ...],
@@ -868,8 +952,6 @@ def test_collection_correction_reviews_fail_closed(
     elif case == "unknown":
         intervention["intervention_id"] = "unknown-intervention"
         match = "unknown HUMAN intervention_id"
-    else:
-        match = "conflicting correction reviews"
     records.append(
         {
             "record_type": "correction_reviewed",
@@ -877,23 +959,55 @@ def test_collection_correction_reviews_fail_closed(
             "intervention": intervention,
         }
     )
-    if case == "conflicting":
-        records.append(
-            {
-                "record_type": "correction_reviewed",
-                **identity,
-                "intervention": {
-                    "intervention_id": "intervention-0",
-                    "correction_valid": False,
-                    "exclusion_reason": "unsafe_motion",
-                },
-            }
-        )
     path = tmp_path / f"correction-{case}.jsonl"
     _write_direct_collection(path, records, base)
 
     with pytest.raises(ValueError, match=match):
         dataset.load_collection_episodes(path)
+
+
+def test_collection_correction_review_replacement_is_append_only_and_last_wins(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    records = _collection_records_with_pending_human(base, 0)
+    identity = _identity(base, 0)
+    records.extend(
+        [
+            {
+                "record_type": "correction_reviewed",
+                **identity,
+                "review_revision": 1,
+                "replaces_review_revision": None,
+                "replacement": False,
+                "intervention": {
+                    "intervention_id": "intervention-0",
+                    "correction_valid": True,
+                    "exclusion_reason": None,
+                },
+            },
+            {
+                "record_type": "correction_reviewed",
+                **identity,
+                "review_revision": 2,
+                "replaces_review_revision": 1,
+                "replacement": True,
+                "intervention": {
+                    "intervention_id": "intervention-0",
+                    "correction_valid": False,
+                    "exclusion_reason": "unsafe_motion",
+                },
+            },
+        ]
+    )
+    path = tmp_path / "correction-replaced.jsonl"
+    _write_direct_collection(path, records, base)
+
+    episode = dataset.load_collection_episodes(path)[0]
+    human_step = next(step for step in episode.steps if step.control_source is schema.ControlSource.HUMAN)
+    assert human_step.correction_valid is False
+    assert human_step.correction_exclusion_reason == "unsafe_motion"
 
 
 def test_human_observation_reference_must_match_control_step_index(

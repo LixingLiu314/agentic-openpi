@@ -5,6 +5,7 @@ import json
 import numpy as np
 import pytest
 
+from openpi.training.tailrl.collection import TAILRL_ACTION_LAYOUT
 from openpi.training.tailrl.collection import ControllerConfirmation
 from openpi.training.tailrl.collection import ControllerUnavailableError
 from openpi.training.tailrl.collection import JsonlCollectionLogger
@@ -53,6 +54,7 @@ def _session(tmp_path, controller, clock):
             "preprocessing_version": "pre-v1",
             "action_normalization_id": "norm-v1",
             "sampler_version": "sampler-v1",
+            **TAILRL_ACTION_LAYOUT,
         },
         clock=clock,
         wall_clock=lambda: 100.0,
@@ -65,10 +67,17 @@ def _records(tmp_path):
     return [json.loads(line) for line in (tmp_path / "collection.jsonl").read_text().splitlines()]
 
 
-def _observation_ref(*, human: bool = False) -> dict[str, object]:
+def _observation_ref(*, human: bool = False, boundary: bool = False) -> dict[str, object]:
+    if human and boundary:
+        raise ValueError("an observation cannot be both HUMAN control and an autonomous boundary")
+    kind = "policy_inference"
+    if human:
+        kind = "human_control_round-1_episode-0000"
+    elif boundary:
+        kind = "autonomous_boundary_round-1/episode-0000"
     return {
         "codec_version": "tailrl_observation_npz_v1",
-        "kind": "human_control_round-1_episode-0000" if human else "policy_inference",
+        "kind": kind,
         "npz_path": "observation.npz",
         "npz_sha256": "a" * 64,
         "manifest_path": "observation.manifest.json",
@@ -100,9 +109,7 @@ def test_attempt_requires_explicit_named_reset_confirmation(tmp_path):
     with pytest.raises(ValueError, match="non-empty"):
         session.start_attempt("group-b", "", reset_confirmed=True)
 
-    assert session.start_attempt(
-        "group-a", "fixture-a", reset_confirmed=True, confirmed_by="operator"
-    ) == 1
+    assert session.start_attempt("group-a", "fixture-a", reset_confirmed=True, confirmed_by="operator") == 1
     snapshot = session.snapshot()
     assert snapshot.state is ControlState.POLICY
     assert snapshot.attempt_active
@@ -122,6 +129,7 @@ def test_session_snapshot_and_open_record_use_configured_round_limits(tmp_path):
             "preprocessing_version": "pre-v1",
             "action_normalization_id": "norm-v1",
             "sampler_version": "sampler-v1",
+            **TAILRL_ACTION_LAYOUT,
         },
         group_size=2,
         groups_per_round=2,
@@ -136,6 +144,67 @@ def test_session_snapshot_and_open_record_use_configured_round_limits(tmp_path):
     assert opened["group_size"] == 2
     assert opened["groups_per_round"] == 2
     assert opened["scoring_version"] == "staged_terminal_v1"
+
+
+def test_binary_scoring_is_locked_across_every_event_and_maps_non_success_to_zero(tmp_path):
+    clock = _Clock()
+    session = TailRLCollectionSession(
+        broker=_Broker(),
+        controller=MockControllerAdapter(clock=clock),
+        logger=JsonlCollectionLogger(tmp_path / "collection.jsonl"),
+        round_id="round-binary",
+        policy_version="policy-1",
+        protocol_metadata={
+            "tailrl_backend": "flow_sde",
+            "policy_version": "policy-1",
+            "preprocessing_version": "pre-v1",
+            "action_normalization_id": "norm-v1",
+            "sampler_version": "sampler-v1",
+            **TAILRL_ACTION_LAYOUT,
+        },
+        scoring_version="binary_v1",
+        clock=clock,
+        wall_clock=lambda: 100.0,
+    )
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    binary_boundary_ref = _observation_ref(boundary=True)
+    binary_boundary_ref["kind"] = "autonomous_boundary_round-binary/episode-0000"
+    attempt = session.end_attempt(
+        EndReason.FAILURE,
+        boundary_observation_ref=binary_boundary_ref,
+        timestamp=clock.advance(),
+    )
+    annotation = session.annotate_terminal(
+        StagedProgress.FULLY_INSERTED,
+        attempt_number=attempt,
+        timestamp=clock.advance(),
+    )
+    session.close()
+
+    assert annotation.reward == 0.0
+    assert annotation.scoring_version == "binary_v1"
+    assert all(record["scoring_version"] == "binary_v1" for record in _records(tmp_path))
+
+
+def test_task_terminal_fails_before_state_change_without_boundary_observation(tmp_path):
+    clock = _Clock()
+    session, broker = _session(tmp_path, MockControllerAdapter(clock=clock), clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+
+    with pytest.raises(ValueError, match="exact autonomous boundary observation"):
+        session.end_attempt(EndReason.FAILURE, timestamp=clock.advance())
+    wrong_index = _observation_ref(boundary=True)
+    wrong_index["inference_index"] = 1
+    with pytest.raises(ValueError, match="effective command boundary 0"):
+        session.end_attempt(
+            EndReason.FAILURE,
+            boundary_observation_ref=wrong_index,
+            timestamp=clock.advance(),
+        )
+
+    assert session.snapshot().attempt_active
+    assert session.state_machine.autonomous_boundary is None
+    assert broker.generation == 0
 
 
 def test_unavailable_controller_never_turns_request_into_human(tmp_path):
@@ -168,7 +237,7 @@ def test_handover_is_not_effective_until_controller_ack_and_cancels_chunks(tmp_p
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    confirmation = session.poll_controller()
+    confirmation = session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
     assert confirmation is not None
     assert confirmation.request_id == request.request_id
     assert session.snapshot().state is ControlState.HUMAN
@@ -182,13 +251,33 @@ def test_handover_is_not_effective_until_controller_ack_and_cancels_chunks(tmp_p
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
     assert session.snapshot().state is ControlState.POLICY
     assert session.state_machine.requires_fresh_policy_observation
     assert broker.generation == 2
     with pytest.raises(ValueError, match="predates"):
         session.accept_policy_observation(clock.value - 0.1)
     session.accept_policy_observation(clock.advance())
+
+
+def test_first_human_ack_requires_boundary_observation_before_becoming_effective(tmp_path):
+    clock = _Clock()
+    controller = MockControllerAdapter(clock=clock)
+    session, broker = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    session.request_takeover(timestamp=clock.advance())
+    controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+
+    with pytest.raises(ValueError, match="boundary observation provider"):
+        session.poll_controller()
+
+    assert session.snapshot().state is ControlState.TRANSITION
+    assert session.snapshot().stable_state is ControlState.POLICY
+    assert session.state_machine.autonomous_boundary is None
+    assert broker.generation == 0
 
 
 def test_control_step_logs_raw_and_executed_actions_with_provenance(tmp_path):
@@ -239,6 +328,51 @@ def test_control_step_logs_raw_and_executed_actions_with_provenance(tmp_path):
     assert step["observation_timestamp"] < step["command_timestamp"]
 
 
+def test_policy_decision_layout_matches_dynamic_execution_horizon_lock(tmp_path):
+    clock = _Clock()
+    layout = {**TAILRL_ACTION_LAYOUT, "tailrl_max_executed_action_horizon": 7}
+    session = TailRLCollectionSession(
+        broker=_Broker(),
+        controller=MockControllerAdapter(clock=clock),
+        logger=JsonlCollectionLogger(tmp_path / "collection.jsonl"),
+        round_id="round-1",
+        policy_version="policy-1",
+        protocol_metadata={
+            "tailrl_backend": "flow_sde",
+            "policy_version": "policy-1",
+            "preprocessing_version": "pre-v1",
+            "action_normalization_id": "norm-v1",
+            "sampler_version": "sampler-v1",
+            **layout,
+        },
+        clock=clock,
+        wall_clock=lambda: 100.0,
+    )
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    decision = {
+        **_tailrl_decision(),
+        "maximum_executed_action_shape": [7, 14],
+    }
+    session.record_policy_decision(
+        decision,
+        observation_ref=_observation_ref(),
+        chunk_metadata={"chunk_id": 7, "chunk_index": 0, "generation": 2},
+    )
+    with pytest.raises(ValueError, match="locked server layout"):
+        session.record_policy_decision(
+            {**decision, "decision_id": "wrong-layout", "maximum_executed_action_shape": [25, 14]},
+            observation_ref=_observation_ref(),
+            chunk_metadata={"chunk_id": 8, "chunk_index": 0, "generation": 2},
+        )
+    session.close()
+
+    records = _records(tmp_path)
+    opened = next(record for record in records if record["record_type"] == "collection_opened")
+    saved = next(record for record in records if record["record_type"] == "policy_decision")
+    assert opened["action_layout"] == layout
+    assert saved["action_layout"] == layout
+
+
 @pytest.mark.parametrize(
     ("progress", "score"),
     list(STAGED_TERMINAL_V1_SCORES.items()),
@@ -249,7 +383,11 @@ def test_all_six_staged_terminal_levels_can_be_added_after_end(tmp_path, progres
     session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
     reason = EndReason.SUCCESS if progress is StagedProgress.RELEASED_AND_STABLE else EndReason.FAILURE
 
-    attempt = session.end_attempt(reason, timestamp=clock.advance())
+    attempt = session.end_attempt(
+        reason,
+        boundary_observation_ref=_observation_ref(boundary=True),
+        timestamp=clock.advance(),
+    )
     assert session.snapshot().terminal_annotation_pending
     annotation = session.annotate_terminal(
         progress,
@@ -267,7 +405,11 @@ def test_terminal_reason_and_staged_success_must_agree(tmp_path):
     clock = _Clock()
     session, _ = _session(tmp_path, MockControllerAdapter(clock=clock), clock)
     session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
-    session.end_attempt(EndReason.TIMEOUT, timestamp=clock.advance())
+    session.end_attempt(
+        EndReason.TIMEOUT,
+        boundary_observation_ref=_observation_ref(boundary=True),
+        timestamp=clock.advance(),
+    )
 
     with pytest.raises(ValueError, match="SUCCESS requires"):
         session.annotate_terminal(StagedProgress.RELEASED_AND_STABLE, timestamp=clock.advance())
@@ -288,7 +430,7 @@ def test_mock_human_command_is_only_read_after_ack(tmp_path):
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
     command = session.read_human_command({"qpos": np.zeros(14)})
     assert command.action == [0.1, 0.2]
 
@@ -304,7 +446,7 @@ def test_first_takeover_score_is_not_overwritten_by_later_assisted_success(tmp_p
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
     frozen_boundary = session.state_machine.autonomous_boundary
     assert frozen_boundary is not None
     assert session.snapshot().terminal_annotation_pending
@@ -318,7 +460,11 @@ def test_first_takeover_score_is_not_overwritten_by_later_assisted_success(tmp_p
     assert annotation.autonomous_boundary_timestamp == frozen_boundary.timestamp
     assert annotation.physical_end_reason is None
 
-    session.end_attempt(EndReason.SUCCESS, timestamp=clock.advance())
+    session.end_attempt(
+        EndReason.SUCCESS,
+        boundary_observation_ref=_observation_ref(boundary=True),
+        timestamp=clock.advance(),
+    )
     assert session.state_machine.autonomous_boundary == frozen_boundary
     replacement = session.annotate_terminal(
         StagedProgress.PARTIALLY_INSERTED,
@@ -349,20 +495,22 @@ def test_first_human_boundary_may_be_scored_as_already_released_and_stable(tmp_p
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
 
     annotation = session.annotate_terminal(
         StagedProgress.RELEASED_AND_STABLE,
         timestamp=clock.advance(),
     )
     assert annotation.reward == 1.0
-    session.end_attempt(EndReason.SUCCESS, timestamp=clock.advance())
+    session.end_attempt(
+        EndReason.SUCCESS,
+        boundary_observation_ref=_observation_ref(boundary=True),
+        timestamp=clock.advance(),
+    )
     session.close()
 
     records = _records(tmp_path)
-    annotation_record = next(
-        record for record in records if record["record_type"] == "terminal_annotation"
-    )
+    annotation_record = next(record for record in records if record["record_type"] == "terminal_annotation")
     ended = next(record for record in records if record["record_type"] == "attempt_ended")
     assert annotation_record["autonomous_success"] is True
     assert ended["autonomous_success"] is True
@@ -379,17 +527,26 @@ def test_correction_quality_review_is_explicit_and_auditable(tmp_path):
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
 
     assert request.intervention_id is not None
     session.mark_correction(request.intervention_id, valid=False, exclusion_reason="operator_mistake")
     reviewed = session.state_machine.interventions[-1]
     assert reviewed.correction_valid is False
     assert reviewed.exclusion_reason == "operator_mistake"
+    session.mark_correction(request.intervention_id, valid=True)
+    replaced = session.state_machine.interventions[-1]
+    assert replaced.correction_valid is True
+    assert replaced.exclusion_reason is None
     session.close()
-    audit = next(record for record in _records(tmp_path) if record["record_type"] == "correction_reviewed")
-    assert audit["intervention"]["correction_valid"] is False
-    assert audit["intervention"]["exclusion_reason"] == "operator_mistake"
+    audits = [record for record in _records(tmp_path) if record["record_type"] == "correction_reviewed"]
+    assert [record["review_revision"] for record in audits] == [1, 2]
+    assert audits[0]["replaces_review_revision"] is None
+    assert audits[0]["replacement"] is False
+    assert audits[0]["intervention"]["correction_valid"] is False
+    assert audits[1]["replaces_review_revision"] == 1
+    assert audits[1]["replacement"] is True
+    assert audits[1]["intervention"]["correction_valid"] is True
 
 
 def test_mismatched_controller_ack_does_not_cancel_policy_chunk(tmp_path):
@@ -408,7 +565,7 @@ def test_mismatched_controller_ack_does_not_cancel_policy_chunk(tmp_path):
     )
 
     with pytest.raises(ValueError, match="pending request"):
-        session.poll_controller()
+        session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
     assert broker.generation == 0
 
 
@@ -445,7 +602,7 @@ def test_ever_intervened_persists_after_policy_return_and_resets_next_attempt(tm
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
     session.record_step(
         observation_timestamp=clock.advance(),
         command_timestamp=clock.advance(),
@@ -462,7 +619,7 @@ def test_ever_intervened_persists_after_policy_return_and_resets_next_attempt(tm
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
     session.accept_policy_observation(clock.advance())
     session.record_policy_decision(
         _tailrl_decision("decision-returned"),
@@ -484,7 +641,11 @@ def test_ever_intervened_persists_after_policy_return_and_resets_next_attempt(tm
         },
         observation_ref=_observation_ref(),
     )
-    session.end_attempt(EndReason.SUCCESS, timestamp=clock.advance())
+    session.end_attempt(
+        EndReason.SUCCESS,
+        boundary_observation_ref=_observation_ref(boundary=True),
+        timestamp=clock.advance(),
+    )
     session.annotate_terminal(StagedProgress.PARTIALLY_INSERTED, timestamp=clock.advance())
 
     session.start_attempt("group-a", "fixture-a", reset_confirmed=True)

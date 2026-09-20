@@ -12,6 +12,7 @@ from examples.aloha_real.eval_gui.eval_runner import _accept_tailrl_policy_actio
 from examples.aloha_real.eval_gui.eval_runner import _build_observation_audit_reference
 from examples.aloha_real.eval_gui.eval_runner import _tailrl_session_status
 from examples.aloha_real.eval_gui.eval_runner import _validate_tailrl_server_metadata
+from openpi.training.tailrl.collection import TAILRL_ACTION_LAYOUT
 from openpi.training.tailrl.collection import JsonlCollectionLogger
 from openpi.training.tailrl.collection import MockControllerAdapter
 from openpi.training.tailrl.collection import TailRLCollectionSession
@@ -91,6 +92,7 @@ def test_first_human_boundary_can_be_scored_while_physical_episode_continues(tmp
             "preprocessing_version": "pre-v1",
             "action_normalization_id": "norm-v1",
             "sampler_version": "sampler-v1",
+            **TAILRL_ACTION_LAYOUT,
         },
         clock=clock,
         wall_clock=lambda: 100.0,
@@ -103,7 +105,13 @@ def test_first_human_boundary_can_be_scored_while_physical_episode_continues(tmp
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller()
+    boundary_ref = LosslessObservationStore(tmp_path / "boundary-observations").write(
+        {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
+        kind="autonomous_boundary_round-1/episode-0000",
+        inference_index=0,
+        identity=session.current_identity.log_context(),
+    ).to_dict()
+    session.poll_controller(boundary_observation_provider=lambda: boundary_ref)
     status = _tailrl_session_status(session)
     intervention_id = status["intervention_id"]
 
@@ -208,6 +216,7 @@ def _active_session(tmp_path) -> TailRLCollectionSession:
             "preprocessing_version": "pre-v1",
             "action_normalization_id": "norm-v1",
             "sampler_version": "sampler-v1",
+            **TAILRL_ACTION_LAYOUT,
         },
         clock=clock,
         wall_clock=lambda: 100.0,
@@ -275,10 +284,17 @@ def test_collection_rejects_ordinary_server_metadata() -> None:
         "preprocessing_version": "pre-v1",
         "action_normalization_id": "norm-v1",
         "sampler_version": "sampler-v1",
+        **TAILRL_ACTION_LAYOUT,
     }
     assert _validate_tailrl_server_metadata(metadata) == {
         key: metadata[key] for key in metadata if key != "tailrl_enabled"
     }
+    dynamic = {**metadata, "tailrl_max_executed_action_horizon": 7}
+    assert _validate_tailrl_server_metadata(dynamic)["tailrl_max_executed_action_horizon"] == 7
+    with pytest.raises(TailRLCollectionProtocolError, match=r"in \[1, 25\]"):
+        _validate_tailrl_server_metadata(
+            {**metadata, "tailrl_max_executed_action_horizon": 26}
+        )
 
 
 def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path) -> None:
@@ -391,3 +407,82 @@ def test_each_human_control_offset_gets_an_independent_lossless_payload(tmp_path
     decoded = LosslessObservationStore.load_verified(second, expected_identity=identity)
     np.testing.assert_array_equal(decoded["images"]["base"], raw_obs["images"]["base"])
     np.testing.assert_array_equal(decoded["state"], raw_obs["qpos"])
+
+
+def test_boundary_capture_uses_fresh_control_boundary_observation_and_stays_frozen(tmp_path) -> None:
+    class _Handler:
+        def build_obs(self, raw_obs, runtime):
+            del runtime
+            return {
+                "images": {
+                    "cam_high": np.transpose(raw_obs["images"]["cam_high"], (2, 0, 1)).copy()
+                },
+                "state": raw_obs["qpos"].copy(),
+                "prompt": "frozen boundary",
+            }
+
+    class _Env:
+        def __init__(self, observation):
+            self.observation = observation
+
+        def get_observation(self):
+            return {
+                "images": {"cam_high": self.observation["images"]["cam_high"].copy()},
+                "qpos": self.observation["qpos"].copy(),
+            }
+
+    frozen_image = np.arange(30, dtype=np.uint8).reshape(2, 5, 3)
+    later_image = np.full((2, 5, 3), 255, dtype=np.uint8)
+    frozen_obs = {"images": {"cam_high": frozen_image}, "qpos": np.arange(14, dtype=np.float32)}
+    session = _active_session(tmp_path)
+    controller = session.controller
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = session
+    runner._tailrl_observation_store = LosslessObservationStore(tmp_path / "boundary-artifacts")
+    runner._handler_lock = threading.Lock()
+    runner._handler = _Handler()
+    runner._runtime = object()
+    runner._env_lock = threading.Lock()
+    runner._env = _Env(frozen_obs)
+    runner._latest_obs = {"images": {"cam_high": later_image}, "qpos": np.full(14, 99)}
+    runner._tailrl_boundary_preview_ref = None
+    runner._tailrl_boundary_preview_image = None
+
+    session.request_takeover(timestamp=1.1)
+    controller.acknowledge_next(
+        effective_at=1.2,
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+    session.poll_controller(
+        boundary_observation_provider=runner._capture_autonomous_boundary_observation
+    )
+    frozen_ref = session.snapshot().autonomous_boundary_observation_ref
+    assert frozen_ref is not None
+    decoded = LosslessObservationStore.load_verified(
+        frozen_ref,
+        expected_identity=session.current_identity.log_context(),
+    )
+    np.testing.assert_array_equal(
+        decoded["images"]["cam_high"],
+        np.transpose(frozen_image, (2, 0, 1)),
+    )
+    np.testing.assert_array_equal(runner._tailrl_boundary_preview_image, frozen_image)
+
+    # Changing both the environment and the GUI/live cache cannot mutate the
+    # evidence later shown to the annotator.
+    runner._env.observation = {
+        "images": {"cam_high": later_image},
+        "qpos": np.full(14, 77, dtype=np.float32),
+    }
+    runner._latest_obs = runner._env.get_observation()
+    np.testing.assert_array_equal(runner._tailrl_boundary_preview_image, frozen_image)
+    annotation = session.annotate_terminal(StagedProgress.PARTIALLY_INSERTED, timestamp=1.3)
+    assert annotation.autonomous_boundary_observation_ref == frozen_ref
+    session.close()
+
+    records = [json.loads(line) for line in (tmp_path / "protocol.jsonl").read_text().splitlines()]
+    boundary = next(record for record in records if record["record_type"] == "autonomous_boundary_sealed")
+    annotated = next(record for record in records if record["record_type"] == "terminal_annotation")
+    assert boundary["autonomous_boundary_observation_ref"] == frozen_ref
+    assert annotated["annotation"]["autonomous_boundary_observation_ref"] == frozen_ref
+    assert annotated["autonomous_boundary_observation_ref"] == frozen_ref

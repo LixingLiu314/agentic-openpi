@@ -665,6 +665,9 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._tailrl_boundary_reason: Optional[str] = None
         self._tailrl_intervention_id: Optional[str] = None
         self._tailrl_episode_id: Optional[str] = None
+        self._tailrl_scoring_version = self._cfg.tailrl_scoring_version
+        self._tailrl_boundary_artifact_path = ""
+        self._tailrl_boundary_ref_signature: Optional[tuple[str, str]] = None
         self._load_checkpoint_history()
 
         self._bridge = _EventBridge()
@@ -1096,6 +1099,14 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.sp_tailrl_groups_per_round.setRange(1, 64)
         self.sp_tailrl_groups_per_round.setValue(self._cfg.tailrl_groups_per_round)
         tailrl_contract_row.addWidget(self.sp_tailrl_groups_per_round)
+        tailrl_contract_row.addWidget(QtWidgets.QLabel("reward:"))
+        self.cb_tailrl_scoring = QtWidgets.QComboBox()
+        self.cb_tailrl_scoring.addItem("staged 0/.2/.../1", "staged_terminal_v1")
+        self.cb_tailrl_scoring.addItem("binary 0/1", "binary_v1")
+        selected_scoring = self.cb_tailrl_scoring.findData(self._cfg.tailrl_scoring_version)
+        if selected_scoring >= 0:
+            self.cb_tailrl_scoring.setCurrentIndex(selected_scoring)
+        tailrl_contract_row.addWidget(self.cb_tailrl_scoring)
         tailrl_contract_row.addStretch(1)
         tailrl_layout.addLayout(tailrl_contract_row)
 
@@ -1141,15 +1152,7 @@ class EvalGUI(QtWidgets.QMainWindow):
             tailrl_terminal_row.addWidget(button)
             setattr(self, f"btn_tailrl_{reason}", button)
         self.cb_tailrl_score = QtWidgets.QComboBox()
-        for label, value in (
-            ("0.0 no stable grasp", "no_stable_grasp"),
-            ("0.2 lifted", "lifted"),
-            ("0.4 at correct slot", "at_correct_slot"),
-            ("0.6 partially inserted", "partially_inserted"),
-            ("0.8 fully inserted", "fully_inserted"),
-            ("1.0 released + stable", "released_and_stable"),
-        ):
-            self.cb_tailrl_score.addItem(label, value)
+        self._configure_tailrl_score_choices(self._cfg.tailrl_scoring_version)
         tailrl_terminal_row.addWidget(self.cb_tailrl_score, 1)
         self.btn_tailrl_annotate = QtWidgets.QPushButton("Submit / replace score")
         self.btn_tailrl_annotate.clicked.connect(self._on_tailrl_annotate)
@@ -1168,6 +1171,29 @@ class EvalGUI(QtWidgets.QMainWindow):
         )
         self.lbl_tailrl_boundary.setWordWrap(True)
         tailrl_layout.addWidget(self.lbl_tailrl_boundary)
+        self.lbl_tailrl_paths = QtWidgets.QLabel("Collection artifacts: not connected")
+        self.lbl_tailrl_paths.setWordWrap(True)
+        self.lbl_tailrl_paths.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        tailrl_layout.addWidget(self.lbl_tailrl_paths)
+        frozen_row = QtWidgets.QHBoxLayout()
+        self.lbl_tailrl_boundary_preview = QtWidgets.QLabel("frozen boundary cam_high: unavailable")
+        self.lbl_tailrl_boundary_preview.setMinimumSize(240, 180)
+        self.lbl_tailrl_boundary_preview.setMaximumSize(320, 240)
+        self.lbl_tailrl_boundary_preview.setAlignment(QtCore.Qt.AlignCenter)
+        self.lbl_tailrl_boundary_preview.setStyleSheet("background:#111;color:#888;")
+        frozen_row.addWidget(self.lbl_tailrl_boundary_preview)
+        frozen_actions = QtWidgets.QVBoxLayout()
+        self.lbl_tailrl_boundary_artifact = QtWidgets.QLabel("No frozen boundary artifact")
+        self.lbl_tailrl_boundary_artifact.setWordWrap(True)
+        self.lbl_tailrl_boundary_artifact.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        frozen_actions.addWidget(self.lbl_tailrl_boundary_artifact)
+        self.btn_tailrl_open_boundary = QtWidgets.QPushButton("Open frozen artifact folder")
+        self.btn_tailrl_open_boundary.clicked.connect(self._open_tailrl_boundary_artifact)
+        self.btn_tailrl_open_boundary.setEnabled(False)
+        frozen_actions.addWidget(self.btn_tailrl_open_boundary)
+        frozen_actions.addStretch(1)
+        frozen_row.addLayout(frozen_actions, 1)
+        tailrl_layout.addLayout(frozen_row)
         left.addWidget(self.gb_tailrl)
         self._on_tailrl_enabled_changed(self.cb_tailrl.isChecked())
 
@@ -1303,12 +1329,47 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._tailrl_policy_shortcut.activated.connect(self._on_tailrl_policy_return)
         self.key_tailrl_policy.keySequenceChanged.connect(self._tailrl_policy_shortcut.setKey)
 
+    def _configure_tailrl_score_choices(self, scoring_version: str) -> None:
+        """Show only values representable by the round's locked reward protocol."""
+
+        selected = self.cb_tailrl_score.currentData()
+        self.cb_tailrl_score.clear()
+        if scoring_version == "binary_v1":
+            choices = (
+                ("0.0 not autonomous success", "no_stable_grasp"),
+                ("1.0 released + stable", "released_and_stable"),
+            )
+        else:
+            choices = (
+                ("0.0 no stable grasp", "no_stable_grasp"),
+                ("0.2 lifted", "lifted"),
+                ("0.4 at correct slot", "at_correct_slot"),
+                ("0.6 partially inserted", "partially_inserted"),
+                ("0.8 fully inserted", "fully_inserted"),
+                ("1.0 released + stable", "released_and_stable"),
+            )
+        for label, value in choices:
+            self.cb_tailrl_score.addItem(label, value)
+        selected_index = self.cb_tailrl_score.findData(selected)
+        if selected_index >= 0:
+            self.cb_tailrl_score.setCurrentIndex(selected_index)
+
+    def _open_tailrl_boundary_artifact(self) -> None:
+        if not self._tailrl_boundary_artifact_path:
+            return
+        directory = str(pathlib.Path(self._tailrl_boundary_artifact_path).expanduser().parent)
+        if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(directory)):
+            self._log_error(f"Could not open frozen boundary artifact folder: {directory}")
+
     def _on_tailrl_enabled_changed(self, enabled: bool) -> None:
         configuring = bool(enabled) and self._runner is None
+        if enabled and self.cb_local_policy.isChecked():
+            self.cb_local_policy.setChecked(False)
         self.le_tailrl_round.setEnabled(configuring)
         self.le_tailrl_group.setEnabled(configuring)
         self.sp_tailrl_group_size.setEnabled(configuring)
         self.sp_tailrl_groups_per_round.setEnabled(configuring)
+        self.cb_tailrl_scoring.setEnabled(configuring)
         self.le_tailrl_reset.setEnabled(configuring)
         self.cb_tailrl_reset_confirmed.setEnabled(configuring or bool(enabled))
         self.key_tailrl_takeover.setEnabled(bool(enabled))
@@ -1328,7 +1389,10 @@ class EvalGUI(QtWidgets.QMainWindow):
             self._tailrl_state = "disabled"
             self.lbl_tailrl_state.setText("disabled (normal eval behavior)")
         elif self._runner is None:
-            self.lbl_tailrl_state.setText("enabled; connect/start after confirming reset config")
+            self.lbl_tailrl_state.setText(
+                "enabled; ordinary local server disabled — start scripts/serve_tailrl_policy.py, "
+                "then connect after confirming reset config"
+            )
 
     def _on_tailrl_takeover(self) -> None:
         if self._runner is None or not self.cb_tailrl.isChecked():
@@ -1411,11 +1475,25 @@ class EvalGUI(QtWidgets.QMainWindow):
         episode_id = None if episode_id_value is None else str(episode_id_value)
         if episode_id is not None and episode_id != self._tailrl_episode_id:
             self.cb_tailrl_reset_confirmed.setChecked(False)
+            self._tailrl_boundary_artifact_path = ""
+            self._tailrl_boundary_ref_signature = None
+            self.lbl_tailrl_boundary_preview.setPixmap(QtGui.QPixmap())
+            self.lbl_tailrl_boundary_preview.setText("frozen boundary cam_high: unavailable")
+            self.lbl_tailrl_boundary_artifact.setText("No frozen boundary artifact")
+            self.btn_tailrl_open_boundary.setEnabled(False)
         self._tailrl_episode_id = episode_id
         round_id = str(status.get("round_id", ""))
         if round_id:
             self.le_tailrl_round.setText(round_id)
         policy_version = str(status.get("policy_version", ""))
+        scoring_version = str(status.get("scoring_version", self._tailrl_scoring_version))
+        if scoring_version != self._tailrl_scoring_version:
+            self._tailrl_scoring_version = scoring_version
+            self._configure_tailrl_score_choices(scoring_version)
+        scoring_index = self.cb_tailrl_scoring.findData(scoring_version)
+        if scoring_index >= 0:
+            self.cb_tailrl_scoring.setCurrentIndex(scoring_index)
+        self.cb_tailrl_scoring.setEnabled(False)
         group_id = status.get("group_id")
         group_members = int(status.get("group_reserved_members", 0))
         group_size = int(status.get("group_size", 8))
@@ -1430,8 +1508,16 @@ class EvalGUI(QtWidgets.QMainWindow):
         group_text = "no group" if group_id is None else f"{group_id} {group_members}/{group_size}"
         self.lbl_tailrl_state.setText(
             f"attempt {attempt}: {self._tailrl_state}{suffix} · {group_text} · "
-            f"groups {groups_used}/{groups_total} · policy {policy_version}"
+            f"groups {groups_used}/{groups_total} · policy {policy_version} · reward {scoring_version}"
         )
+
+        log_path = status.get("log_path")
+        observation_dir = status.get("observation_dir")
+        if log_path is not None or observation_dir is not None:
+            self.lbl_tailrl_paths.setText(
+                f"Collection JSONL: {log_path or '(unknown)'}\n"
+                f"Observation artifacts: {observation_dir or '(unknown)'}"
+            )
 
         active = bool(status.get("attempt_active", False))
         boundary_sealed = bool(status.get("autonomous_boundary_sealed", False))
@@ -1455,6 +1541,29 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.lbl_tailrl_boundary.setText(
             f"Autonomous boundary: {boundary_text} · Physical episode: {physical_text}"
         )
+        boundary_ref = status.get("autonomous_boundary_observation_ref")
+        if isinstance(boundary_ref, dict):
+            npz_path = str(boundary_ref.get("npz_path", ""))
+            manifest_path = str(boundary_ref.get("manifest_path", ""))
+            signature = (npz_path, manifest_path)
+            if signature != self._tailrl_boundary_ref_signature:
+                self._tailrl_boundary_ref_signature = signature
+                self._tailrl_boundary_artifact_path = npz_path
+                self.lbl_tailrl_boundary_artifact.setText(
+                    f"Frozen evidence (not live):\n{npz_path}\nmanifest: {manifest_path}"
+                )
+                self.btn_tailrl_open_boundary.setEnabled(bool(npz_path))
+                preview = status.get("autonomous_boundary_preview")
+                if isinstance(preview, np.ndarray):
+                    self.lbl_tailrl_boundary_preview.setText("")
+                    self.lbl_tailrl_boundary_preview.setPixmap(
+                        _np_to_qpixmap(preview, 320, 240)
+                    )
+                else:
+                    self.lbl_tailrl_boundary_preview.setPixmap(QtGui.QPixmap())
+                    self.lbl_tailrl_boundary_preview.setText(
+                        "Frozen artifact recorded; preview unavailable\n(live frame is intentionally not substituted)"
+                    )
 
         previous_intervention_id = self._tailrl_intervention_id
         intervention_id = status.get("intervention_id")
@@ -2002,6 +2111,12 @@ class EvalGUI(QtWidgets.QMainWindow):
     def _start_policy_server_if_needed(self) -> None:
         if not self.cb_local_policy.isChecked():
             return
+        if self.cb_tailrl.isChecked():
+            raise RuntimeError(
+                "TailRL collection cannot launch the ordinary ODE policy server. "
+                "Start scripts/serve_tailrl_policy.py separately with the exact checkpoint, "
+                "then connect this GUI to it."
+            )
 
         mode = self._runtime.mode
         config = _POLICY_PRESETS.get(mode, _POLICY_PRESETS["basic"])["config"]
@@ -2645,12 +2760,19 @@ class EvalGUI(QtWidgets.QMainWindow):
             self._cfg.tailrl_group_id = self.le_tailrl_group.text().strip()
             self._cfg.tailrl_group_size = int(self.sp_tailrl_group_size.value())
             self._cfg.tailrl_groups_per_round = int(self.sp_tailrl_groups_per_round.value())
+            self._cfg.tailrl_scoring_version = str(self.cb_tailrl_scoring.currentData())
             self._cfg.tailrl_reset_config_id = self.le_tailrl_reset.text().strip()
             self._cfg.tailrl_reset_confirmed = self.cb_tailrl_reset_confirmed.isChecked()
             self._cfg.tailrl_reset_confirmed_by = "gui_operator"
             output_text = self.le_output_dir.text().strip()
             if output_text:
                 self._cfg.tailrl_log_dir = str(self._resolve_output_dir(output_text) / "tailrl_rollouts")
+            if self._cfg.tailrl_collection and self.cb_local_policy.isChecked():
+                self.cb_local_policy.setChecked(False)
+                self._log_info(
+                    "TailRL safety: disabled the ordinary local ODE server launcher. "
+                    "Start scripts/serve_tailrl_policy.py separately, then connect."
+                )
             if self.cb_local_policy.isChecked():
                 self._start_policy_server_if_needed()
                 self._cfg.host = "127.0.0.1"

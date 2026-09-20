@@ -52,6 +52,18 @@ def test_group_initial_configuration_is_immutable() -> None:
         )
 
 
+def test_each_group_requires_a_distinct_initial_configuration() -> None:
+    ledger = RoundCollectionLedger(round_id="round-1", policy_version="policy-1")
+    ledger.reserve(group_id="group-a", initial_config_id="reset-shared")
+
+    with pytest.raises(ValueError, match="every group.*distinct initial configuration"):
+        ledger.reserve(group_id="group-b", initial_config_id="reset-shared")
+
+    # Reusing the same reset inside its original group remains required.
+    second = ledger.reserve(group_id="group-a", initial_config_id="reset-shared")
+    assert second.member_index == 1
+
+
 def test_non_default_two_by_two_limits_are_enforced() -> None:
     ledger = RoundCollectionLedger(
         round_id="round-small",

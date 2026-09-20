@@ -81,11 +81,7 @@ class RoundCollectionLedger:
         self.policy_version = _identifier(policy_version, "policy_version")
         if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 2:
             raise ValueError("group_size must be an integer of at least 2")
-        if (
-            isinstance(groups_per_round, bool)
-            or not isinstance(groups_per_round, int)
-            or groups_per_round <= 0
-        ):
+        if isinstance(groups_per_round, bool) or not isinstance(groups_per_round, int) or groups_per_round <= 0:
             raise ValueError("groups_per_round must be a positive integer")
         self.group_size = group_size
         self.groups_per_round = groups_per_round
@@ -132,8 +128,19 @@ class RoundCollectionLedger:
 
         if group_id not in self._group_config:
             if len(self._group_order) >= self.groups_per_round:
-                raise RuntimeError(
-                    f"round {self.round_id!r} already has {self.groups_per_round} groups"
+                raise RuntimeError(f"round {self.round_id!r} already has {self.groups_per_round} groups")
+            reused_by = next(
+                (
+                    existing_group_id
+                    for existing_group_id, config in self._group_config.items()
+                    if config[0] == initial_config_id
+                ),
+                None,
+            )
+            if reused_by is not None:
+                raise ValueError(
+                    f"initial_config_id {initial_config_id!r} is already assigned to group "
+                    f"{reused_by!r}; every group in a round requires a distinct initial configuration"
                 )
             self._group_order.append(group_id)
             self._group_config[group_id] = (initial_config_id, canonical, metadata)
@@ -141,9 +148,7 @@ class RoundCollectionLedger:
         else:
             expected_id, expected_canonical, _ = self._group_config[group_id]
             if initial_config_id != expected_id or canonical != expected_canonical:
-                raise ValueError(
-                    f"group {group_id!r} must reuse initial_config_id and metadata from its first member"
-                )
+                raise ValueError(f"group {group_id!r} must reuse initial_config_id and metadata from its first member")
 
         members = self._members[group_id]
         if len(members) >= self.group_size:
@@ -165,9 +170,9 @@ class RoundCollectionLedger:
 
 
 __all__ = [
+    "TAILRL_GROUPS_PER_ROUND",
+    "TAILRL_GROUP_SIZE",
     "AttemptIdentity",
     "GroupProgress",
     "RoundCollectionLedger",
-    "TAILRL_GROUP_SIZE",
-    "TAILRL_GROUPS_PER_ROUND",
 ]
