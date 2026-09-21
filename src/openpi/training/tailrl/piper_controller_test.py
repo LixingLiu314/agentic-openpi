@@ -33,6 +33,18 @@ def _human_apply_metadata(*, sequence: int = 1, timestamp: float = 10.0) -> dict
     }
 
 
+def _transition_apply_metadata(*, source: str = "hold", sequence: int = 1, timestamp: float = 10.0) -> dict:
+    return {
+        "source": source,
+        "bridge_command_sequence": sequence,
+        "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+        "driver_ack_receipt_monotonic": {"left": timestamp, "right": timestamp},
+        "active_master_sides": [],
+        "master_jointctrl_returned": False,
+        "ack_semantics": NON_POLICY_ACK_SEMANTICS,
+    }
+
+
 class _Clock:
     def __init__(self) -> None:
         self.value = 10.0
@@ -53,10 +65,15 @@ class _Transport:
         self.status = None
         self.command = None
         self.commands: list[ReceivedBridgeMessage] = []
+        self.transition_commands: list[ReceivedBridgeMessage] = []
+        self.transition_audit_commands: list[ReceivedBridgeMessage] = []
+        self.last_transition_sequence = 0
         self.commit_ack = None
+        self.hold_ack = None
         self.commit_commands: dict[tuple[int, int], ReceivedBridgeMessage] = {}
         self.auto_lifecycle_ack = True
         self.auto_commit_ack = True
+        self.pending_request = None
         self.topics = PiperControllerConfig().topic_contract
 
     @property
@@ -69,6 +86,8 @@ class _Transport:
 
     def send(self, payload: Mapping) -> None:
         self.sent.append(dict(payload))
+        if payload.get("message_type") == "prepare":
+            self.pending_request = dict(payload)
         if payload.get("message_type") == "policy_pause" and self.auto_lifecycle_ack:
             generation = payload["pause_generation"]
             current = self.status.payload.get("policy_action_generation", 1)
@@ -98,14 +117,52 @@ class _Transport:
                 last_resumed_policy_source_sequence=sequence,
             )
         elif payload.get("message_type") == "commit" and self.auto_commit_ack:
+            if not self.transition_audit_commands:
+                self.set_transition(payload, sequence=1)
             self.set_status("human", request_id=payload["request_id"], target_state="human")
             self.set_command(
                 [0.0] * 14,
                 sequence=1,
                 commit_request_id=payload["request_id"],
                 commit_requested_command_seq=payload["requested_command_seq"],
+                commit_intervention_id=payload["intervention_id"],
             )
             self.set_commit_ack(payload)
+        elif payload.get("message_type") == "hold" and self.auto_lifecycle_ack:
+            transition_watermark = self.last_transition_sequence
+            self.set_status(
+                "fault",
+                fault=f"client hold: {payload['reason']}",
+                last_transition_sequence=transition_watermark,
+            )
+            pending = self.pending_request
+            self.hold_ack = ReceivedBridgeMessage(
+                {
+                    "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+                    "message_type": "hold_ack",
+                    "phase": "fault",
+                    "fault": f"client hold: {payload['reason']}",
+                    "reason": payload["reason"],
+                    "ack_timestamp": self.clock(),
+                    "last_transition_sequence": transition_watermark,
+                    "last_bridge_command_sequence": transition_watermark,
+                    "hardware_fail_closed": True,
+                    "ack_semantics": "hardware_fail_closed_returned_without_exception",
+                    "active_sides": ["right"],
+                    **(
+                        {
+                            "request_id": pending["request_id"],
+                            "attempt_number": pending["attempt_number"],
+                            "target_state": pending["target_state"],
+                            "requested_command_seq": pending["requested_command_seq"],
+                            "intervention_id": pending["intervention_id"],
+                        }
+                        if pending is not None
+                        else {}
+                    ),
+                },
+                self.clock(),
+            )
 
     def latest_status(self):
         return self.status
@@ -120,8 +177,23 @@ class _Transport:
                 return command
         return None
 
+    def take_next_transition_command(self, after_sequence: int):
+        while self.transition_commands:
+            command = self.transition_commands.pop(0)
+            if command.payload["sequence"] > after_sequence:
+                return command
+        return None
+
+    def drain_transition_hardware_commands(self):
+        commands = tuple(self.transition_audit_commands)
+        self.transition_audit_commands.clear()
+        return commands
+
     def latest_commit_ack(self):
         return self.commit_ack
+
+    def latest_hold_ack(self):
+        return self.hold_ack
 
     def take_human_command_for_commit(self, request_id: int, human_sequence: int):
         return self.commit_commands.pop((request_id, human_sequence), None)
@@ -155,6 +227,10 @@ class _Transport:
             "pending_policy_resume_source_sequence",
             received_sequence if phase == "policy_resuming" else None,
         )
+        last_transition_sequence = extra.pop(
+            "last_transition_sequence",
+            self.last_transition_sequence,
+        )
         self.status = ReceivedBridgeMessage(
             {
                 "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
@@ -175,6 +251,7 @@ class _Transport:
                 "last_resumed_policy_source_sequence": resumed_sequence,
                 "pending_policy_resume_source_session": pending_session,
                 "pending_policy_resume_source_sequence": pending_sequence,
+                "last_transition_sequence": last_transition_sequence,
                 **extra,
             },
             self.clock(),
@@ -196,9 +273,14 @@ class _Transport:
                 "attempt_number": request["attempt_number"],
                 "target_state": request["target_state"],
                 "requested_command_seq": request["requested_command_seq"],
+                "intervention_id": request["intervention_id"],
                 "hardware_command_timestamp": timestamp,
                 "hardware_apply": hardware_apply,
                 "human_sequence": 1,
+                "last_transition_sequence": max(
+                    self.last_transition_sequence,
+                    1,
+                ),
                 "active_sides": ["right"],
                 **extra,
             },
@@ -246,6 +328,43 @@ class _Transport:
         if request_id is not None:
             self.commit_commands[(request_id, self.command.payload["sequence"])] = self.command
 
+    def set_transition(self, request: Mapping, *, sequence: int, phase: str = "ready_for_commit") -> None:
+        intent_source = "alignment" if phase in ("aligning", "ready_for_commit") else "hold"
+        hardware_apply = _transition_apply_metadata(
+            source=intent_source,
+            sequence=sequence,
+            timestamp=self.clock(),
+        )
+        message = ReceivedBridgeMessage(
+            {
+                "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+                "message_type": "transition_command",
+                "request_id": request["request_id"],
+                "attempt_number": request["attempt_number"],
+                "target_state": "human",
+                "requested_command_seq": request["requested_command_seq"],
+                "intervention_id": request["intervention_id"],
+                "phase": phase,
+                "intent_source": intent_source,
+                "control_source": "transition",
+                "action": [0.0] * 14,
+                "observation_timestamp": self.clock(),
+                "hardware_command_timestamp": self.clock(),
+                "hardware_apply": hardware_apply,
+                "sequence": sequence,
+                "command_id": (f"transition:{request['attempt_number']}:{request['request_id']}:{sequence}"),
+                "ever_intervened": True,
+                "training_eligible": False,
+                "correction_exclusion_reason": "transition_control",
+                "servo_rate_hz": 100.0,
+                "active_sides": ["right"],
+            },
+            self.clock(),
+        )
+        self.transition_commands.append(message)
+        self.transition_audit_commands.append(message)
+        self.last_transition_sequence = sequence
+
 
 def _request(target: ControlState, *, request_id: int = 1) -> StateChangeRequest:
     return StateChangeRequest(
@@ -282,6 +401,7 @@ def test_takeover_requires_teach_and_explicit_operator_confirmation():
 
     adapter.request_state_change(request)
     assert transport.sent[-1]["message_type"] == "prepare"
+    assert transport.sent[-1]["intervention_id"] == request.intervention_id
     assert adapter.poll_confirmation() is None
 
     transport.set_status(
@@ -311,6 +431,58 @@ def test_takeover_requires_teach_and_explicit_operator_confirmation():
     assert applied.effective_at > ready.effective_at
     assert transport.sent[-1]["message_type"] == "commit"
     assert adapter.poll_confirmation() is None
+
+
+def test_transition_read_is_causal_and_hold_drains_through_terminal_watermark() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+    request = _request(ControlState.HUMAN)
+    adapter.request_state_change(request)
+    transport.set_transition(request.__dict__, sequence=1, phase="standby")
+    clock.advance(0.01)
+    transport.set_transition(request.__dict__, sequence=2, phase="waiting_operator_confirmation")
+    transport.set_status(
+        "waiting_operator_confirmation",
+        request_id=request.request_id,
+        target_state="human",
+        last_transition_sequence=2,
+    )
+
+    command = adapter.read_transition_command({"capture_timing": {"snapshot_monotonic_seconds": 10.005}})
+    assert command.conversion["transition_sequence"] == 2
+    assert command.command_timestamp == pytest.approx(10.01)
+
+    watermark = adapter.hold("operator ended transition")
+    assert watermark == 2
+    audited = adapter.drain_transition_hardware_commands()
+    assert [item.conversion["transition_sequence"] for item in audited] == [1, 2]
+    assert transport.sent[-1]["message_type"] == "hold"
+
+
+def test_malformed_hold_ack_closes_transport() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    transport.auto_lifecycle_ack = False
+    adapter = _adapter(clock, transport)
+    transport.hold_ack = ReceivedBridgeMessage(
+        {
+            "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+            "message_type": "hold_ack",
+            "phase": "fault",
+            "reason": "test malformed hold",
+            "last_transition_sequence": 0,
+            "last_bridge_command_sequence": 0,
+            "hardware_fail_closed": False,
+            "active_sides": ["right"],
+        },
+        clock(),
+    )
+
+    with pytest.raises(PiperBridgeProtocolError, match="does not match"):
+        adapter.hold("test malformed hold")
+
+    assert not transport.connected
 
 
 def test_policy_pause_and_resume_require_generation_ack_and_post_pause_seed():
@@ -353,6 +525,7 @@ def test_policy_pause_timeout_sends_irreversible_hold():
 
     assert transport.sent[-1]["message_type"] == "hold"
     assert not adapter.available
+    assert not transport.connected
     with pytest.raises(ControllerUnavailableError, match="fail-closed hold"):
         adapter.assert_policy_ready()
 
@@ -722,7 +895,9 @@ def test_commit_uses_bound_first_human_command_when_latest_is_already_sequence_t
         sequence=1,
         commit_request_id=request.request_id,
         commit_requested_command_seq=request.requested_command_seq,
+        commit_intervention_id=request.intervention_id,
     )
+    transport.set_transition(request.__dict__, sequence=1)
     transport.set_commit_ack(request.__dict__)
     transport.set_command([0.01] * 14, sequence=2)
     transport.set_status("human", request_id=request.request_id, target_state="human")

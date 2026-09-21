@@ -71,12 +71,14 @@ class _CapabilityAdapter:
         self,
         *,
         executes_human_commands: bool = False,
+        executes_transition_commands: bool = False,
         supports_policy_return: bool = False,
         waiting: bool = False,
         lifecycle: list[str] | None = None,
         with_hold: bool = True,
     ) -> None:
         self.executes_human_commands = executes_human_commands
+        self.executes_transition_commands = executes_transition_commands
         self.supports_policy_return = supports_policy_return
         self.waiting_for_operator_confirmation = waiting
         self.lifecycle = lifecycle if lifecycle is not None else []
@@ -1369,6 +1371,148 @@ def test_external_human_controller_skips_env_step_but_policy_does_not():
     np.testing.assert_array_equal(runner._env.actions[0], action)
 
 
+def test_external_transition_sample_records_ack_without_env_step_or_reset() -> None:
+    class _Env:
+        def __init__(self) -> None:
+            self.observations = 0
+            self.actions = []
+            self.resets = 0
+
+        def get_observation(self):
+            self.observations += 1
+            return {
+                "qpos": np.zeros(14),
+                "images": {},
+                "capture_timing": _capture_timing(snapshot=10.0),
+            }
+
+        def step(self, action) -> None:
+            self.actions.append(np.asarray(action))
+
+        def reset(self) -> None:
+            self.resets += 1
+
+    class _Session:
+        def __init__(self) -> None:
+            self.drains = 0
+            self.records = []
+
+        def snapshot(self):
+            return types.SimpleNamespace(state=ControlState.TRANSITION)
+
+        def drain_transition_hardware_audit(self) -> int:
+            self.drains += 1
+            return self.drains
+
+        def read_transition_command(self, observation):
+            assert observation["capture_timing"]["snapshot_monotonic_seconds"] == 10.0
+            return types.SimpleNamespace(
+                action=np.zeros(14),
+                command_timestamp=10.01,
+                conversion={
+                    "transition_sequence": 2,
+                    "transition_command_id": "transition:1:1:2",
+                    "training_eligible": False,
+                    "correction_exclusion_reason": "transition_control",
+                },
+            )
+
+        def record_step(self, **kwargs):
+            self.records.append(kwargs)
+
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _Session()
+    runner._controller_adapter = _CapabilityAdapter(
+        executes_human_commands=True,
+        executes_transition_commands=True,
+    )
+    runner._env = _Env()
+    runner._env_lock = threading.Lock()
+    runner._obs_lock = threading.Lock()
+    runner._latest_obs = None
+    runner._command_boundary_lock = threading.RLock()
+    runner._stop_evt = threading.Event()
+    runner._reset_evt = threading.Event()
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._tailrl_transition_hold_evt.set()
+    runner._step_count = 0
+    runner._tailrl_capture_timing = lambda observation: observation["capture_timing"]
+    runner._write_transition_observation_artifact = lambda observation: {
+        "kind": "transition_control_round-1/episode-0000",
+        "inference_index": 0,
+    }
+    runner._on_event = lambda *_args: None
+
+    assert runner._record_external_transition_sample()
+    assert runner._env.observations == 1
+    assert runner._env.actions == []
+    assert runner._env.resets == 0
+    assert runner._tailrl_session.drains == 2
+    assert runner._tailrl_session.records[0]["source"] is ControlSource.TRANSITION
+    assert runner._tailrl_session.records[0]["command_timestamp"] == pytest.approx(10.01)
+
+
+def test_transition_hold_requires_retry_until_audit_seal_is_durable() -> None:
+    class _Adapter:
+        executes_human_commands = True
+        executes_transition_commands = True
+        last_hold_ack_metadata = {
+            "message_type": "hold_ack",
+            "phase": "fault",
+            "hardware_fail_closed": True,
+        }
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def hold(self, reason: str) -> int:
+            assert reason == "end transition"
+            self.calls += 1
+            return 1
+
+    class _Session:
+        def __init__(self) -> None:
+            self.seal_calls = 0
+            self.drains = 0
+
+        def snapshot(self):
+            return types.SimpleNamespace(state=ControlState.TRANSITION)
+
+        def drain_transition_hardware_audit(self, *, required_through: int) -> int:
+            assert required_through == 1
+            self.drains += 1
+            return 1
+
+        def seal_transition_audit_hold(self, **kwargs) -> None:
+            assert kwargs["final_transition_sequence"] == 1
+            self.seal_calls += 1
+            if self.seal_calls == 1:
+                raise OSError("flush failed")
+
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _Session()
+    runner._controller_adapter = _Adapter()
+    runner._controller_held = False
+    runner._controller_hold_audit_sealed = False
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._broker = _Broker()
+    runner._on_event = lambda *_args: None
+    runner._emit_tailrl_status = lambda *_args: None
+
+    assert not runner._hold_independent_controller("end transition")
+    assert runner._controller_held
+    assert not runner._controller_hold_audit_sealed
+    assert not runner._running.is_set()
+    assert runner._hold_independent_controller("end transition")
+    assert runner._controller_hold_audit_sealed
+    assert runner._controller_adapter.calls == 2
+    assert runner._tailrl_session.drains == 2
+
+
 def test_master_light_confirmation_and_waiting_status_are_explicitly_pushed():
     class _Session:
         def poll_controller(self, **kwargs):
@@ -1845,9 +1989,21 @@ def test_each_human_control_offset_gets_an_independent_lossless_payload(tmp_path
         "capture_timing": _capture_timing(),
     }
 
-    runner._step_count = 4
+    runner._tailrl_session.state_machine.record_command(
+        command_id=3,
+        observation_timestamp=1.0,
+        command_timestamp=1.0,
+        control_source=ControlSource.POLICY,
+        executed_action=np.zeros(14),
+    )
     first = runner._write_human_observation_artifact(raw_obs)
-    runner._step_count = 5
+    runner._tailrl_session.state_machine.record_command(
+        command_id=4,
+        observation_timestamp=1.0,
+        command_timestamp=1.0,
+        control_source=ControlSource.POLICY,
+        executed_action=np.zeros(14),
+    )
     second = runner._write_human_observation_artifact(raw_obs)
 
     assert first["kind"].startswith("human_control_")

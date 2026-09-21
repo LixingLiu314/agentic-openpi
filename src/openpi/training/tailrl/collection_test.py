@@ -7,6 +7,7 @@ import pytest
 
 from openpi.training.tailrl.collection import TAILRL_ACTION_LAYOUT
 from openpi.training.tailrl.collection import ControllerAdapter
+from openpi.training.tailrl.collection import ControllerCommand
 from openpi.training.tailrl.collection import ControllerConfirmation
 from openpi.training.tailrl.collection import ControllerUnavailableError
 from openpi.training.tailrl.collection import JsonlCollectionLogger
@@ -42,12 +43,12 @@ class _Broker:
         return self.generation
 
 
-def _session(tmp_path, controller, clock):
+def _session(tmp_path, controller, clock, *, logger=None):
     broker = _Broker()
     session = TailRLCollectionSession(
         broker=broker,
         controller=controller,
-        logger=JsonlCollectionLogger(tmp_path / "collection.jsonl"),
+        logger=logger or JsonlCollectionLogger(tmp_path / "collection.jsonl"),
         round_id="round-1",
         policy_version="policy-1",
         protocol_metadata={
@@ -74,7 +75,7 @@ def _observation_ref(*, human: bool = False, boundary: bool = False) -> dict[str
         raise ValueError("an observation cannot be both HUMAN control and an autonomous boundary")
     kind = "policy_inference"
     if human:
-        kind = "human_control_round-1_episode-0000"
+        kind = "human_control_round-1/episode-0000"
     elif boundary:
         kind = "autonomous_boundary_round-1/episode-0000"
     return {
@@ -814,3 +815,327 @@ def test_ever_intervened_persists_after_policy_return_and_resets_next_attempt(tm
 
     steps = [record for record in _records(tmp_path) if record["record_type"] == "control_step"]
     assert [step["ever_intervened"] for step in steps] == [True, True, False]
+
+
+def _transition_command(request: StateChangeRequest, sequence: int, timestamp: float) -> ControllerCommand:
+    intent_source = "hold" if sequence == 1 else "alignment"
+    phase = "standby" if sequence == 1 else "ready_for_commit"
+    hardware_apply = {
+        "source": intent_source,
+        "bridge_command_sequence": sequence,
+        "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+        "driver_ack_receipt_monotonic": {"left": timestamp, "right": timestamp},
+        "active_master_sides": [],
+        "master_jointctrl_returned": False,
+        "ack_semantics": (
+            "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+        ),
+    }
+    return ControllerCommand(
+        action=np.zeros(14),
+        command_timestamp=timestamp,
+        conversion={
+            "name": "piper_transition_hold_alignment",
+            "transition_sequence": sequence,
+            "transition_command_id": (f"transition:{request.attempt_number}:{request.request_id}:{sequence}"),
+            "observation_timestamp": timestamp - 0.001,
+            "phase": phase,
+            "intent_source": intent_source,
+            "request_id": request.request_id,
+            "attempt_number": request.attempt_number,
+            "requested_command_seq": request.requested_command_seq,
+            "intervention_id": request.intervention_id,
+            "training_eligible": False,
+            "correction_exclusion_reason": "transition_control",
+            "hardware_apply": hardware_apply,
+        },
+    )
+
+
+class _ExternalTransitionController:
+    available = True
+    status = "external-transition-test"
+    executes_human_commands = True
+    executes_transition_commands = True
+    supports_policy_return = False
+
+    def __init__(self, clock: _Clock) -> None:
+        self.clock = clock
+        self.request = None
+        self.audit = []
+        self.ready = False
+        self.produced_watermark = 0
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def request_state_change(self, request: StateChangeRequest) -> None:
+        self.request = request
+        self.push_transition(1)
+
+    def push_transition(self, sequence: int) -> ControllerCommand:
+        command = _transition_command(self.request, sequence, self.clock.advance())
+        self.audit.append(command)
+        self.produced_watermark = sequence
+        return command
+
+    def poll_confirmation(self):
+        if not self.ready:
+            return None
+        return ControllerConfirmation(
+            request_id=self.request.request_id,
+            target_state=ControlState.HUMAN,
+            effective_at=self.clock(),
+            effective_command_seq=self.request.requested_command_seq,
+        )
+
+    def confirmation_applied(self, confirmation):
+        if self.produced_watermark < 2:
+            self.push_transition(2)
+        return ControllerConfirmation(
+            request_id=confirmation.request_id,
+            target_state=confirmation.target_state,
+            effective_at=self.clock.advance(),
+            effective_command_seq=confirmation.effective_command_seq,
+            transition_watermark=2,
+        )
+
+    def drain_transition_hardware_commands(self):
+        result = tuple(self.audit)
+        self.audit.clear()
+        return result
+
+    def read_transition_command(self, observation):
+        del observation
+        raise AssertionError("not used")
+
+    def read_human_command(self, observation):
+        del observation
+        raise AssertionError("not used")
+
+
+def test_fast_ready_drains_transition_tail_before_human_effective(tmp_path) -> None:
+    clock = _Clock()
+    controller = _ExternalTransitionController(clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    request = session.request_takeover(
+        timestamp=clock.advance(),
+        boundary_observation_provider=lambda: _observation_ref(boundary=True),
+    )
+    controller.ready = True
+
+    confirmation = session.poll_controller()
+
+    assert confirmation is not None
+    assert confirmation.effective_command_seq == session.state_machine.next_command_id == 0
+    assert session.snapshot().state is ControlState.HUMAN
+    boundary = session.state_machine.autonomous_boundary
+    assert boundary is not None
+    assert boundary.hardware_command_id == f"transition:1:{request.request_id}:1"
+    records = _records(tmp_path)
+    record_types = [record["record_type"] for record in records]
+    first_audit = record_types.index("transition_hardware_command")
+    effective = record_types.index("control_effective")
+    assert first_audit < effective
+    audits = [record for record in records if record["record_type"] == "transition_hardware_command"]
+    assert [record["transition_sequence"] for record in audits] == [1, 2]
+    assert records[effective]["transition_watermark"] == 2
+
+
+def test_transition_samples_advance_human_effective_command_boundary(tmp_path) -> None:
+    clock = _Clock()
+    controller = _ExternalTransitionController(clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    identity = session.current_identity
+    assert identity is not None
+    session.request_takeover(
+        timestamp=clock.advance(),
+        boundary_observation_provider=lambda: _observation_ref(boundary=True),
+    )
+    session.drain_transition_hardware_audit()
+    first = _transition_command(controller.request, 1, clock.advance())
+    second = _transition_command(controller.request, 2, clock.advance())
+    for index, command in enumerate((first, second)):
+        if index == 1:
+            controller.audit.append(command)
+            controller.produced_watermark = 2
+            session.drain_transition_hardware_audit()
+        reference = _observation_ref()
+        reference["kind"] = f"transition_control_{identity.episode_id}"
+        reference["inference_index"] = index
+        session.record_step(
+            observation_timestamp=command.command_timestamp - 0.0005,
+            command_timestamp=command.command_timestamp,
+            source=ControlSource.TRANSITION,
+            raw_prediction=None,
+            executed_command=command.action,
+            action_conversion=command.conversion,
+            chunk_metadata=None,
+            observation_ref=reference,
+        )
+    controller.ready = True
+
+    confirmation = session.poll_controller()
+
+    assert confirmation is not None
+    assert confirmation.effective_command_seq == 2
+    assert session.state_machine.next_command_id == 2
+
+
+def test_immediate_end_seals_transition_audit_without_sample_or_human_effective(tmp_path) -> None:
+    clock = _Clock()
+    controller = _ExternalTransitionController(clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    request = session.request_takeover(
+        timestamp=clock.advance(),
+        boundary_observation_provider=lambda: _observation_ref(boundary=True),
+    )
+    watermark = session.drain_transition_hardware_audit()
+    hold_ack = {
+        "protocol_version": "tailrl_piper_bridge_v4",
+        "message_type": "hold_ack",
+        "phase": "fault",
+        "fault": "client hold: immediate end",
+        "reason": "immediate end",
+        "ack_timestamp": clock.advance(),
+        "last_transition_sequence": watermark,
+        "last_bridge_command_sequence": watermark,
+        "hardware_fail_closed": True,
+        "ack_semantics": "hardware_fail_closed_returned_without_exception",
+        "active_sides": ["right"],
+        "request_id": request.request_id,
+        "attempt_number": request.attempt_number,
+        "target_state": "human",
+        "requested_command_seq": request.requested_command_seq,
+        "intervention_id": request.intervention_id,
+    }
+    session.seal_transition_audit_hold(
+        final_transition_sequence=watermark,
+        hold_ack=hold_ack,
+    )
+    session.end_attempt(EndReason.FAILURE, timestamp=clock.advance())
+
+    records = _records(tmp_path)
+    assert not any(record["record_type"] == "control_step" for record in records)
+    assert not any(record["record_type"] == "control_effective" for record in records)
+    seal = next(record for record in records if record["record_type"] == "transition_audit_sealed")
+    assert seal["final_transition_sequence"] == watermark == 1
+    assert seal["request_id"] == request.request_id
+    assert seal["hold_ack"]["hardware_fail_closed"] is True
+
+
+def test_zero_write_hold_seal_is_not_an_intervention(tmp_path) -> None:
+    class _ZeroWriteController(_ExternalTransitionController):
+        def request_state_change(self, request: StateChangeRequest) -> None:
+            self.request = request
+
+    clock = _Clock()
+    controller = _ZeroWriteController(clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    request = session.request_takeover(
+        timestamp=clock.advance(),
+        boundary_observation_provider=lambda: _observation_ref(boundary=True),
+    )
+    hold_ack = {
+        "protocol_version": "tailrl_piper_bridge_v4",
+        "message_type": "hold_ack",
+        "phase": "fault",
+        "fault": "client hold: immediate end",
+        "reason": "immediate end",
+        "ack_timestamp": clock.advance(),
+        "last_transition_sequence": 0,
+        "last_bridge_command_sequence": 0,
+        "hardware_fail_closed": True,
+        "ack_semantics": "hardware_fail_closed_returned_without_exception",
+        "active_sides": ["right"],
+        "request_id": request.request_id,
+        "attempt_number": request.attempt_number,
+        "target_state": "human",
+        "requested_command_seq": request.requested_command_seq,
+        "intervention_id": request.intervention_id,
+    }
+    session.seal_transition_audit_hold(final_transition_sequence=0, hold_ack=hold_ack)
+
+    assert not session.state_machine.ever_intervened
+    assert session.state_machine.autonomous_boundary is None
+    session.end_attempt(
+        EndReason.FAILURE,
+        boundary_observation_ref=_observation_ref(boundary=True),
+        timestamp=clock.advance(),
+    )
+
+    records = _records(tmp_path)
+    assert not any(record["record_type"] == "transition_hardware_command" for record in records)
+    seal = next(record for record in records if record["record_type"] == "transition_audit_sealed")
+    assert seal["final_transition_sequence"] == 0
+
+
+def test_transition_audit_logger_failure_keeps_command_for_retry(tmp_path) -> None:
+    class _FailFirstTransitionLogger(JsonlCollectionLogger):
+        def __init__(self, path) -> None:
+            super().__init__(path)
+            self.failed = False
+
+        def emit(self, record_type: str, **payload) -> None:
+            if record_type == "transition_hardware_command" and not self.failed:
+                self.failed = True
+                raise OSError("injected transition audit flush failure")
+            super().emit(record_type, **payload)
+
+    clock = _Clock()
+    controller = _ExternalTransitionController(clock)
+    logger = _FailFirstTransitionLogger(tmp_path / "collection.jsonl")
+    session, _ = _session(tmp_path, controller, clock, logger=logger)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    session.request_takeover(
+        timestamp=clock.advance(),
+        boundary_observation_provider=lambda: _observation_ref(boundary=True),
+    )
+
+    with pytest.raises(OSError, match="injected"):
+        session.drain_transition_hardware_audit()
+    assert session.drain_transition_hardware_audit() == 1
+
+    records = _records(tmp_path)
+    audits = [record for record in records if record["record_type"] == "transition_hardware_command"]
+    boundaries = [record for record in records if record["record_type"] == "autonomous_boundary_sealed"]
+    assert len(audits) == 1
+    assert len(boundaries) == 1
+
+
+def test_boundary_seal_logger_failure_is_retried_without_duplicate_audit(tmp_path) -> None:
+    class _FailFirstBoundaryLogger(JsonlCollectionLogger):
+        def __init__(self, path) -> None:
+            super().__init__(path)
+            self.failed = False
+
+        def emit(self, record_type: str, **payload) -> None:
+            if record_type == "autonomous_boundary_sealed" and not self.failed:
+                self.failed = True
+                raise OSError("injected boundary seal flush failure")
+            super().emit(record_type, **payload)
+
+    clock = _Clock()
+    controller = _ExternalTransitionController(clock)
+    logger = _FailFirstBoundaryLogger(tmp_path / "collection.jsonl")
+    session, _ = _session(tmp_path, controller, clock, logger=logger)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    session.request_takeover(
+        timestamp=clock.advance(),
+        boundary_observation_provider=lambda: _observation_ref(boundary=True),
+    )
+
+    with pytest.raises(OSError, match="injected"):
+        session.drain_transition_hardware_audit()
+    assert session.drain_transition_hardware_audit() == 1
+
+    records = _records(tmp_path)
+    assert sum(record["record_type"] == "transition_hardware_command" for record in records) == 1
+    assert sum(record["record_type"] == "autonomous_boundary_sealed" for record in records) == 1

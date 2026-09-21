@@ -79,6 +79,34 @@ class _CollectionContract:
 
 
 @dataclass(frozen=True)
+class _CollectionBoundary:
+    reason: schema.TerminationReason
+    timestamp: float
+    command_seq: int
+    attempt_number: int | None
+    intervention_id: str | None
+    request_id: int | None
+    requested_at: float | None
+    requested_command_seq: int | None
+    hardware_command_id: str | None
+
+
+@dataclass(frozen=True)
+class _TransitionHardwareAudit:
+    line_number: int
+    request_id: int
+    attempt_number: int
+    intervention_id: str
+    requested_command_seq: int
+    sequence: int
+    command_id: str
+    observation_timestamp: float
+    command_timestamp: float
+    executed_command: schema.JsonValue
+    action_conversion: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
 class PolicyDecisionReplay:
     """One executed policy decision and its probability-bearing replay data.
 
@@ -356,9 +384,14 @@ def load_collection_episodes(jsonl_path: str | os.PathLike[str]) -> tuple[schema
     path = Path(jsonl_path).expanduser().resolve(strict=False)
     records = _read_collection_records(path)
     contract = _collection_contract(records)
+    _validate_global_transition_audit_sequence(records)
     relevant_types = {
         "attempt_started",
         "policy_decision",
+        "control_requested",
+        "transition_hardware_command",
+        "transition_audit_sealed",
+        "control_effective",
         "control_step",
         "correction_reviewed",
         "autonomous_boundary_sealed",
@@ -1020,7 +1053,16 @@ def _episode_from_collection_records(
         items,
         first_identity.episode_id,
     )
-    boundary_reason, boundary_timestamp, intervention_id = boundary_data
+    boundary_reason = boundary_data.reason
+    boundary_timestamp = boundary_data.timestamp
+    intervention_id = boundary_data.intervention_id
+    transition_audits = _collection_transition_contract(
+        items,
+        episode_id=first_identity.episode_id,
+        boundary=boundary_data,
+        boundary_observation_ref=boundary_observation_ref,
+    )
+    transition_audits_by_command_id = {audit.command_id: audit for audit in transition_audits}
     control_records = [(line, record) for line, record, _ in items if record.get("record_type") == "control_step"]
     if not control_records:
         raise ValueError(f"episode {first_identity.episode_id!r} has no control_step records")
@@ -1030,6 +1072,7 @@ def _episode_from_collection_records(
     intervention_latched = False
     chunks: dict[tuple[int, int], str] = {}
     human_intervention_ids: set[str] = set()
+    transition_intervention_ids: set[str] = set()
     for step_index, (line_number, record) in enumerate(control_records):
         try:
             source = schema.ControlSource(record.get("source"))
@@ -1098,17 +1141,19 @@ def _episode_from_collection_records(
                     f"match policy_decision {policy_decision_id!r}"
                 )
             replay_observation_ref = decision_observation_refs[policy_decision_id]
-        elif source is schema.ControlSource.HUMAN:
-            expected_kind = f"human_control_{first_identity.episode_id}"
+        elif source in {schema.ControlSource.HUMAN, schema.ControlSource.TRANSITION}:
+            expected_kind = f"{source.value}_control_{first_identity.episode_id}"
             if parsed_observation_ref.kind != expected_kind:
                 raise ValueError(
-                    f"HUMAN control_step at JSONL line {line_number} observation artifact kind must be "
+                    f"{source.value.upper()} control_step at JSONL line {line_number} "
+                    "observation artifact kind must be "
                     f"{expected_kind!r}"
                 )
-            if parsed_observation_ref.inference_index != step_index:
+            command_number = _control_command_number(record.get("command_id"), line_number=line_number)
+            if parsed_observation_ref.inference_index != command_number:
                 raise ValueError(
-                    f"HUMAN control_step at JSONL line {line_number} observation inference_index "
-                    f"{parsed_observation_ref.inference_index} does not match control step index {step_index}"
+                    f"{source.value.upper()} control_step at JSONL line {line_number} observation inference_index "
+                    f"{parsed_observation_ref.inference_index} does not match command_id {command_number}"
                 )
         observation: schema.JsonObject = {"observation_ref": replay_observation_ref}
 
@@ -1138,6 +1183,66 @@ def _episode_from_collection_records(
         correction_exclusion_reason = record.get("correction_exclusion_reason")
         if source is schema.ControlSource.HUMAN:
             human_intervention_ids.add(step_intervention_id)
+        elif source is schema.ControlSource.TRANSITION:
+            transition_intervention_ids.add(step_intervention_id)
+            if correction_valid is not False or correction_exclusion_reason != "transition_control":
+                raise ValueError(
+                    f"TRANSITION control_step at JSONL line {line_number} must be excluded from correction training"
+                )
+            if record.get("raw_prediction") is not None:
+                raise ValueError(
+                    f"TRANSITION control_step at JSONL line {line_number} must not carry a policy prediction"
+                )
+            if record.get("chunk_metadata") is not None:
+                raise ValueError(
+                    f"TRANSITION control_step at JSONL line {line_number} must not carry policy chunk metadata"
+                )
+            conversion = record.get("action_conversion")
+            if not isinstance(conversion, Mapping):
+                raise ValueError(f"TRANSITION control_step at JSONL line {line_number} has no action_conversion object")
+            transition_command_id = conversion.get("transition_command_id")
+            audit = transition_audits_by_command_id.get(transition_command_id)
+            if audit is None:
+                raise ValueError(
+                    f"TRANSITION control_step at JSONL line {line_number} does not reference a durable "
+                    "transition_hardware_command"
+                )
+            capture_timing = conversion.get("capture_timing")
+            step_observation_timestamp = _finite_record_timestamp(
+                record.get("observation_timestamp"),
+                "control_step.observation_timestamp",
+                line_number,
+            )
+            if (
+                any(conversion.get(key) != value for key, value in audit.action_conversion.items())
+                or set(conversion).difference(audit.action_conversion) != {"capture_timing"}
+                or not isinstance(capture_timing, Mapping)
+                or record.get("executed_command") != audit.executed_command
+                or not math.isclose(
+                    _finite_record_timestamp(
+                        capture_timing.get("snapshot_monotonic_seconds"),
+                        "capture_timing.snapshot_monotonic_seconds",
+                        line_number,
+                    ),
+                    step_observation_timestamp,
+                    rel_tol=0.0,
+                    abs_tol=1e-9,
+                )
+                or not math.isclose(
+                    _finite_record_timestamp(
+                        record.get("command_timestamp"),
+                        "control_step.command_timestamp",
+                        line_number,
+                    ),
+                    audit.command_timestamp,
+                    rel_tol=0.0,
+                    abs_tol=1e-9,
+                )
+                or step_intervention_id != audit.intervention_id
+            ):
+                raise ValueError(
+                    f"TRANSITION control_step at JSONL line {line_number} disagrees with its durable hardware audit"
+                )
         command_id = record.get("command_id")
         if isinstance(command_id, bool) or not isinstance(command_id, int | str):
             raise ValueError(f"control_step at JSONL line {line_number} has invalid command_id")
@@ -1184,13 +1289,20 @@ def _episode_from_collection_records(
             f"episode {first_identity.episode_id!r} contains correction reviews for unknown HUMAN "
             f"intervention_id values: {sorted(unknown_reviews)}"
         )
-    if boundary_reason is schema.TerminationReason.FIRST_INTERVENTION and intervention_id not in human_intervention_ids:
+    transition_intervention_ids.update(audit.intervention_id for audit in transition_audits)
+    intervention_ids = human_intervention_ids | transition_intervention_ids
+    if boundary_reason is schema.TerminationReason.FIRST_INTERVENTION and intervention_id not in intervention_ids:
         raise ValueError(
-            f"episode {first_identity.episode_id!r} first-intervention boundary does not match a HUMAN segment"
+            f"episode {first_identity.episode_id!r} first-intervention boundary does not match a "
+            "TRANSITION/HUMAN segment"
         )
 
-    preceding_indices = [step.step_index for step in steps if step.command_timestamp <= boundary_timestamp + 1e-9]
-    command_step_index = max(preceding_indices) if preceding_indices else None
+    boundary_command_matches = [step.step_index for step in steps if step.command_id == str(boundary_data.command_seq)]
+    if len(boundary_command_matches) > 1:
+        raise ValueError(
+            f"episode {first_identity.episode_id!r} contains duplicate command_id {boundary_data.command_seq}"
+        )
+    command_step_index = boundary_command_matches[0] if boundary_command_matches else None
     boundary = schema.AutonomousBoundary(
         reason=boundary_reason,
         timestamp=boundary_timestamp,
@@ -1252,6 +1364,9 @@ def _episode_from_collection_records(
                 "collection_group_member_index": first_identity.group_member_index,
                 "collection_source": "jsonl_with_vla_observation_sidecar",
                 "autonomous_boundary_observation_ref": boundary_observation_ref,
+                "autonomous_boundary_command_seq": boundary_data.command_seq,
+                "autonomous_boundary_request_id": boundary_data.request_id,
+                "autonomous_boundary_hardware_command_id": boundary_data.hardware_command_id,
                 "collection_network_action_shape": list(contract.network_action_shape),
                 "collection_maximum_executed_action_shape": list(contract.maximum_executed_action_shape),
             },
@@ -1373,10 +1488,21 @@ def _validate_step_observation_reference(
         expected_kind = f"human_control_{episode.episode_id}"
         if reference.kind != expected_kind:
             raise ValueError(f"HUMAN observation artifact kind must be {expected_kind!r}")
-        if reference.inference_index != step.step_index:
+        command_number = _control_command_number(step.command_id, line_number=None)
+        if reference.inference_index != command_number:
             raise ValueError(
                 f"HUMAN observation inference_index {reference.inference_index} does not match "
-                f"control step index {step.step_index}"
+                f"command_id {command_number}"
+            )
+    elif step.control_source is schema.ControlSource.TRANSITION:
+        expected_kind = f"transition_control_{episode.episode_id}"
+        if reference.kind != expected_kind:
+            raise ValueError(f"TRANSITION observation artifact kind must be {expected_kind!r}")
+        command_number = _control_command_number(step.command_id, line_number=None)
+        if reference.inference_index != command_number:
+            raise ValueError(
+                f"TRANSITION observation inference_index {reference.inference_index} does not match "
+                f"command_id {command_number}"
             )
 
 
@@ -1514,19 +1640,621 @@ def _collection_identity(record: Mapping[str, Any], *, line_number: int) -> _Col
     )
 
 
+def _validate_global_transition_audit_sequence(
+    records: Sequence[tuple[int, Mapping[str, Any]]],
+) -> None:
+    """Reject a dropped, duplicated, reordered, or reset 100 Hz audit stream."""
+
+    previous_sequence: int | None = None
+    for line_number, record in records:
+        if record.get("record_type") != "transition_hardware_command":
+            continue
+        sequence = _required_positive_int(
+            record.get("transition_sequence"),
+            "transition_hardware_command.transition_sequence",
+            line_number,
+        )
+        if previous_sequence is not None and sequence != previous_sequence + 1:
+            raise ValueError(
+                "transition_hardware_command sequence is not globally contiguous: "
+                f"expected {previous_sequence + 1}, got {sequence} at JSONL line {line_number}"
+            )
+        previous_sequence = sequence
+
+
+def _transition_hardware_audit(
+    record: Mapping[str, Any],
+    *,
+    line_number: int,
+) -> _TransitionHardwareAudit:
+    request_id = _required_positive_int(record.get("request_id"), "request_id", line_number)
+    attempt_number = _required_positive_int(record.get("attempt_number"), "attempt_number", line_number)
+    requested_command_seq = _required_nonnegative_int(
+        record.get("requested_command_seq"),
+        "requested_command_seq",
+        line_number,
+    )
+    sequence = _required_positive_int(record.get("transition_sequence"), "transition_sequence", line_number)
+    intervention_id = record.get("intervention_id")
+    if not isinstance(intervention_id, str) or not intervention_id.strip():
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} has no intervention_id")
+    command_id = record.get("command_id")
+    expected_command_id = f"transition:{attempt_number}:{request_id}:{sequence}"
+    if command_id != expected_command_id:
+        raise ValueError(
+            f"transition_hardware_command at JSONL line {line_number} command_id must be {expected_command_id!r}"
+        )
+    observation_timestamp = _finite_record_timestamp(
+        record.get("observation_timestamp"),
+        "transition_hardware_command.observation_timestamp",
+        line_number,
+    )
+    command_timestamp = _finite_record_timestamp(
+        record.get("command_timestamp"),
+        "transition_hardware_command.command_timestamp",
+        line_number,
+    )
+    if command_timestamp < observation_timestamp:
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} command predates its observation")
+    if (
+        record.get("control_source") != schema.ControlSource.TRANSITION.value
+        or record.get("ever_intervened") is not True
+    ):
+        raise ValueError(
+            f"transition_hardware_command at JSONL line {line_number} must be marked as intervened TRANSITION"
+        )
+    action = record.get("executed_command")
+    if (
+        not isinstance(action, Sequence)
+        or isinstance(action, str | bytes)
+        or len(action) != 14
+        or any(
+            isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value)
+            for value in action
+        )
+    ):
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} action must be a finite 14-vector")
+    conversion = record.get("action_conversion")
+    if not isinstance(conversion, Mapping):
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} has no action_conversion")
+    expected_conversion = {
+        "name": "piper_transition_hold_alignment",
+        "layout": "left_joints_6_gripper_m_right_joints_6_gripper_m",
+        "joint_units": "rad",
+        "gripper_units": "m",
+        "transition_sequence": sequence,
+        "transition_command_id": command_id,
+        "request_id": request_id,
+        "attempt_number": attempt_number,
+        "requested_command_seq": requested_command_seq,
+        "intervention_id": intervention_id,
+        "training_eligible": False,
+        "correction_exclusion_reason": "transition_control",
+    }
+    if any(conversion.get(key) != value for key, value in expected_conversion.items()):
+        raise ValueError(
+            f"transition_hardware_command at JSONL line {line_number} "
+            "action_conversion identity/training fields disagree"
+        )
+    conversion_observation_timestamp = _finite_record_timestamp(
+        conversion.get("observation_timestamp"),
+        "transition action_conversion.observation_timestamp",
+        line_number,
+    )
+    if not math.isclose(
+        conversion_observation_timestamp,
+        observation_timestamp,
+        rel_tol=0.0,
+        abs_tol=1e-9,
+    ):
+        raise ValueError(
+            f"transition_hardware_command at JSONL line {line_number} conversion observation timestamp disagrees"
+        )
+    phase = conversion.get("phase")
+    intent_source = conversion.get("intent_source")
+    allowed_intent_source = {
+        "standby": "hold",
+        "waiting_teach": "hold",
+        "waiting_operator_confirmation": "hold",
+        "aligning": "alignment",
+        "ready_for_commit": "alignment",
+    }
+    if allowed_intent_source.get(phase) != intent_source:
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} phase/intent source is invalid")
+    servo_rate_hz = conversion.get("servo_rate_hz")
+    if (
+        isinstance(servo_rate_hz, bool)
+        or not isinstance(servo_rate_hz, int | float)
+        or not math.isfinite(servo_rate_hz)
+        or servo_rate_hz <= 0
+    ):
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} has invalid servo_rate_hz")
+    active_sides = conversion.get("active_sides")
+    if (
+        not isinstance(active_sides, list)
+        or not active_sides
+        or len(active_sides) != len(set(active_sides))
+        or any(side not in {"left", "right"} for side in active_sides)
+    ):
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} has invalid active_sides")
+    hardware_apply = conversion.get("hardware_apply")
+    _validate_transition_hardware_apply(
+        hardware_apply,
+        intent_source=intent_source,
+        command_timestamp=command_timestamp,
+        line_number=line_number,
+    )
+    return _TransitionHardwareAudit(
+        line_number=line_number,
+        request_id=request_id,
+        attempt_number=attempt_number,
+        intervention_id=intervention_id,
+        requested_command_seq=requested_command_seq,
+        sequence=sequence,
+        command_id=command_id,
+        observation_timestamp=observation_timestamp,
+        command_timestamp=command_timestamp,
+        executed_command=action,
+        action_conversion=conversion,
+    )
+
+
+def _validate_transition_hardware_apply(
+    value: Any,
+    *,
+    intent_source: Any,
+    command_timestamp: float,
+    line_number: int,
+) -> None:
+    required = {
+        "source",
+        "bridge_command_sequence",
+        "driver_boot_ids",
+        "driver_ack_receipt_monotonic",
+        "active_master_sides",
+        "master_jointctrl_returned",
+        "ack_semantics",
+    }
+    if not isinstance(value, Mapping) or set(value) != required or value.get("source") != intent_source:
+        raise ValueError(
+            f"transition_hardware_command at JSONL line {line_number} has invalid hardware_apply schema/source"
+        )
+    _required_positive_int(value.get("bridge_command_sequence"), "bridge_command_sequence", line_number)
+    boot_ids = value.get("driver_boot_ids")
+    if not isinstance(boot_ids, Mapping) or set(boot_ids) != {"left", "right"}:
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} has invalid driver boot IDs")
+    for boot_id in boot_ids.values():
+        if (
+            not isinstance(boot_id, str)
+            or len(boot_id) != 32
+            or any(character not in "0123456789abcdef" for character in boot_id)
+        ):
+            raise ValueError(f"transition_hardware_command at JSONL line {line_number} has invalid driver boot ID")
+    receipts = value.get("driver_ack_receipt_monotonic")
+    if not isinstance(receipts, Mapping) or set(receipts) != {"left", "right"}:
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} has invalid driver ACK receipts")
+    normalized_receipts = [
+        _finite_record_timestamp(receipt, "driver_ack_receipt_monotonic", line_number) for receipt in receipts.values()
+    ]
+    if not math.isclose(command_timestamp, max(normalized_receipts), rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError(
+            f"transition_hardware_command at JSONL line {line_number} command timestamp is not its latest driver ACK"
+        )
+    if (
+        value.get("active_master_sides") != []
+        or value.get("master_jointctrl_returned") is not False
+        or value.get("ack_semantics")
+        != "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+    ):
+        raise ValueError(
+            f"transition_hardware_command at JSONL line {line_number} hardware_apply permits an invalid master write"
+        )
+
+
+def _validate_transition_audit_seal(
+    record: Mapping[str, Any],
+    *,
+    line_number: int,
+    request: Mapping[str, Any],
+    audits: Sequence[_TransitionHardwareAudit],
+) -> None:
+    """Validate terminal hold proof for a takeover that never committed HUMAN."""
+
+    request_id = _required_positive_int(request.get("request_id"), "request.request_id", line_number)
+    attempt_number = _required_positive_int(request.get("attempt_number"), "request.attempt_number", line_number)
+    intervention_id = request.get("intervention_id")
+    if not isinstance(intervention_id, str) or not intervention_id.strip():
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} request has no intervention_id")
+    requested_command_seq = _required_nonnegative_int(
+        request.get("requested_command_seq"),
+        "request.requested_command_seq",
+        line_number,
+    )
+    if audits:
+        last_audit = audits[-1]
+        final_sequence = last_audit.sequence
+        last_command_timestamp = last_audit.command_timestamp
+        active_sides = last_audit.action_conversion.get("active_sides")
+    else:
+        last_audit = None
+        final_sequence = 0
+        last_command_timestamp = _finite_record_timestamp(
+            request.get("requested_at"),
+            "request.requested_at",
+            line_number,
+        )
+        active_sides = None
+    expected_identity = {
+        "attempt_number": attempt_number,
+        "request_id": request_id,
+        "intervention_id": intervention_id,
+        "requested_command_seq": requested_command_seq,
+        "final_transition_sequence": final_sequence,
+        "terminal_phase": "fault",
+    }
+    if any(record.get(key) != value for key, value in expected_identity.items()):
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} identity/final watermark is invalid")
+    if last_audit is not None and line_number <= last_audit.line_number:
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} precedes its final hardware audit")
+    hold_ack = record.get("hold_ack")
+    expected_hold_keys = {
+        "protocol_version",
+        "message_type",
+        "phase",
+        "fault",
+        "reason",
+        "ack_timestamp",
+        "last_transition_sequence",
+        "last_bridge_command_sequence",
+        "hardware_fail_closed",
+        "ack_semantics",
+        "active_sides",
+        "request_id",
+        "attempt_number",
+        "target_state",
+        "requested_command_seq",
+        "intervention_id",
+    }
+    if not isinstance(hold_ack, Mapping) or set(hold_ack) != expected_hold_keys:
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} has invalid hold_ack schema")
+    expected_hold_identity = {
+        "protocol_version": "tailrl_piper_bridge_v4",
+        "message_type": "hold_ack",
+        "phase": "fault",
+        "last_transition_sequence": final_sequence,
+        "hardware_fail_closed": True,
+        "ack_semantics": "hardware_fail_closed_returned_without_exception",
+        "request_id": request_id,
+        "attempt_number": attempt_number,
+        "target_state": "human",
+        "requested_command_seq": requested_command_seq,
+        "intervention_id": intervention_id,
+    }
+    if any(hold_ack.get(key) != value for key, value in expected_hold_identity.items()):
+        raise ValueError(
+            f"transition_audit_sealed at JSONL line {line_number} hold_ack identity/hardware proof is invalid"
+        )
+    reason = hold_ack.get("reason")
+    fault = hold_ack.get("fault")
+    if not isinstance(reason, str) or not reason.strip() or not isinstance(fault, str) or not fault.strip():
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} hold reason/fault is invalid")
+    hold_active_sides = hold_ack.get("active_sides")
+    if (
+        not isinstance(hold_active_sides, list)
+        or not hold_active_sides
+        or len(hold_active_sides) != len(set(hold_active_sides))
+        or any(side not in {"left", "right"} for side in hold_active_sides)
+        or (active_sides is not None and hold_active_sides != active_sides)
+    ):
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} active_sides are invalid")
+    ack_timestamp = _finite_record_timestamp(
+        hold_ack.get("ack_timestamp"),
+        "hold_ack.ack_timestamp",
+        line_number,
+    )
+    event_timestamp = _finite_record_timestamp(
+        record.get("monotonic_timestamp"),
+        "transition_audit_sealed.monotonic_timestamp",
+        line_number,
+    )
+    if ack_timestamp < last_command_timestamp or not math.isclose(
+        ack_timestamp,
+        event_timestamp,
+        rel_tol=0.0,
+        abs_tol=1e-9,
+    ):
+        raise ValueError(
+            f"transition_audit_sealed at JSONL line {line_number} ACK timestamp is not its terminal boundary"
+        )
+    _required_nonnegative_int(
+        hold_ack.get("last_bridge_command_sequence"),
+        "hold_ack.last_bridge_command_sequence",
+        line_number,
+    )
+    for key in ("attempt_number", "request_id", "intervention_id", "requested_command_seq"):
+        if record.get(key) != request.get(key):
+            raise ValueError(
+                f"transition_audit_sealed at JSONL line {line_number} changes control request field {key!r}"
+            )
+
+
+def _collection_transition_contract(
+    items: Sequence[tuple[int, Mapping[str, Any], _CollectionIdentity]],
+    *,
+    episode_id: str,
+    boundary: _CollectionBoundary,
+    boundary_observation_ref: Mapping[str, schema.JsonValue],
+) -> tuple[_TransitionHardwareAudit, ...]:
+    requests: dict[int, tuple[int, Mapping[str, Any], Mapping[str, Any] | None]] = {}
+    effective: dict[int, tuple[int, Mapping[str, Any], int | None]] = {}
+    audit_seals: dict[int, tuple[int, Mapping[str, Any]]] = {}
+    audits: list[_TransitionHardwareAudit] = []
+    sealed_records: list[tuple[int, Mapping[str, Any]]] = []
+    for line_number, record, _ in items:
+        record_type = record.get("record_type")
+        if record_type == "control_requested":
+            request = record.get("request")
+            if not isinstance(request, Mapping):
+                raise ValueError(f"control_requested at JSONL line {line_number} has no request object")
+            request_id = _required_positive_int(request.get("request_id"), "request.request_id", line_number)
+            if request_id in requests:
+                raise ValueError(f"episode {episode_id!r} contains duplicate control request {request_id}")
+            requested_at = _finite_record_timestamp(
+                request.get("requested_at"),
+                "request.requested_at",
+                line_number,
+            )
+            request_event_at = _finite_record_timestamp(
+                record.get("monotonic_timestamp"),
+                "control_requested.monotonic_timestamp",
+                line_number,
+            )
+            if not math.isclose(requested_at, request_event_at, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError(f"control_requested at JSONL line {line_number} timestamp disagrees with request")
+            reference = record.get("autonomous_boundary_observation_ref")
+            if reference is not None and not isinstance(reference, Mapping):
+                raise ValueError(
+                    f"control_requested at JSONL line {line_number} boundary observation reference is invalid"
+                )
+            requests[request_id] = (line_number, request, reference)
+        elif record_type == "transition_hardware_command":
+            audits.append(_transition_hardware_audit(record, line_number=line_number))
+        elif record_type == "control_effective":
+            change = record.get("change")
+            if not isinstance(change, Mapping):
+                raise ValueError(f"control_effective at JSONL line {line_number} has no change object")
+            request_id = _required_positive_int(change.get("request_id"), "change.request_id", line_number)
+            if request_id in effective:
+                raise ValueError(f"episode {episode_id!r} contains duplicate effective control request {request_id}")
+            watermark = record.get("transition_watermark")
+            if watermark is not None:
+                watermark = _required_positive_int(watermark, "transition_watermark", line_number)
+            effective_at = _finite_record_timestamp(change.get("effective_at"), "change.effective_at", line_number)
+            effective_event_at = _finite_record_timestamp(
+                record.get("monotonic_timestamp"),
+                "control_effective.monotonic_timestamp",
+                line_number,
+            )
+            if not math.isclose(effective_at, effective_event_at, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError(f"control_effective at JSONL line {line_number} timestamp disagrees with change")
+            effective[request_id] = (line_number, change, watermark)
+        elif record_type == "transition_audit_sealed":
+            request_id = _required_positive_int(record.get("request_id"), "request_id", line_number)
+            if request_id in audit_seals:
+                raise ValueError(f"episode {episode_id!r} contains duplicate TRANSITION audit seal {request_id}")
+            audit_seals[request_id] = (line_number, record)
+        elif record_type == "autonomous_boundary_sealed":
+            sealed_records.append((line_number, record))
+
+    audit_ids: set[str] = set()
+    audits_by_request: dict[int, list[_TransitionHardwareAudit]] = {}
+    for audit in audits:
+        if audit.command_id in audit_ids:
+            raise ValueError(f"episode {episode_id!r} duplicates transition command {audit.command_id!r}")
+        audit_ids.add(audit.command_id)
+        request_entry = requests.get(audit.request_id)
+        if request_entry is None:
+            raise ValueError(
+                f"transition_hardware_command at JSONL line {audit.line_number} has no matching control_requested"
+            )
+        request_line, request, request_ref = request_entry
+        expected_request = {
+            "attempt_number": audit.attempt_number,
+            "target_state": "human",
+            "intervention_id": audit.intervention_id,
+            "requested_command_seq": audit.requested_command_seq,
+        }
+        if any(request.get(key) != value for key, value in expected_request.items()):
+            raise ValueError(
+                f"transition_hardware_command at JSONL line {audit.line_number} disagrees with control request "
+                f"at line {request_line}"
+            )
+        if request.get("from_state") != "policy":
+            raise ValueError(f"TRANSITION request at JSONL line {request_line} must originate from POLICY")
+        requested_at = _finite_record_timestamp(request.get("requested_at"), "request.requested_at", request_line)
+        if audit.observation_timestamp < requested_at:
+            raise ValueError(
+                f"transition_hardware_command at JSONL line {audit.line_number} predates its control request"
+            )
+        if audit.line_number <= request_line:
+            raise ValueError(
+                f"transition_hardware_command at JSONL line {audit.line_number} precedes its control_requested record"
+            )
+        if request_ref is None:
+            raise ValueError(f"TRANSITION request at JSONL line {request_line} has no frozen boundary artifact")
+        parsed_request_ref = _observation_artifact_reference(
+            request_ref,
+            context=f"control_requested at JSONL line {request_line}",
+        )
+        if (
+            parsed_request_ref.kind != f"autonomous_boundary_{episode_id}"
+            or parsed_request_ref.inference_index != audit.requested_command_seq
+        ):
+            raise ValueError(f"TRANSITION request at JSONL line {request_line} has the wrong frozen boundary artifact")
+        audits_by_request.setdefault(audit.request_id, []).append(audit)
+
+    for request_id, (line_number, change, watermark) in effective.items():
+        request_entry = requests.get(request_id)
+        if request_entry is None:
+            raise ValueError(f"control_effective at JSONL line {line_number} has no matching control_requested")
+        _, request, _ = request_entry
+        if change.get("target_state") == "human":
+            request_audits = audits_by_request.get(request_id, [])
+            if watermark is not None:
+                if not request_audits or request_audits[-1].sequence != watermark:
+                    raise ValueError(
+                        f"control_effective at JSONL line {line_number} transition watermark does not match "
+                        "the last durable hardware audit"
+                    )
+                if request_audits[-1].line_number >= line_number:
+                    raise ValueError(
+                        f"control_effective at JSONL line {line_number} precedes its durable transition watermark"
+                    )
+            elif request_audits:
+                raise ValueError(f"control_effective at JSONL line {line_number} omits its TRANSITION audit watermark")
+            for key in (
+                "attempt_number",
+                "from_state",
+                "target_state",
+                "intervention_id",
+                "requested_at",
+                "requested_command_seq",
+            ):
+                if change.get(key) != request.get(key):
+                    raise ValueError(f"control_effective at JSONL line {line_number} changes request field {key!r}")
+            effective_at = _finite_record_timestamp(change.get("effective_at"), "change.effective_at", line_number)
+            requested_at = _finite_record_timestamp(
+                change.get("requested_at"),
+                "change.requested_at",
+                line_number,
+            )
+            if effective_at < requested_at:
+                raise ValueError(f"control_effective at JSONL line {line_number} predates its request")
+
+    for request_id, request_audits in audits_by_request.items():
+        human_effective = effective.get(request_id)
+        seal = audit_seals.get(request_id)
+        if human_effective is None and seal is None:
+            raise ValueError(
+                f"episode {episode_id!r} TRANSITION request {request_id} has neither a HUMAN commit "
+                "watermark nor a terminal transition_audit_sealed watermark"
+            )
+        if human_effective is not None and seal is not None:
+            raise ValueError(
+                f"episode {episode_id!r} TRANSITION request {request_id} has conflicting commit and terminal seals"
+            )
+        if seal is not None:
+            if seal[0] <= requests[request_id][0]:
+                raise ValueError(f"episode {episode_id!r} TRANSITION audit seal precedes control request {request_id}")
+            _validate_transition_audit_seal(
+                seal[1],
+                line_number=seal[0],
+                request=requests[request_id][1],
+                audits=request_audits,
+            )
+    for request_id in set(audit_seals).difference(audits_by_request):
+        request_entry = requests.get(request_id)
+        if request_entry is None:
+            raise ValueError(
+                f"episode {episode_id!r} contains TRANSITION audit seal {request_id} without a control request"
+            )
+        seal_line, seal_record = audit_seals[request_id]
+        request_line, request, request_ref = request_entry
+        if request.get("target_state") != "human" or seal_line <= request_line:
+            raise ValueError(
+                f"episode {episode_id!r} zero-write TRANSITION audit seal {request_id} is not after a HUMAN request"
+            )
+        if request_id in effective:
+            raise ValueError(
+                f"episode {episode_id!r} zero-write TRANSITION request {request_id} has conflicting commit and seal"
+            )
+        parsed_request_ref = _observation_artifact_reference(
+            request_ref,
+            context=f"control_requested at JSONL line {request_line}",
+        )
+        if (
+            parsed_request_ref.kind != f"autonomous_boundary_{episode_id}"
+            or parsed_request_ref.inference_index != request.get("requested_command_seq")
+        ):
+            raise ValueError(
+                f"episode {episode_id!r} zero-write TRANSITION request {request_id} has the wrong frozen artifact"
+            )
+        _validate_transition_audit_seal(
+            seal_record,
+            line_number=seal_line,
+            request=request,
+            audits=(),
+        )
+    for request_id, (_, request, _) in requests.items():
+        if request.get("target_state") == "human" and request_id not in effective and request_id not in audit_seals:
+            raise ValueError(
+                f"episode {episode_id!r} HUMAN control request {request_id} has neither commit nor terminal seal"
+            )
+
+    if not audits:
+        return ()
+    if boundary.reason is not schema.TerminationReason.FIRST_INTERVENTION:
+        raise ValueError(f"episode {episode_id!r} has TRANSITION hardware commands without a first-human boundary")
+    if boundary.request_id is None or boundary.requested_command_seq is None or boundary.requested_at is None:
+        raise ValueError(f"episode {episode_id!r} v4 first-human boundary omits its request identity")
+    request_audits = audits_by_request.get(boundary.request_id)
+    if not request_audits:
+        raise ValueError(f"episode {episode_id!r} first-human boundary has no matching TRANSITION audit")
+    first_audit = request_audits[0]
+    expected_boundary = (
+        first_audit.attempt_number,
+        first_audit.intervention_id,
+        first_audit.requested_command_seq,
+        first_audit.command_id,
+    )
+    actual_boundary = (
+        boundary.attempt_number,
+        boundary.intervention_id,
+        boundary.command_seq,
+        boundary.hardware_command_id,
+    )
+    if actual_boundary != expected_boundary or boundary.requested_command_seq != first_audit.requested_command_seq:
+        raise ValueError(f"episode {episode_id!r} first-human boundary disagrees with the first TRANSITION audit")
+    request_line, request, request_ref = requests[boundary.request_id]
+    if (
+        boundary.requested_at != float(request["requested_at"])
+        or request_ref != boundary_observation_ref
+        or not math.isclose(boundary.timestamp, first_audit.command_timestamp, rel_tol=0.0, abs_tol=1e-9)
+    ):
+        raise ValueError(f"episode {episode_id!r} first-human boundary is not the first TRANSITION ACK boundary")
+    if len(sealed_records) != 1:
+        raise ValueError(f"episode {episode_id!r} requires exactly one autonomous_boundary_sealed event")
+    sealed_line, sealed = sealed_records[0]
+    first_transition = sealed.get("first_transition_command")
+    if not isinstance(first_transition, Mapping):
+        raise ValueError(f"autonomous_boundary_sealed at JSONL line {sealed_line} has no first_transition_command")
+    expected_first = {
+        "command_id": first_audit.command_id,
+        "observation_timestamp": first_audit.observation_timestamp,
+        "command_timestamp": first_audit.command_timestamp,
+        "intervention_id": first_audit.intervention_id,
+        "transition_sequence": first_audit.sequence,
+        "action_conversion": first_audit.action_conversion,
+    }
+    if dict(first_transition) != expected_first:
+        raise ValueError(
+            f"autonomous_boundary_sealed at JSONL line {sealed_line} first_transition_command "
+            "does not match the first durable hardware audit"
+        )
+    return tuple(audits)
+
+
 def _collection_boundary(
     items: Sequence[tuple[int, Mapping[str, Any], _CollectionIdentity]],
     episode_id: str,
 ) -> tuple[
-    tuple[schema.TerminationReason, float, str | None],
+    _CollectionBoundary,
     str,
     dict[str, schema.JsonValue],
 ]:
     candidates: list[
         tuple[
-            schema.TerminationReason,
-            float,
-            str | None,
+            _CollectionBoundary,
             str,
             dict[str, schema.JsonValue],
         ]
@@ -1554,6 +2282,32 @@ def _collection_boundary(
             "boundary.command_seq",
             line_number,
         )
+        attempt_number = _optional_nonnegative_int(
+            value.get("attempt_number"),
+            "boundary.attempt_number",
+            line_number,
+        )
+        request_id = _optional_nonnegative_int(
+            value.get("request_id"),
+            "boundary.request_id",
+            line_number,
+        )
+        requested_command_seq = _optional_nonnegative_int(
+            value.get("requested_command_seq"),
+            "boundary.requested_command_seq",
+            line_number,
+        )
+        requested_at_value = value.get("requested_at")
+        requested_at = (
+            None
+            if requested_at_value is None
+            else _finite_record_timestamp(requested_at_value, "boundary.requested_at", line_number)
+        )
+        hardware_command_id = value.get("hardware_command_id")
+        if hardware_command_id is not None and (
+            not isinstance(hardware_command_id, str) or not hardware_command_id.strip()
+        ):
+            raise ValueError(f"boundary hardware_command_id at JSONL line {line_number} must be non-empty")
         observation_ref = record.get("autonomous_boundary_observation_ref")
         parsed_ref = _observation_artifact_reference(
             observation_ref,
@@ -1567,14 +2321,30 @@ def _collection_boundary(
                 f"autonomous boundary at JSONL line {line_number} observation index "
                 f"{parsed_ref.inference_index} does not match command_seq {command_seq}"
             )
-        candidates.append((reason, timestamp, intervention_id, scoring_version, dict(observation_ref)))
+        candidates.append(
+            (
+                _CollectionBoundary(
+                    reason=reason,
+                    timestamp=timestamp,
+                    command_seq=command_seq,
+                    attempt_number=attempt_number,
+                    intervention_id=intervention_id,
+                    request_id=request_id,
+                    requested_at=requested_at,
+                    requested_command_seq=requested_command_seq,
+                    hardware_command_id=hardware_command_id,
+                ),
+                scoring_version,
+                dict(observation_ref),
+            )
+        )
     if not candidates:
         raise ValueError(f"episode {episode_id!r} has no sealed autonomous boundary")
     first = candidates[0]
     for candidate in candidates[1:]:
         if candidate != first:
             raise ValueError(f"episode {episode_id!r} contains conflicting autonomous boundary records")
-    return first[:3], first[3], first[4]
+    return first
 
 
 def _collection_score(
@@ -1698,6 +2468,34 @@ def _required_nonnegative_int(value: Any, name: str, line_number: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} at JSONL line {line_number} must be a non-negative integer")
     return value
+
+
+def _required_positive_int(value: Any, name: str, line_number: int) -> int:
+    parsed = _required_nonnegative_int(value, name, line_number)
+    if parsed == 0:
+        raise ValueError(f"{name} at JSONL line {line_number} must be a positive integer")
+    return parsed
+
+
+def _optional_nonnegative_int(value: Any, name: str, line_number: int) -> int | None:
+    if value is None:
+        return None
+    return _required_nonnegative_int(value, name, line_number)
+
+
+def _control_command_number(value: Any, *, line_number: int | None) -> int:
+    if isinstance(value, bool):
+        parsed = -1
+    elif isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.isascii() and value.isdecimal():
+        parsed = int(value)
+    else:
+        parsed = -1
+    if parsed < 0:
+        context = "" if line_number is None else f" at JSONL line {line_number}"
+        raise ValueError(f"HUMAN/TRANSITION command_id{context} must be a non-negative integer")
+    return parsed
 
 
 def _finite_record_timestamp(value: Any, name: str, line_number: int) -> float:

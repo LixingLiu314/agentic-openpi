@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from examples.aloha_real.piper_bridge.core import PROTOCOL_VERSION
 from examples.aloha_real.piper_bridge.core import BridgeConfig
 from examples.aloha_real.piper_bridge.core import BridgeCore
 from examples.aloha_real.piper_bridge.core import MasterFeedback
@@ -48,6 +49,7 @@ class _Hardware:
         self.snapshot = snapshot
         self.events = [] if events is None else events
         self.apply_error = None
+        self.fail_closed_error = None
         self.closed = False
         self.command_sequence = 0
         self.policy_ack_updates = 0
@@ -122,6 +124,8 @@ class _Hardware:
 
     def fail_closed(self, reason="") -> None:
         self.events.append(("fail_closed", reason))
+        if self.fail_closed_error is not None:
+            raise self.fail_closed_error
 
     def close(self) -> None:
         self.closed = True
@@ -198,30 +202,26 @@ def test_real_core_policy_cycle_refreshes_feedback_then_applies() -> None:
     assert core.phase == "policy"
 
 
-def test_step_timestamps_cycle_after_refresh_receives_new_feedback() -> None:
+def test_cycle_timestamp_is_sampled_after_refresh_feedback() -> None:
+    """A receipt created inside refresh must not look newer than core time."""
+
     clock = _Clock()
-    master, puppet = _feedback(clock)
 
     class _RefreshAdvancesClock(_Hardware):
-        def __init__(self, snapshot):
-            super().__init__(snapshot)
-            self.refresh_count = 0
-
         def refresh(self):
-            self.refresh_count += 1
-            if self.refresh_count > 1:
-                clock.advance(0.001)
-                refreshed_master, refreshed_puppet = _feedback(clock)
-                self.snapshot = _Snapshot(
-                    self.snapshot.policy_action,
-                    self.snapshot.policy_action_timestamp,
-                    {"right": refreshed_master},
-                    {"right": refreshed_puppet},
-                    self.snapshot.policy_source_session,
-                    self.snapshot.policy_source_sequence,
-                )
+            clock.advance(0.001)
+            master, puppet = _feedback(clock)
+            self.snapshot = _Snapshot(
+                (0.0,) * 14,
+                clock(),
+                {"right": master},
+                {"right": puppet},
+                "tailrl_policy_source:refresh-clock-test",
+                1,
+            )
             return super().refresh()
 
+    master, puppet = _feedback(clock)
     hardware = _RefreshAdvancesClock(
         _Snapshot(
             (0.0,) * 14,
@@ -232,13 +232,11 @@ def test_step_timestamps_cycle_after_refresh_receives_new_feedback() -> None:
             1,
         )
     )
-    core = BridgeCore(BridgeConfig(), clock=clock)
-    service = BridgeService(core, hardware, _Client(), clock=clock)
+    service = BridgeService(BridgeCore(BridgeConfig(), clock=clock), hardware, _Client(), clock=clock)
 
     service.start()
     service.step()
 
-    assert core.phase == "policy"
     assert ("apply", "policy") in hardware.events
 
 
@@ -398,6 +396,177 @@ def test_failed_hardware_apply_never_emits_human_command() -> None:
     assert not any(message["message_type"] in ("commit_ack", "human_command") for message in client.sent)
     assert events[0:2] == [("refresh",), ("apply", "human")]
     assert events[2][0] == "fail_closed"
+
+
+def test_hold_ack_is_sent_after_fail_closed_and_transition_tail() -> None:
+    events = []
+    clock = _Clock()
+    master, puppet = _feedback(clock)
+    hardware = _Hardware(
+        _Snapshot(
+            (0.0,) * 14,
+            clock(),
+            {"right": master},
+            {"right": puppet},
+            "tailrl_policy_source:hold-order",
+            1,
+        ),
+        events,
+    )
+    client = _Client(events)
+    service = BridgeService(BridgeCore(BridgeConfig(), clock=clock), hardware, client, clock=clock)
+    service.start()
+    service.step()
+    client.incoming.append(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "prepare",
+            "request_id": 7,
+            "attempt_number": 1,
+            "target_state": "human",
+            "requested_command_seq": 42,
+            "intervention_id": "intervention-1-1",
+            "active_sides": ["right"],
+        }
+    )
+    clock.advance(0.01)
+    service.step()
+    assert any(message["message_type"] == "transition_command" for message in client.sent)
+
+    events.clear()
+    client.sent.clear()
+    client.incoming.append(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "hold",
+            "reason": "operator stop",
+            "active_sides": ["right"],
+        }
+    )
+    clock.advance(0.01)
+    service.step()
+
+    assert events[0] == ("refresh",)
+    assert events[-2][0] == "fail_closed"
+    assert events[-1][0] == "send"
+    hold_ack = next(message for message in client.sent if message["message_type"] == "hold_ack")
+    assert hold_ack["phase"] == "fault"
+    assert hold_ack["request_id"] == 7
+    assert hold_ack["intervention_id"] == "intervention-1-1"
+    assert hold_ack["last_transition_sequence"] >= 1
+    assert hold_ack["last_bridge_command_sequence"] >= hold_ack["last_transition_sequence"]
+
+
+def test_failed_transition_apply_emits_no_transition_command() -> None:
+    clock = _Clock()
+    master, puppet = _feedback(clock)
+    hardware = _Hardware(
+        _Snapshot(
+            (0.0,) * 14,
+            clock(),
+            {"right": master},
+            {"right": puppet},
+            "tailrl_policy_source:transition-failure",
+            1,
+        )
+    )
+    client = _Client()
+    service = BridgeService(BridgeCore(BridgeConfig(), clock=clock), hardware, client, clock=clock)
+    service.start()
+    service.step()
+    client.sent.clear()
+    hardware.apply_error = RuntimeError("transition SDK write failed")
+    client.incoming.append(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "prepare",
+            "request_id": 7,
+            "attempt_number": 1,
+            "target_state": "human",
+            "requested_command_seq": 42,
+            "intervention_id": "intervention-1-1",
+            "active_sides": ["right"],
+        }
+    )
+
+    clock.advance(0.01)
+    with pytest.raises(BridgeServiceError, match="bridge cycle failed"):
+        service.step()
+
+    assert not any(message["message_type"] == "transition_command" for message in client.sent)
+
+
+def test_failed_fail_closed_never_emits_hold_ack() -> None:
+    clock = _Clock()
+    hardware = _Hardware(_Snapshot(None, None, {}, {}))
+    hardware.fail_closed_error = RuntimeError("standby SDK failed")
+    client = _Client()
+    service = BridgeService(BridgeCore(BridgeConfig(), clock=clock), hardware, client, clock=clock)
+    service.start()
+    client.sent.clear()
+    client.incoming.append(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "hold",
+            "reason": "operator stop",
+            "active_sides": ["right"],
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="standby SDK failed"):
+        service.step()
+
+    assert not any(message["message_type"] == "hold_ack" for message in client.sent)
+
+
+def test_prepare_and_hold_same_batch_acks_zero_transition_writes() -> None:
+    clock = _Clock()
+    master, puppet = _feedback(clock)
+    hardware = _Hardware(
+        _Snapshot(
+            (0.0,) * 14,
+            clock(),
+            {"right": master},
+            {"right": puppet},
+            "tailrl_policy_source:zero-transition",
+            1,
+        )
+    )
+    client = _Client()
+    service = BridgeService(BridgeCore(BridgeConfig(), clock=clock), hardware, client, clock=clock)
+    service.start()
+    service.step()
+    client.sent.clear()
+    prepare = {
+        "protocol_version": PROTOCOL_VERSION,
+        "message_type": "prepare",
+        "request_id": 9,
+        "attempt_number": 1,
+        "target_state": "human",
+        "requested_command_seq": 0,
+        "intervention_id": "intervention-1-1",
+        "active_sides": ["right"],
+    }
+    client.incoming.extend(
+        (
+            prepare,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "message_type": "hold",
+                "reason": "immediate end",
+                "active_sides": ["right"],
+            },
+        )
+    )
+
+    service.step()
+
+    assert not any(message["message_type"] == "transition_command" for message in client.sent)
+    hold_ack = next(message for message in client.sent if message["message_type"] == "hold_ack")
+    assert hold_ack["request_id"] == 9
+    assert hold_ack["last_transition_sequence"] == 0
+    assert hold_ack["last_bridge_command_sequence"] == 1
+    assert hold_ack["hardware_fail_closed"] is True
 
 
 def test_slow_service_loop_faults_closed() -> None:

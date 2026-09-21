@@ -1303,6 +1303,7 @@ class EvalRunner:
         self._controller_connected = False
         self._controller_connect_attempted = False
         self._controller_held = False
+        self._controller_hold_audit_sealed = False
         self._piper_policy_paused = False
         self._connected = False
         self._connect_metadata: Optional[dict] = None
@@ -1559,7 +1560,17 @@ class EvalRunner:
             if self._uses_piper_bridge_controller() and state is _ControlState.POLICY:
                 self._pause_piper_policy("runner stopped")
             else:
-                self._hold_independent_controller("runner stopped")
+                held_and_sealed = self._hold_independent_controller("runner stopped")
+                if (
+                    not held_and_sealed
+                    and state is _ControlState.TRANSITION
+                    and getattr(self, "_controller_held", False)
+                ):
+                    # A transient logger/flush failure must not discard the
+                    # adapter's cached terminal tail.  The second call reuses
+                    # the already-proven physical hold and retries only the
+                    # durable audit barrier.
+                    self._hold_independent_controller("runner stopped")
         self._running.set()
         self._runtime.wake_subtask_waiters()
         if self._thread is not None:
@@ -1677,6 +1688,13 @@ class EvalRunner:
         adapter = getattr(self, "_controller_adapter", None)
         try:
             return bool(adapter is not None and adapter.executes_human_commands)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _executes_transition_commands_externally(self) -> bool:
+        adapter = getattr(self, "_controller_adapter", None)
+        try:
+            return bool(adapter is not None and adapter.executes_transition_commands)
         except Exception:  # noqa: BLE001
             return False
 
@@ -1831,9 +1849,17 @@ class EvalRunner:
     def _hold_independent_controller(self, reason: str) -> bool:
         """Ask an out-of-process HUMAN servo loop to enter fail-closed hold."""
 
+        session = self._tailrl_session
         if not self._independent_controller_may_own_motion():
             return True
-        if getattr(self, "_controller_held", False):
+        transition_requires_seal = (
+            session is not None
+            and session.snapshot().state is _ControlState.TRANSITION
+            and self._executes_transition_commands_externally()
+        )
+        if getattr(self, "_controller_held", False) and (
+            not transition_requires_seal or getattr(self, "_controller_hold_audit_sealed", False)
+        ):
             return True
         hold = getattr(self._controller_adapter, "hold", None)
         if not callable(hold):
@@ -1846,7 +1872,7 @@ class EvalRunner:
             )
             return False
         try:
-            hold(reason)
+            transition_watermark = hold(reason)
         except Exception as exc:  # noqa: BLE001
             self._on_event("error", {"msg": f"TailRL controller hold failed: {exc}"})
             return False
@@ -1855,6 +1881,35 @@ class EvalRunner:
         self._running.clear()
         if self._broker is not None:
             self._broker.cancel_pending()
+        if transition_requires_seal:
+            if (
+                isinstance(transition_watermark, bool)
+                or not isinstance(transition_watermark, int)
+                or transition_watermark < 0
+            ):
+                self._on_event(
+                    "error",
+                    {"msg": "TailRL controller hold omitted its TRANSITION audit watermark."},
+                )
+                return False
+            try:
+                session.drain_transition_hardware_audit(required_through=transition_watermark)
+                hold_ack = getattr(self._controller_adapter, "last_hold_ack_metadata", None)
+                if not isinstance(hold_ack, Mapping):
+                    raise TailRLCollectionProtocolError(
+                        "independent controller omitted its proven hardware hold acknowledgement"
+                    )
+                session.seal_transition_audit_hold(
+                    final_transition_sequence=transition_watermark,
+                    hold_ack=hold_ack,
+                )
+                self._controller_hold_audit_sealed = True
+            except Exception as exc:  # noqa: BLE001
+                self._on_event(
+                    "error",
+                    {"msg": f"TailRL controller hold audit tail could not be persisted: {exc}"},
+                )
+                return False
         self._emit_tailrl_status(
             f"Controller entered fail-closed hold ({reason}); restart/reconnect before another attempt."
         )
@@ -1920,6 +1975,7 @@ class EvalRunner:
                 request = session.request_takeover(
                     boundary_observation_provider=_freeze_before_hardware_request,
                 )
+                self._controller_hold_audit_sealed = False
             except Exception as e:  # noqa: BLE001
                 # Once a physical handover request has been attempted, a
                 # transport exception cannot prove that the bridge did not
@@ -2114,8 +2170,9 @@ class EvalRunner:
             )
         except Exception as e:  # noqa: BLE001
             logger.exception("TailRL controller acknowledgement failed")
-            session.record_collection_failure(str(e), stage="autonomous_boundary_capture")
             self._hold_independent_controller("controller acknowledgement failed")
+            with contextlib.suppress(Exception):
+                session.record_collection_failure(str(e), stage="autonomous_boundary_capture")
             if self._broker is not None:
                 self._broker.cancel_pending()
             # The bridge can already be in standby/ready, or a commit write
@@ -2216,7 +2273,11 @@ class EvalRunner:
 
         reference = None
         if session.snapshot().autonomous_boundary_observation_ref is None:
-            reference = self._capture_autonomous_boundary_observation()
+            reference = self._tailrl_pending_takeover_boundary_ref
+            if reference is None:
+                reference = self._capture_autonomous_boundary_observation()
+            else:
+                reference = dict(reference)
         attempt = session.end_attempt(reason, boundary_observation_ref=reference)
         self._tailrl_pending_takeover_boundary_ref = None
         return attempt
@@ -2236,6 +2297,7 @@ class EvalRunner:
                 logger.warning("TailRL controller adapter close failed: %s", exc)
                 self._on_event("error", {"msg": f"TailRL controller close failed: {exc}"})
         self._controller_held = False
+        self._controller_hold_audit_sealed = False
         self._piper_policy_paused = False
 
     def _close_env(self) -> None:
@@ -2519,7 +2581,34 @@ class EvalRunner:
         reference = store.write(
             payload,
             kind=f"human_control_{identity.episode_id}",
-            inference_index=self._step_count,
+            inference_index=session.state_machine.next_command_id,
+            identity=identity.log_context(),
+            audit_metadata={"capture_timing": capture_timing},
+        )
+        return reference.to_dict()
+
+    def _write_transition_observation_artifact(
+        self,
+        raw_obs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist one 30 Hz transition sample; 100 Hz writes use lightweight audit events."""
+
+        session = self._require_tailrl_session()
+        store = self._tailrl_observation_store
+        identity = session.current_identity
+        if store is None or identity is None:
+            raise TailRLCollectionProtocolError("TailRL lossless observation store/attempt identity is unavailable")
+        capture_timing = self._tailrl_capture_timing(raw_obs)
+        with self._handler_lock:
+            payload = self._handler.build_obs(dict(raw_obs), self._runtime)
+        if "capture_timing" in payload:
+            raise TailRLCollectionProtocolError(
+                "capture_timing is audit-only and must not enter the policy/model payload"
+            )
+        reference = store.write(
+            payload,
+            kind=f"transition_control_{identity.episode_id}",
+            inference_index=session.state_machine.next_command_id,
             identity=identity.log_context(),
             audit_metadata={"capture_timing": capture_timing},
         )
@@ -2785,6 +2874,86 @@ class EvalRunner:
             self._stop_tailrl_motion_after_failure("HUMAN command/observation alignment failed")
             raise
 
+    def _read_transition_command_for_observation(
+        self,
+        raw_observation: Mapping[str, Any],
+        observation_timestamp: float,
+    ) -> _collection.ControllerCommand:
+        """Read the first proven bridge transition write after this observation."""
+
+        if self._tailrl_session is None:
+            raise RuntimeError("TRANSITION command requested without a TailRL session")
+        try:
+            command = self._tailrl_session.read_transition_command(raw_observation)
+            timestamp = command.command_timestamp
+            if (
+                isinstance(timestamp, bool)
+                or not isinstance(timestamp, int | float)
+                or not math.isfinite(timestamp)
+                or float(timestamp) < observation_timestamp
+            ):
+                raise TailRLCollectionProtocolError(
+                    "TRANSITION controller did not return a hardware ACK at or after the observation"
+                )
+            return command
+        except Exception:
+            self._stop_tailrl_motion_after_failure("TRANSITION command/observation alignment failed")
+            raise
+
+    def _record_external_transition_sample(self) -> bool:
+        """Persist one causal 30 Hz sample without issuing another robot command."""
+
+        session = self._tailrl_session
+        if session is None or not self._executes_transition_commands_externally():
+            return False
+        if session.snapshot().state is not _ControlState.TRANSITION:
+            return False
+        # Persist every already-received 100 Hz write before capturing the
+        # lower-rate causal sample.  This also seals FIRST_HUMAN at the true
+        # first hardware ACK rather than at a later sampled command.
+        session.drain_transition_hardware_audit()
+        with self._env_lock:
+            raw_observation = self._env.get_observation()
+        capture_timing = self._tailrl_capture_timing(raw_observation)
+        observation_timestamp = float(capture_timing["snapshot_monotonic_seconds"])
+        with self._obs_lock:
+            self._latest_obs = raw_observation
+
+        # The second drain includes the sampled message's independent audit
+        # copy before its 30 Hz control_step is made visible.
+        command = self._read_transition_command_for_observation(raw_observation, observation_timestamp)
+        session.drain_transition_hardware_audit()
+        action = np.asarray(command.action, dtype=np.float64)
+        if action.shape != (14,):
+            raise TailRLCollectionProtocolError(
+                f"TRANSITION controller command must have shape (14,), got {action.shape}"
+            )
+        conversion = dict(command.conversion or {})
+        conversion = _action_conversion_with_capture_timing(conversion, capture_timing)
+        observation_ref = self._write_transition_observation_artifact(raw_observation)
+        with self._command_boundary_lock:
+            if (
+                self._stop_evt.is_set()
+                or self._reset_evt.is_set()
+                or not self._running.is_set()
+                or not self._tailrl_transition_hold_evt.is_set()
+                or session.snapshot().state is not _ControlState.TRANSITION
+            ):
+                return False
+            session.record_step(
+                observation_timestamp=observation_timestamp,
+                command_timestamp=command.command_timestamp,
+                source=_ControlSource.TRANSITION,
+                raw_prediction=None,
+                executed_command=action,
+                action_conversion=conversion,
+                chunk_metadata=None,
+                observation_ref=observation_ref,
+            )
+        self._step_count += 1
+        self._on_event("step", {"step": self._step_count})
+        return True
+
     def _commit_control_step(
         self,
         *,
@@ -2941,6 +3110,43 @@ class EvalRunner:
                 self._tailrl_session is not None or self._step_count < self._cfg.max_steps
             ):
                 self._drain_tailrl_requests()
+                if self._tailrl_transition_hold_evt.is_set():
+                    # Preserve the physical ordering: first durably drain the
+                    # bridge's 100 Hz applied-command audit, then record at
+                    # most one causal 30 Hz observation/command pair, and only
+                    # then allow READY/commit to make HUMAN effective.  A fast
+                    # transition therefore cannot skip its first real write.
+                    transition_started = time.time()
+                    try:
+                        if (
+                            self._running.is_set()
+                            and self._executes_transition_commands_externally()
+                            and self._tailrl_session is not None
+                            and self._tailrl_session.snapshot().state is _ControlState.TRANSITION
+                        ):
+                            self._record_external_transition_sample()
+                        else:
+                            with self._env_lock:
+                                obs_now = self._env.get_observation()
+                            with self._obs_lock:
+                                self._latest_obs = obs_now
+                        self._poll_tailrl_controller()
+                    except Exception as e:  # noqa: BLE001
+                        logger.exception("TRANSITION audit/record failed")
+                        self._stop_tailrl_motion_after_failure("TRANSITION audit/record failed")
+                        if self._tailrl_session is not None:
+                            self._tailrl_session.record_collection_failure(
+                                str(e),
+                                stage="transition_control",
+                            )
+                        self._running.clear()
+                        self._on_event("error", {"msg": f"TailRL TRANSITION audit failed closed: {e}"})
+                    transition_period = max(period, 1.0 / 30.0)
+                    transition_elapsed = time.time() - transition_started
+                    if transition_elapsed < transition_period:
+                        time.sleep(transition_period - transition_elapsed)
+                    continue
+
                 self._poll_tailrl_controller()
                 if self._reset_evt.is_set():
                     with self._command_boundary_lock:
@@ -2983,21 +3189,6 @@ class EvalRunner:
                             if self._uses_piper_bridge_controller():
                                 self._latch_piper_controller_unusable(str(e))
                             self._on_event("error", {"msg": f"RTZ failed: {e}"})
-
-                if self._tailrl_transition_hold_evt.is_set():
-                    # A physical handover can take several seconds.  Keep the
-                    # last robot target latched and only refresh observations
-                    # while polling the controller above.  In particular, do
-                    # not infer, consume a chunk action, or call env.step().
-                    try:
-                        with self._env_lock:
-                            obs_now = self._env.get_observation()
-                        with self._obs_lock:
-                            self._latest_obs = obs_now
-                    except Exception:  # noqa: BLE001
-                        pass
-                    time.sleep(0.01)
-                    continue
 
                 if not self._running.is_set():
                     # Still publish observations to the GUI even when paused.

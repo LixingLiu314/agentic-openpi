@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
-PROTOCOL_VERSION = "tailrl_piper_bridge_v3"
+PROTOCOL_VERSION = "tailrl_piper_bridge_v4"
 ACTION_DIM = 14
 SIDE_ORDER = ("left", "right")
 GRIPPER_INDICES = (6, 13)
@@ -240,6 +240,11 @@ class ServoIntent:
     fail_closed: bool = False
     policy_source_session: Optional[str] = None
     policy_source_sequence: Optional[int] = None
+    transition_request_id: Optional[int] = None
+    transition_attempt_number: Optional[int] = None
+    transition_requested_command_seq: Optional[int] = None
+    transition_intervention_id: Optional[str] = None
+    transition_phase: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +263,7 @@ class _PendingRequest:
     attempt_number: int
     target_state: str
     requested_command_seq: int
+    intervention_id: Optional[str]
 
 
 class BridgeCore:
@@ -301,6 +307,8 @@ class BridgeCore:
         self._last_resumed_policy_source_session: Optional[str] = None
         self._last_resumed_policy_source_sequence: Optional[int] = None
         self._pending_human_commit: Optional[_PendingRequest] = None
+        self._pending_hold_ack: Optional[_PendingRequest] = None
+        self._pending_hold_reason: Optional[str] = None
 
         self._standby_stable_since: Optional[float] = None
         self._teach_stable_since: Optional[float] = None
@@ -314,6 +322,7 @@ class BridgeCore:
         self._last_status_at: Optional[float] = None
         self._status_dirty = True
         self._human_sequence = 0
+        self._transition_sequence = 0
 
     @property
     def config(self) -> BridgeConfig:
@@ -561,9 +570,55 @@ class BridgeCore:
                     messages.append(self._human_commit_ack_message(pending_commit, intent, normalized_apply))
                     human_message["commit_request_id"] = pending_commit.request_id
                     human_message["commit_requested_command_seq"] = pending_commit.requested_command_seq
+                    human_message["commit_intervention_id"] = pending_commit.intervention_id
                     self._pending_human_commit = None
                 messages.append(human_message)
+            elif intent.transition_request_id is not None:
+                messages.append(self._transition_command_message(intent, normalized_apply))
             return tuple(messages)
+
+    def confirm_fail_closed(self, now: Optional[float] = None) -> Tuple[Dict[str, Any], ...]:
+        """ACK a client hold only after backend fail-closed completed.
+
+        ``handle_client_message`` merely latches the request and faults the
+        state machine.  The service calls this method after
+        ``hardware.fail_closed`` returns successfully, which makes the ACK a
+        proof of both the final TRANSITION watermark and safe ownership
+        revocation.
+        """
+
+        current_time = self._resolve_time(now)
+        with self._lock:
+            reason = self._pending_hold_reason
+            if reason is None:
+                return ()
+            request = self._pending_hold_ack
+            message: Dict[str, Any] = {
+                "protocol_version": PROTOCOL_VERSION,
+                "message_type": "hold_ack",
+                "phase": PHASE_FAULT,
+                "fault": self._fault,
+                "reason": reason,
+                "ack_timestamp": current_time,
+                "last_transition_sequence": self._transition_sequence,
+                "last_bridge_command_sequence": self._last_bridge_command_sequence or 0,
+                "hardware_fail_closed": True,
+                "ack_semantics": "hardware_fail_closed_returned_without_exception",
+                "active_sides": list(self._config.active_sides),
+            }
+            if request is not None:
+                message.update(
+                    {
+                        "request_id": request.request_id,
+                        "attempt_number": request.attempt_number,
+                        "target_state": request.target_state,
+                        "requested_command_seq": request.requested_command_seq,
+                        "intervention_id": request.intervention_id,
+                    }
+                )
+            self._pending_hold_ack = None
+            self._pending_hold_reason = None
+            return (message,)
 
     def _handle_client_message(self, payload: Mapping[str, Any], now: float) -> None:
         if not isinstance(payload, Mapping):
@@ -582,7 +637,10 @@ class BridgeCore:
             reason = payload.get("reason", "client requested hold")
             if not isinstance(reason, str):
                 raise ValueError("hold reason must be a string")
-            self._enter_fault("client hold: {}".format(reason.strip() or "no reason supplied"))
+            normalized_reason = reason.strip() or "no reason supplied"
+            self._pending_hold_ack = self._pending
+            self._pending_hold_reason = normalized_reason
+            self._enter_fault(f"client hold: {normalized_reason}")
             return
 
         if message_type in ("policy_pause", "policy_resume"):
@@ -854,6 +912,9 @@ class BridgeCore:
             return None
         if action is not None:
             self._last_servo_action = action
+        transition_request = None
+        if self._pending is not None and self._pending.target_state == PHASE_HUMAN and source in ("hold", "alignment"):
+            transition_request = self._pending
         return ServoIntent(
             action=action,
             source=source,
@@ -861,6 +922,13 @@ class BridgeCore:
             fail_closed=fail_closed,
             policy_source_session=self._policy_source_session if source == "policy" else None,
             policy_source_sequence=self._policy_source_sequence if source == "policy" else None,
+            transition_request_id=None if transition_request is None else transition_request.request_id,
+            transition_attempt_number=None if transition_request is None else transition_request.attempt_number,
+            transition_requested_command_seq=(
+                None if transition_request is None else transition_request.requested_command_seq
+            ),
+            transition_intervention_id=(None if transition_request is None else transition_request.intervention_id),
+            transition_phase=None if transition_request is None else self._phase,
         )
 
     def _next_alignment_action(self) -> Tuple[float, ...]:
@@ -1210,6 +1278,78 @@ class BridgeCore:
             "active_sides": list(self._config.active_sides),
         }
 
+    def _transition_command_message(
+        self,
+        intent: ServoIntent,
+        apply_metadata: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Audit one applied POLICY-to-HUMAN hold/alignment command."""
+
+        pending = self._pending
+        if pending is None or pending.target_state != PHASE_HUMAN:
+            raise RuntimeError("TRANSITION intent has no pending HUMAN request")
+        identity = (
+            intent.transition_request_id,
+            intent.transition_attempt_number,
+            intent.transition_requested_command_seq,
+            intent.transition_intervention_id,
+        )
+        expected_identity = (
+            pending.request_id,
+            pending.attempt_number,
+            pending.requested_command_seq,
+            pending.intervention_id,
+        )
+        if identity != expected_identity:
+            raise RuntimeError("TRANSITION intent request identity changed before hardware acknowledgement")
+        phase = intent.transition_phase
+        if intent.source == "hold":
+            allowed_phases = {
+                PHASE_STANDBY,
+                PHASE_WAITING_TEACH,
+                PHASE_WAITING_OPERATOR_CONFIRMATION,
+            }
+        elif intent.source == "alignment":
+            allowed_phases = {PHASE_ALIGNING, PHASE_READY_FOR_COMMIT}
+        else:
+            raise RuntimeError("TRANSITION intent source must be hold or alignment")
+        if phase not in allowed_phases:
+            raise RuntimeError("TRANSITION intent phase/source combination is invalid")
+        if intent.action is None:
+            raise RuntimeError("TRANSITION intent must contain an action")
+        self._transition_sequence += 1
+        ack_timestamp = max(apply_metadata["driver_ack_receipt_monotonic"].values())
+        if ack_timestamp < intent.timestamp:
+            raise RuntimeError("TRANSITION hardware ACK predates its servo intent")
+        command_id = "transition:{}:{}:{}".format(
+            pending.attempt_number,
+            pending.request_id,
+            self._transition_sequence,
+        )
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "transition_command",
+            "request_id": pending.request_id,
+            "attempt_number": pending.attempt_number,
+            "target_state": pending.target_state,
+            "requested_command_seq": pending.requested_command_seq,
+            "intervention_id": pending.intervention_id,
+            "phase": phase,
+            "intent_source": intent.source,
+            "control_source": "transition",
+            "action": list(intent.action),
+            "observation_timestamp": intent.timestamp,
+            "hardware_command_timestamp": ack_timestamp,
+            "hardware_apply": dict(apply_metadata),
+            "sequence": self._transition_sequence,
+            "command_id": command_id,
+            "ever_intervened": True,
+            "training_eligible": False,
+            "correction_exclusion_reason": "transition_control",
+            "servo_rate_hz": self._config.servo_rate_hz,
+            "active_sides": list(self._config.active_sides),
+        }
+
     def _human_commit_ack_message(
         self,
         request: _PendingRequest,
@@ -1226,9 +1366,11 @@ class BridgeCore:
             "attempt_number": request.attempt_number,
             "target_state": request.target_state,
             "requested_command_seq": request.requested_command_seq,
+            "intervention_id": request.intervention_id,
             "hardware_command_timestamp": ack_timestamp,
             "hardware_apply": dict(apply_metadata),
             "human_sequence": self._human_sequence,
+            "last_transition_sequence": self._transition_sequence,
             "active_sides": list(self._config.active_sides),
         }
 
@@ -1260,6 +1402,11 @@ class BridgeCore:
             "last_resumed_policy_source_sequence": self._last_resumed_policy_source_sequence,
             "pending_policy_resume_source_session": self._pending_policy_resume_source_session,
             "pending_policy_resume_source_sequence": self._pending_policy_resume_source_sequence,
+            # This watermark is present on every status, including the
+            # immediate fail-closed reply to ``hold``.  TCP ordering then
+            # proves that all preceding TRANSITION command messages are the
+            # complete durable tail that the client must persist.
+            "last_transition_sequence": self._transition_sequence,
         }
         if self._policy_pause_action_generation is not None:
             message["policy_pause_action_generation"] = self._policy_pause_action_generation
@@ -1272,6 +1419,7 @@ class BridgeCore:
                     "attempt_number": self._pending.attempt_number,
                     "target_state": self._pending.target_state,
                     "requested_command_seq": self._pending.requested_command_seq,
+                    "intervention_id": self._pending.intervention_id,
                 }
             )
         return message
@@ -1292,7 +1440,13 @@ class BridgeCore:
         target_state = payload.get("target_state")
         if target_state not in (PHASE_HUMAN, PHASE_POLICY):
             raise ValueError("target_state must be 'human' or 'policy'")
-        return _PendingRequest(target_state=target_state, **values)
+        intervention_id = payload.get("intervention_id")
+        if target_state == PHASE_HUMAN:
+            if not isinstance(intervention_id, str) or not intervention_id.strip() or len(intervention_id) > 160:
+                raise ValueError("HUMAN request intervention_id must be a non-empty bounded string")
+        elif intervention_id is not None:
+            raise ValueError("POLICY request must not carry intervention_id")
+        return _PendingRequest(target_state=target_state, intervention_id=intervention_id, **values)
 
     def _require_matching_request(self, request: _PendingRequest) -> None:
         if self._pending is None or request != self._pending:

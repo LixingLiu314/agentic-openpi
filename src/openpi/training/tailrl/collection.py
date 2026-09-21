@@ -30,6 +30,7 @@ from openpi.training.tailrl.collection_ledger import AttemptIdentity
 from openpi.training.tailrl.collection_ledger import RoundCollectionLedger
 from openpi.training.tailrl.intervention import AutonomousBoundary
 from openpi.training.tailrl.intervention import AutonomousBoundaryReason
+from openpi.training.tailrl.intervention import CommandRecord
 from openpi.training.tailrl.intervention import ControlState
 from openpi.training.tailrl.intervention import EndReason
 from openpi.training.tailrl.intervention import InterventionStateMachine
@@ -62,6 +63,7 @@ class ControllerConfirmation:
     target_state: ControlState
     effective_at: float
     effective_command_seq: int
+    transition_watermark: int | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,12 @@ class ControllerAdapter(Protocol):
     @property
     def executes_human_commands(self) -> bool:
         """Whether HUMAN commands are executed out-of-process by the adapter."""
+
+        ...
+
+    @property
+    def executes_transition_commands(self) -> bool:
+        """Whether POLICY-to-HUMAN transition writes occur out-of-process."""
 
         ...
 
@@ -130,6 +138,10 @@ class ControllerAdapter(Protocol):
 
     def read_human_command(self, observation: Mapping[str, Any]) -> ControllerCommand: ...
 
+    def read_transition_command(self, observation: Mapping[str, Any]) -> ControllerCommand: ...
+
+    def drain_transition_hardware_commands(self) -> tuple[ControllerCommand, ...]: ...
+
 
 class UnavailableControllerAdapter:
     """Safe default for Piper deployments with no master-command input API."""
@@ -147,6 +159,10 @@ class UnavailableControllerAdapter:
 
     @property
     def executes_human_commands(self) -> bool:
+        return False
+
+    @property
+    def executes_transition_commands(self) -> bool:
         return False
 
     @property
@@ -174,6 +190,13 @@ class UnavailableControllerAdapter:
         del observation
         raise ControllerUnavailableError(self._reason)
 
+    def read_transition_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
+        del observation
+        raise ControllerUnavailableError(self._reason)
+
+    def drain_transition_hardware_commands(self) -> tuple[ControllerCommand, ...]:
+        return ()
+
 
 class MockControllerAdapter:
     """Deterministic test/dry-run adapter; never selected by real deployment code."""
@@ -195,6 +218,10 @@ class MockControllerAdapter:
 
     @property
     def executes_human_commands(self) -> bool:
+        return False
+
+    @property
+    def executes_transition_commands(self) -> bool:
         return False
 
     @property
@@ -275,6 +302,13 @@ class MockControllerAdapter:
         if not self._commands:
             raise RuntimeError("mock controller has no queued human command")
         return self._commands.popleft()
+
+    def read_transition_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
+        del observation
+        raise ControllerUnavailableError("mock controller does not execute transition commands")
+
+    def drain_transition_hardware_commands(self) -> tuple[ControllerCommand, ...]:
+        return ()
 
 
 class ChunkCanceller(Protocol):
@@ -483,6 +517,12 @@ class TailRLCollectionSession:
         self._active_decision_id: str | None = None
         self._control_generation_by_request: dict[int, int] = {}
         self._boundary_observation_by_request: dict[int, dict[str, Any]] = {}
+        self._last_transition_hardware_sequence = 0
+        self._last_transition_bridge_command_sequence = 0
+        self._transition_audit_requests: set[int] = set()
+        self._pending_transition_hardware_commands: deque[ControllerCommand] = deque()
+        self._pending_transition_boundary_seal: tuple[dict[str, Any], dict[str, Any]] | None = None
+        self._transition_hold_seals: set[tuple[int, int]] = set()
         self._closed = False
         self._logger.start()
         self._emit(
@@ -760,6 +800,10 @@ class TailRLCollectionSession:
                     f"current control state toggles to {request.target_state.value}, not requested {target.value}"
                 )
             boundary_observation_ref = None
+            executes_transition = bool(getattr(self._controller, "executes_transition_commands", False))
+            if target is ControlState.HUMAN and executes_transition and boundary_observation_provider is None:
+                self._machine.cancel_state_change()
+                raise ValueError("an externally executed HUMAN transition requires a request-time boundary artifact")
             if target is ControlState.HUMAN and boundary_observation_provider is not None:
                 try:
                     boundary_observation_ref = self._validate_boundary_observation_ref(
@@ -813,6 +857,21 @@ class TailRLCollectionSession:
         sampled at the same command boundary as the controller ACK.
         """
 
+        # TRANSITION writes and the READY/commit handshake share a transport
+        # but have different durability obligations.  Persist all commands
+        # already received before asking the adapter whether it is ready to
+        # commit, so a fast transition can never make HUMAN effective before
+        # its first real hardware ACK has sealed the autonomous boundary.
+        with self._lock:
+            pending = self._machine.pending_request
+            drains_external_transition = (
+                pending is not None
+                and pending.target_state is ControlState.HUMAN
+                and bool(getattr(self._controller, "executes_transition_commands", False))
+            )
+        if drains_external_transition:
+            self.drain_transition_hardware_audit()
+
         confirmation = self._controller.poll_confirmation()
         if confirmation is None:
             return None
@@ -835,6 +894,10 @@ class TailRLCollectionSession:
                 confirmation.target_state is ControlState.HUMAN
                 and pending.attempt_number not in self._autonomous_boundary_by_attempt
             ):
+                if bool(getattr(self._controller, "executes_transition_commands", False)):
+                    raise RuntimeError(
+                        "HUMAN commit cannot become effective before a durable TRANSITION command seals the boundary"
+                    )
                 if boundary_observation_ref is None and boundary_observation_provider is None:
                     raise ValueError(
                         "the first effective HUMAN transition requires an exact autonomous "
@@ -871,6 +934,20 @@ class TailRLCollectionSession:
             ):
                 raise ValueError("applied controller confirmation changed identity/boundary or moved backwards")
             confirmation = applied_confirmation
+            if confirmation.target_state is ControlState.HUMAN and bool(
+                getattr(self._controller, "executes_transition_commands", False)
+            ):
+                watermark = confirmation.transition_watermark
+                if isinstance(watermark, bool) or not isinstance(watermark, int) or watermark <= 0:
+                    raise ValueError("HUMAN commit omitted its positive TRANSITION audit watermark")
+                self.drain_transition_hardware_audit(required_through=watermark)
+                confirmation = ControllerConfirmation(
+                    request_id=confirmation.request_id,
+                    target_state=confirmation.target_state,
+                    effective_at=confirmation.effective_at,
+                    effective_command_seq=self._machine.next_command_id,
+                    transition_watermark=watermark,
+                )
             change = self._machine.confirm_state_change(
                 confirmation.request_id,
                 effective_at=confirmation.effective_at,
@@ -886,6 +963,7 @@ class TailRLCollectionSession:
                 change=change,
                 broker_generation=generation,
                 autonomous_boundary_observation_ref=boundary_observation_ref,
+                transition_watermark=confirmation.transition_watermark,
                 monotonic_timestamp=confirmation.effective_at,
                 wall_timestamp=self._wall_clock(),
             )
@@ -932,6 +1010,8 @@ class TailRLCollectionSession:
     def _seal_autonomous_boundary_if_needed(
         self,
         observation_ref: Mapping[str, Any] | None,
+        *,
+        first_transition_command: Mapping[str, Any] | None = None,
     ) -> None:
         boundary = self._machine.autonomous_boundary
         if boundary is None:
@@ -945,17 +1025,18 @@ class TailRLCollectionSession:
             observation_ref,
             expected_inference_index=boundary.command_seq,
         )
-        self._autonomous_boundary_by_attempt[attempt] = boundary
-        self._autonomous_boundary_observation_by_attempt[attempt] = verified_ref
         self._emit(
             "autonomous_boundary_sealed",
             attempt_number=attempt,
             boundary=boundary,
             reset_config_id=self._reset_config_by_attempt[attempt],
             autonomous_boundary_observation_ref=verified_ref,
+            first_transition_command=(None if first_transition_command is None else dict(first_transition_command)),
             annotation_status="pending",
             wall_timestamp=self._wall_clock(),
         )
+        self._autonomous_boundary_by_attempt[attempt] = boundary
+        self._autonomous_boundary_observation_by_attempt[attempt] = verified_ref
 
     def accept_policy_observation(self, observation_timestamp: float) -> None:
         """Validate the first observation after a POLICY boundary as fresh."""
@@ -983,6 +1064,10 @@ class TailRLCollectionSession:
         """Return the confirmed source still issuing commands during a transition."""
 
         with self._lock:
+            if self._machine.state is ControlState.TRANSITION and bool(
+                getattr(self._controller, "executes_transition_commands", False)
+            ):
+                return ControlSource.TRANSITION
             state = (
                 self._machine.stable_state if self._machine.state is ControlState.TRANSITION else self._machine.state
             )
@@ -995,6 +1080,206 @@ class TailRLCollectionSession:
             if self.actual_control_source() is not ControlSource.HUMAN:
                 raise RuntimeError("human commands are only valid while HUMAN control is effective")
         return self._controller.read_human_command(observation)
+
+    def read_transition_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
+        with self._lock:
+            if self._machine.state is not ControlState.TRANSITION:
+                raise RuntimeError("transition commands require a pending control transition")
+            pending = self._machine.pending_request
+            if pending is None or pending.target_state is not ControlState.HUMAN:
+                raise RuntimeError("only POLICY-to-HUMAN transition commands are supported")
+            if not bool(getattr(self._controller, "executes_transition_commands", False)):
+                raise ControllerUnavailableError("controller does not execute transition commands")
+        return self._controller.read_transition_command(observation)
+
+    def drain_transition_hardware_audit(self, *, required_through: int | None = None) -> int:
+        """Persist every 100 Hz transition ACK while training samples remain 30 Hz."""
+
+        with self._lock:
+            pending = self._machine.pending_request
+            if pending is None or pending.target_state is not ControlState.HUMAN:
+                if required_through is None:
+                    return self._last_transition_hardware_sequence
+                raise RuntimeError("TRANSITION audit watermark has no pending HUMAN request")
+            pending_boundary_seal = self._pending_transition_boundary_seal
+            if pending_boundary_seal is not None:
+                frozen_ref, first_transition_command = pending_boundary_seal
+                self._seal_autonomous_boundary_if_needed(
+                    frozen_ref,
+                    first_transition_command=first_transition_command,
+                )
+                self._pending_transition_boundary_seal = None
+            self._pending_transition_hardware_commands.extend(self._controller.drain_transition_hardware_commands())
+            while self._pending_transition_hardware_commands:
+                command = self._pending_transition_hardware_commands[0]
+                conversion = command.conversion
+                if not isinstance(conversion, Mapping):
+                    raise ValueError("TRANSITION hardware audit omitted conversion metadata")
+                sequence = conversion.get("transition_sequence")
+                if (
+                    isinstance(sequence, bool)
+                    or not isinstance(sequence, int)
+                    or sequence != self._last_transition_hardware_sequence + 1
+                ):
+                    raise ValueError("TRANSITION hardware audit sequence is not contiguous")
+                if (
+                    conversion.get("request_id") != pending.request_id
+                    or conversion.get("attempt_number") != pending.attempt_number
+                    or conversion.get("requested_command_seq") != pending.requested_command_seq
+                    or conversion.get("training_eligible") is not False
+                    or conversion.get("correction_exclusion_reason") != "transition_control"
+                    or not isinstance(conversion.get("hardware_apply"), Mapping)
+                ):
+                    raise ValueError("TRANSITION hardware audit does not match its pending HUMAN request")
+                observation_timestamp = conversion.get("observation_timestamp")
+                command_id = conversion.get("transition_command_id")
+                hardware_apply = conversion["hardware_apply"]
+                bridge_command_sequence = hardware_apply.get("bridge_command_sequence")
+                if (
+                    isinstance(observation_timestamp, bool)
+                    or not isinstance(observation_timestamp, int | float)
+                    or not math.isfinite(observation_timestamp)
+                    or float(observation_timestamp) > command.command_timestamp
+                    or not isinstance(command_id, str)
+                    or not command_id
+                    or isinstance(bridge_command_sequence, bool)
+                    or not isinstance(bridge_command_sequence, int)
+                    or bridge_command_sequence <= self._last_transition_bridge_command_sequence
+                ):
+                    raise ValueError("TRANSITION hardware audit has invalid command identity/timestamps")
+                first_transition = self._machine.autonomous_boundary is None
+                if first_transition:
+                    frozen_ref = self._boundary_observation_by_request.get(pending.request_id)
+                    if frozen_ref is None:
+                        raise ValueError("first TRANSITION hardware command has no request-time boundary artifact")
+                    self._validate_boundary_observation_ref(
+                        frozen_ref,
+                        expected_inference_index=pending.requested_command_seq,
+                    )
+                    self._machine.record_transition_hardware_boundary(
+                        request_id=pending.request_id,
+                        observation_timestamp=float(observation_timestamp),
+                        command_timestamp=command.command_timestamp,
+                        hardware_command_id=command_id,
+                    )
+                boundary_needs_seal = pending.attempt_number not in self._autonomous_boundary_by_attempt
+                self._emit(
+                    "transition_hardware_command",
+                    attempt_number=pending.attempt_number,
+                    request_id=pending.request_id,
+                    intervention_id=pending.intervention_id,
+                    requested_command_seq=pending.requested_command_seq,
+                    transition_sequence=sequence,
+                    command_id=command_id,
+                    observation_timestamp=float(observation_timestamp),
+                    command_timestamp=command.command_timestamp,
+                    control_source=ControlSource.TRANSITION,
+                    ever_intervened=self._machine.ever_intervened,
+                    executed_command=command.action,
+                    action_conversion=dict(conversion),
+                    wall_timestamp=self._wall_clock(),
+                )
+                self._last_transition_hardware_sequence = sequence
+                self._last_transition_bridge_command_sequence = bridge_command_sequence
+                self._transition_audit_requests.add(pending.request_id)
+                self._pending_transition_hardware_commands.popleft()
+                if boundary_needs_seal:
+                    boundary = self._machine.autonomous_boundary
+                    if boundary is None:  # pragma: no cover - state-machine invariant
+                        raise RuntimeError("first TRANSITION hardware command did not seal a boundary")
+                    if boundary.hardware_command_id != command_id:
+                        raise RuntimeError("durable TRANSITION boundary does not match its first hardware command")
+                    frozen_ref = self._boundary_observation_by_request.get(boundary.request_id)
+                    first_transition_command = {
+                        "command_id": command_id,
+                        "observation_timestamp": float(observation_timestamp),
+                        "command_timestamp": command.command_timestamp,
+                        "intervention_id": pending.intervention_id,
+                        "transition_sequence": sequence,
+                        "action_conversion": dict(conversion),
+                    }
+                    if frozen_ref is None:  # pragma: no cover - checked above
+                        raise RuntimeError("first TRANSITION command lost its frozen boundary artifact")
+                    self._pending_transition_boundary_seal = (dict(frozen_ref), first_transition_command)
+                    self._seal_autonomous_boundary_if_needed(
+                        frozen_ref,
+                        first_transition_command=first_transition_command,
+                    )
+                    self._pending_transition_boundary_seal = None
+            if required_through is not None and self._last_transition_hardware_sequence != required_through:
+                raise RuntimeError(
+                    "TRANSITION hardware audit has not durably reached the HUMAN commit watermark "
+                    f"{required_through} (persisted {self._last_transition_hardware_sequence})"
+                )
+            return self._last_transition_hardware_sequence
+
+    def seal_transition_audit_hold(
+        self,
+        *,
+        final_transition_sequence: int,
+        hold_ack: Mapping[str, Any],
+    ) -> None:
+        """Persist the terminal barrier for a transition stopped before HUMAN."""
+
+        with self._lock:
+            pending = self._machine.pending_request
+            if pending is None or pending.target_state is not ControlState.HUMAN:
+                raise RuntimeError("TRANSITION hold seal requires a pending HUMAN request")
+            if (
+                isinstance(final_transition_sequence, bool)
+                or not isinstance(final_transition_sequence, int)
+                or final_transition_sequence < 0
+                or final_transition_sequence != self._last_transition_hardware_sequence
+            ):
+                raise ValueError("TRANSITION hold seal does not match the durable audit tail")
+            if not isinstance(hold_ack, Mapping):
+                raise TypeError("TRANSITION hold seal requires the bridge hold_ack payload")
+            expected = {
+                "protocol_version": "tailrl_piper_bridge_v4",
+                "message_type": "hold_ack",
+                "phase": "fault",
+                "request_id": pending.request_id,
+                "attempt_number": pending.attempt_number,
+                "target_state": ControlState.HUMAN.value,
+                "requested_command_seq": pending.requested_command_seq,
+                "intervention_id": pending.intervention_id,
+                "last_transition_sequence": final_transition_sequence,
+                "hardware_fail_closed": True,
+                "ack_semantics": "hardware_fail_closed_returned_without_exception",
+            }
+            if any(hold_ack.get(key) != value for key, value in expected.items()):
+                raise ValueError("TRANSITION hold ACK does not match the pending request/audit watermark")
+            acknowledged_at = hold_ack.get("ack_timestamp")
+            bridge_command_sequence = hold_ack.get("last_bridge_command_sequence")
+            if (
+                isinstance(acknowledged_at, bool)
+                or not isinstance(acknowledged_at, int | float)
+                or not math.isfinite(acknowledged_at)
+                or isinstance(bridge_command_sequence, bool)
+                or not isinstance(bridge_command_sequence, int)
+                or bridge_command_sequence < self._last_transition_bridge_command_sequence
+                or (
+                    pending.request_id in self._transition_audit_requests
+                    and bridge_command_sequence != self._last_transition_bridge_command_sequence
+                )
+            ):
+                raise ValueError("TRANSITION hold ACK timestamp/bridge watermark is invalid")
+            seal_key = (pending.request_id, final_transition_sequence)
+            if seal_key in self._transition_hold_seals:
+                return
+            self._emit(
+                "transition_audit_sealed",
+                attempt_number=pending.attempt_number,
+                request_id=pending.request_id,
+                intervention_id=pending.intervention_id,
+                requested_command_seq=pending.requested_command_seq,
+                final_transition_sequence=final_transition_sequence,
+                terminal_phase="fault",
+                hold_ack=dict(hold_ack),
+                monotonic_timestamp=float(acknowledged_at),
+                wall_timestamp=self._wall_clock(),
+            )
+            self._transition_hold_seals.add(seal_key)
 
     def _validate_tailrl_response(self, tailrl: Mapping[str, Any]) -> tuple[str, int]:
         if not isinstance(tailrl, Mapping):
@@ -1214,7 +1499,7 @@ class TailRLCollectionSession:
         action_conversion: Mapping[str, Any] | None,
         chunk_metadata: Mapping[str, Any] | None,
         observation_ref: Mapping[str, Any],
-    ) -> None:
+    ) -> CommandRecord:
         """Persist the raw proposal and the command actually sent to the robot."""
 
         source = ControlSource(source)
@@ -1258,11 +1543,79 @@ class TailRLCollectionSession:
                     "chunk_index": chunk_index,
                     "generation": generation,
                 }
-            else:
-                if not str(observation_ref.get("kind", "")).startswith("human_control_"):
-                    raise ValueError("HUMAN control_step requires a per-step human_control observation artifact")
+            elif source is ControlSource.HUMAN:
+                identity = self._current_identity
+                if identity is None:
+                    raise RuntimeError("HUMAN control_step requires an active attempt identity")
+                expected_kind = f"human_control_{identity.episode_id}"
+                if observation_ref.get("kind") != expected_kind:
+                    raise ValueError(f"HUMAN control_step observation artifact kind must be {expected_kind!r}")
+                if observation_ref.get("inference_index") != self._machine.next_command_id:
+                    raise ValueError("HUMAN observation artifact index must equal the next control command id")
                 if chunk_metadata is not None:
                     raise ValueError("non-POLICY control_step cannot reference policy chunk metadata")
+            elif source is ControlSource.TRANSITION:
+                identity = self._current_identity
+                pending = self._machine.pending_request
+                if identity is None or pending is None or pending.target_state is not ControlState.HUMAN:
+                    raise RuntimeError("TRANSITION control_step requires a pending HUMAN request")
+                expected_kind = f"transition_control_{identity.episode_id}"
+                if observation_ref.get("kind") != expected_kind:
+                    raise ValueError(f"TRANSITION observation artifact kind must be {expected_kind!r}")
+                next_command_id = self._machine.next_command_id
+                if observation_ref.get("inference_index") != next_command_id:
+                    raise ValueError("TRANSITION observation artifact index must equal the next control command id")
+                if chunk_metadata is not None or raw_prediction is not None:
+                    raise ValueError("TRANSITION control_step cannot carry policy proposal/chunk metadata")
+                if not isinstance(action_conversion, Mapping):
+                    raise ValueError("TRANSITION control_step requires complete conversion/ACK metadata")
+                if (
+                    action_conversion.get("training_eligible") is not False
+                    or action_conversion.get("correction_exclusion_reason") != "transition_control"
+                    or action_conversion.get("request_id") != pending.request_id
+                    or action_conversion.get("attempt_number") != pending.attempt_number
+                    or action_conversion.get("requested_command_seq") != pending.requested_command_seq
+                    or action_conversion.get("intervention_id") != pending.intervention_id
+                    or not isinstance(action_conversion.get("hardware_apply"), Mapping)
+                ):
+                    raise ValueError("TRANSITION conversion does not match its pending request and hardware ACK")
+                transition_sequence = action_conversion.get("transition_sequence")
+                transition_command_id = action_conversion.get("transition_command_id")
+                transition_observation_timestamp = action_conversion.get("observation_timestamp")
+                hardware_apply = action_conversion["hardware_apply"]
+                receipts = hardware_apply.get("driver_ack_receipt_monotonic")
+                if (
+                    isinstance(transition_sequence, bool)
+                    or not isinstance(transition_sequence, int)
+                    or transition_sequence <= 0
+                    or not isinstance(transition_command_id, str)
+                    or not transition_command_id.strip()
+                    or isinstance(transition_observation_timestamp, bool)
+                    or not isinstance(transition_observation_timestamp, int | float)
+                    or not math.isfinite(transition_observation_timestamp)
+                    or float(transition_observation_timestamp) > command_timestamp
+                    or not isinstance(receipts, Mapping)
+                    or not receipts
+                ):
+                    raise ValueError("TRANSITION conversion has invalid command identity/timestamps")
+                receipt_values = tuple(receipts.values())
+                if any(
+                    isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value)
+                    for value in receipt_values
+                ) or not math.isclose(
+                    command_timestamp,
+                    max(float(value) for value in receipt_values),
+                    rel_tol=0.0,
+                    abs_tol=1e-12,
+                ):
+                    raise ValueError("TRANSITION command timestamp is not its driver ACK boundary")
+                boundary = self._machine.autonomous_boundary
+                if pending.attempt_number not in self._autonomous_boundary_by_attempt or boundary is None:
+                    raise ValueError(
+                        "TRANSITION control_step requires the first hardware ACK to seal the boundary first"
+                    )
+            else:
+                raise ValueError(f"unsupported recorded control source {source.value!r}")
             command = self._machine.record_command(
                 observation_timestamp=observation_timestamp,
                 command_timestamp=command_timestamp,
@@ -1301,6 +1654,7 @@ class TailRLCollectionSession:
                         maximum_executed_steps=decision_state.maximum_executed_steps,
                         wall_timestamp=self._wall_clock(),
                     )
+            return command
 
     def end_attempt(
         self,

@@ -50,6 +50,12 @@ def test_request_and_acknowledgement_are_distinct_and_auditable() -> None:
         control_source=_intervention.ControlSource.POLICY,
         executed_action="policy-prefix",
     )
+    machine.record_transition_hardware_boundary(
+        request_id=request.request_id,
+        observation_timestamp=2.02,
+        command_timestamp=2.03,
+        hardware_command_id="transition:1:1:1",
+    )
     hold_command = machine.record_command(
         command_id=8,
         observation_timestamp=2.02,
@@ -76,12 +82,13 @@ def test_request_and_acknowledgement_are_distinct_and_auditable() -> None:
     assert machine.autonomous_boundary == _intervention.AutonomousBoundary(
         attempt_number=1,
         reason=_intervention.AutonomousBoundaryReason.FIRST_HUMAN,
-        timestamp=2.1,
-        command_seq=9,
+        timestamp=2.03,
+        command_seq=7,
         intervention_id=request.intervention_id,
         request_id=request.request_id,
         requested_at=2.0,
         requested_command_seq=7,
+        hardware_command_id="transition:1:1:1",
     )
 
 
@@ -273,6 +280,12 @@ def test_transition_and_reset_commands_never_become_correction_supervision() -> 
     _start(machine)
     request = machine.request_toggle(timestamp=2.0, command_seq=0)
     assert request is not None
+    machine.record_transition_hardware_boundary(
+        request_id=request.request_id,
+        observation_timestamp=2.0,
+        command_timestamp=2.1,
+        hardware_command_id="transition:1:1:1",
+    )
     transition = machine.record_command(
         observation_timestamp=2.0,
         command_timestamp=2.1,
@@ -281,7 +294,7 @@ def test_transition_and_reset_commands_never_become_correction_supervision() -> 
     )
     assert transition.correction_valid is False
     assert transition.correction_exclusion_reason == "transition_control"
-    assert transition.intervention_id is None
+    assert transition.intervention_id == request.intervention_id
     machine.confirm_state_change(request.request_id, effective_at=2.2, effective_command_seq=1)
 
     reset_request = machine.request_state("reset", timestamp=3.0, command_seq=1)

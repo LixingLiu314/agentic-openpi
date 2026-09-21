@@ -99,6 +99,7 @@ class AutonomousBoundary:
     request_id: int | None
     requested_at: float | None
     requested_command_seq: int | None
+    hardware_command_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -497,6 +498,17 @@ class InterventionStateMachine:
             raise ValueError("effective_at cannot precede requested_at")
         if sequence < request.requested_command_seq:
             raise ValueError("effective_command_seq cannot precede requested_command_seq")
+        if request.target_state is ControlState.HUMAN:
+            boundary = self._autonomous_boundary
+            if (
+                boundary is not None
+                and boundary.reason is AutonomousBoundaryReason.FIRST_HUMAN
+                and boundary.request_id == request.request_id
+            ):
+                if boundary.intervention_id != request.intervention_id:
+                    raise RuntimeError("HUMAN confirmation does not match the sealed TRANSITION boundary")
+                if when < boundary.timestamp or sequence < boundary.command_seq:
+                    raise ValueError("HUMAN confirmation cannot precede the first applied TRANSITION command")
 
         target = request.target_state
         source = request.from_state
@@ -692,11 +704,22 @@ class InterventionStateMachine:
                 policy_raw_action = queued_policy_action.action
 
         conversion = dict(action_conversion) if action_conversion is not None else None
-        self._next_command_id = actual_command_id + 1
 
-        intervention_id = (
-            self._active_intervention_id if source in (ControlSource.HUMAN, ControlSource.TRANSITION) else None
-        )
+        intervention_id = self._active_intervention_id if source is ControlSource.HUMAN else None
+        if source is ControlSource.TRANSITION:
+            request = self._pending_request
+            if request is None:  # pragma: no cover - enforced by source/state validation
+                raise RuntimeError("TRANSITION command has no pending request")
+            if request.target_state is ControlState.HUMAN:
+                if command_time < request.requested_at or actual_command_id < request.requested_command_seq:
+                    raise ValueError("TRANSITION command cannot precede its HUMAN request boundary")
+                intervention_id = request.intervention_id
+                if intervention_id is None:  # pragma: no cover - request construction invariant
+                    raise RuntimeError("pending HUMAN transition has no intervention_id")
+                if self._autonomous_boundary is None:
+                    raise RuntimeError("a TRANSITION sample cannot precede the first proven hardware transition ACK")
+            else:
+                intervention_id = self._active_intervention_id
         if source is ControlSource.HUMAN:
             correction_valid, exclusion_reason = self._active_correction_quality()
         elif source is ControlSource.TRANSITION:
@@ -723,8 +746,51 @@ class InterventionStateMachine:
             correction_valid=correction_valid,
             correction_exclusion_reason=exclusion_reason,
         )
+        self._next_command_id = actual_command_id + 1
         self._commands.append(record)
         return record
+
+    def record_transition_hardware_boundary(
+        self,
+        *,
+        request_id: int,
+        observation_timestamp: float,
+        command_timestamp: float,
+        hardware_command_id: str,
+    ) -> AutonomousBoundary:
+        """Latch the first proven POLICY-to-HUMAN hardware write."""
+
+        request = self._pending_request
+        if request is None or request.target_state is not ControlState.HUMAN:
+            raise RuntimeError("TRANSITION hardware command requires a pending HUMAN request")
+        if isinstance(request_id, bool) or request_id != request.request_id:
+            raise ValueError("TRANSITION hardware command request_id does not match the pending request")
+        observation_time = self._timestamp(observation_timestamp)
+        command_time = self._timestamp(command_timestamp)
+        if observation_time < request.requested_at or command_time < observation_time:
+            raise ValueError("TRANSITION hardware command predates its request/observation boundary")
+        if not isinstance(hardware_command_id, str) or not hardware_command_id.strip():
+            raise ValueError("TRANSITION hardware command_id must be non-empty")
+        if self._autonomous_boundary is not None:
+            return self._autonomous_boundary
+        intervention_id = request.intervention_id
+        if intervention_id is None:  # pragma: no cover - request construction invariant
+            raise RuntimeError("pending HUMAN transition has no intervention_id")
+        self._ever_intervened = True
+        boundary = AutonomousBoundary(
+            attempt_number=self._attempt_number,
+            reason=AutonomousBoundaryReason.FIRST_HUMAN,
+            timestamp=command_time,
+            command_seq=request.requested_command_seq,
+            intervention_id=intervention_id,
+            request_id=request.request_id,
+            requested_at=request.requested_at,
+            requested_command_seq=request.requested_command_seq,
+            hardware_command_id=hardware_command_id.strip(),
+        )
+        self._autonomous_boundary = boundary
+        self._autonomous_boundaries.append(boundary)
+        return boundary
 
     def mark_correction(
         self,
@@ -909,7 +975,7 @@ class InterventionStateMachine:
                 raise ValueError(f"actual source during transition must be {previous_source.value} or transition")
             return
         expected = ControlSource(self._state.value)
-        if source not in (expected, ControlSource.TRANSITION):
+        if source is not expected:
             raise ValueError(f"actual source {source.value} is inconsistent with state {self._state.value}")
 
     def _timestamp(self, value: float | None) -> float:

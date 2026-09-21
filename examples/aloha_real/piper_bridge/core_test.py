@@ -109,6 +109,7 @@ def request_payload(message_type, request_id=7, target_state="human", active_sid
         "attempt_number": 1,
         "target_state": target_state,
         "requested_command_seq": 42,
+        "intervention_id": "intervention-1-1" if target_state == "human" else None,
         "active_sides": list(active_sides),
     }
 
@@ -251,6 +252,54 @@ def test_prepare_freezes_last_applied_policy_target_not_new_unapplied_target() -
     assert frozen.servo_intent is not None
     assert frozen.servo_intent.source == "hold"
     assert frozen.servo_intent.action == applied_action
+
+
+def test_transition_commands_are_emitted_only_after_applied_hold_and_alignment() -> None:
+    core, clock, rig = make_core()
+    policy_action = (0.0,) * 14
+    set_policy(core, clock, policy_action)
+    rig.publish(core, clock)
+    tick_and_confirm(core, clock, rig)
+
+    core.handle_client_message(request_payload("prepare"))
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    hold = tick_and_confirm(core, clock, rig)
+    hold_message = next(
+        message for message in hold.outbound_messages if message["message_type"] == "transition_command"
+    )
+    assert hold_message["request_id"] == 7
+    assert hold_message["attempt_number"] == 1
+    assert hold_message["requested_command_seq"] == 42
+    assert hold_message["target_state"] == "human"
+    assert hold_message["intervention_id"] == "intervention-1-1"
+    assert hold_message["phase"] == PHASE_STANDBY
+    assert hold_message["intent_source"] == "hold"
+    assert hold_message["control_source"] == "transition"
+    assert hold_message["ever_intervened"] is True
+    assert hold_message["training_eligible"] is False
+    assert hold_message["correction_exclusion_reason"] == "transition_control"
+    assert hold_message["action"] == list(policy_action)
+    assert hold_message["observation_timestamp"] <= hold_message["hardware_command_timestamp"]
+    assert hold_message["hardware_command_timestamp"] == clock()
+    assert hold_message["hardware_apply"]["source"] == "hold"
+    assert hold_message["sequence"] == 1
+    assert hold_message["command_id"] == "transition:1:7:1"
+
+    run_until_phase(core, clock, rig, PHASE_WAITING_TEACH)
+    rig.enter_teach()
+    run_until_phase(core, clock, rig, PHASE_WAITING_OPERATOR_CONFIRMATION)
+    core.handle_client_message(request_payload("operator_confirm"))
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    alignment = tick_and_confirm(core, clock, rig, follow_servo=True)
+    alignment_message = next(
+        message for message in alignment.outbound_messages if message["message_type"] == "transition_command"
+    )
+    assert alignment_message["phase"] == PHASE_ALIGNING
+    assert alignment_message["intent_source"] == "alignment"
+    assert alignment_message["sequence"] > hold_message["sequence"]
+    assert alignment_message["hardware_apply"]["source"] == "alignment"
 
 
 def reach_ready(core, clock, rig, policy_action=None):

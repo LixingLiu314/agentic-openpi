@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from openpi.training.tailrl import corrections
 from openpi.training.tailrl import dataset
 from openpi.training.tailrl import flow_sde
 from openpi.training.tailrl import flow_sde_codec
@@ -248,7 +249,7 @@ def _collection_records_with_pending_human(
     human = {
         "record_type": "control_step",
         **identity,
-        "command_id": "human-command",
+        "command_id": 2,
         "source": "human",
         "observation_timestamp": 1.25,
         "command_timestamp": 1.3,
@@ -275,6 +276,342 @@ def _collection_records_with_pending_human(
         "command_seq": 2,
         "intervention_id": "intervention-0",
     }
+    return records
+
+
+def _transition_hardware_apply(*, source: str, sequence: int, command_timestamp: float) -> dict[str, object]:
+    return {
+        "source": source,
+        "bridge_command_sequence": sequence,
+        "driver_boot_ids": {"left": "a" * 32, "right": "b" * 32},
+        "driver_ack_receipt_monotonic": {
+            "left": command_timestamp - 0.001,
+            "right": command_timestamp,
+        },
+        "active_master_sides": [],
+        "master_jointctrl_returned": False,
+        "ack_semantics": (
+            "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+        ),
+    }
+
+
+def _transition_conversion(
+    *,
+    sequence: int,
+    observation_timestamp: float,
+    command_timestamp: float,
+    phase: str = "standby",
+    intent_source: str = "hold",
+) -> dict[str, object]:
+    return {
+        "name": "piper_transition_hold_alignment",
+        "layout": "left_joints_6_gripper_m_right_joints_6_gripper_m",
+        "joint_units": "rad",
+        "gripper_units": "m",
+        "transition_sequence": sequence,
+        "transition_command_id": f"transition:1:1:{sequence}",
+        "observation_timestamp": observation_timestamp,
+        "phase": phase,
+        "intent_source": intent_source,
+        "request_id": 1,
+        "attempt_number": 1,
+        "requested_command_seq": 5,
+        "intervention_id": "intervention-0",
+        "servo_rate_hz": 100.0,
+        "active_sides": ["left", "right"],
+        "training_eligible": False,
+        "correction_exclusion_reason": "transition_control",
+        "hardware_apply": _transition_hardware_apply(
+            source=intent_source,
+            sequence=sequence,
+            command_timestamp=command_timestamp,
+        ),
+    }
+
+
+def _collection_records_with_v4_transition(
+    episode: schema.RolloutEpisode,
+    member: int,
+    *,
+    include_human: bool = True,
+    transition_samples: int = 2,
+    terminal_seal: bool = False,
+) -> list[dict[str, object]]:
+    if terminal_seal and include_human:
+        raise ValueError("a terminal TRANSITION seal cannot include committed HUMAN commands")
+    records = _collection_records(episode, member)
+    identity = _identity(episode, member)
+    boundary_ref = _fake_observation_ref(
+        kind=f"autonomous_boundary_{episode.episode_id}",
+        inference_index=5,
+        key=f"{episode.episode_id}/autonomous-boundary-observation",
+    )
+    request = {
+        "request_id": 1,
+        "attempt_number": 1,
+        "from_state": "policy",
+        "target_state": "human",
+        "intervention_id": "intervention-0",
+        "requested_at": 1.2,
+        "requested_command_seq": 5,
+        "reason": "operator_toggle",
+        "generation_token": 1,
+    }
+    action = [0.01 * index for index in range(14)]
+    transition_records: list[dict[str, object]] = [
+        {
+            "record_type": "control_requested",
+            **identity,
+            "request": request,
+            "broker_generation": 1,
+            "autonomous_boundary_observation_ref": boundary_ref,
+            "monotonic_timestamp": 1.2,
+        }
+    ]
+    audits: list[dict[str, object]] = []
+    conversions: list[dict[str, object]] = []
+    for sequence in range(1, 3):
+        observation_timestamp = 1.20 + 0.02 * sequence
+        command_timestamp = observation_timestamp + 0.01
+        conversion = _transition_conversion(
+            sequence=sequence,
+            observation_timestamp=observation_timestamp,
+            command_timestamp=command_timestamp,
+            phase="standby" if sequence == 1 else "aligning",
+            intent_source="hold" if sequence == 1 else "alignment",
+        )
+        conversions.append(conversion)
+        audits.append(
+            {
+                "record_type": "transition_hardware_command",
+                **identity,
+                "attempt_number": 1,
+                "request_id": 1,
+                "intervention_id": "intervention-0",
+                "requested_command_seq": 5,
+                "transition_sequence": sequence,
+                "command_id": f"transition:1:1:{sequence}",
+                "observation_timestamp": observation_timestamp,
+                "command_timestamp": command_timestamp,
+                "control_source": "transition",
+                "ever_intervened": True,
+                "executed_command": action,
+                "action_conversion": conversion,
+            }
+        )
+    boundary = {
+        "attempt_number": 1,
+        "reason": "first_human",
+        "timestamp": 1.23,
+        "command_seq": 5,
+        "intervention_id": "intervention-0",
+        "request_id": 1,
+        "requested_at": 1.2,
+        "requested_command_seq": 5,
+        "hardware_command_id": "transition:1:1:1",
+    }
+    transition_records.extend(
+        [
+            audits[0],
+            {
+                "record_type": "autonomous_boundary_sealed",
+                **identity,
+                "scoring_version": episode.score.scoring_version,
+                "attempt_number": 1,
+                "boundary": boundary,
+                "autonomous_boundary_observation_ref": boundary_ref,
+                "first_transition_command": {
+                    "command_id": "transition:1:1:1",
+                    "observation_timestamp": 1.22,
+                    "command_timestamp": 1.23,
+                    "intervention_id": "intervention-0",
+                    "transition_sequence": 1,
+                    "action_conversion": conversions[0],
+                },
+            },
+        ]
+    )
+    for index in range(transition_samples):
+        command_id = 5 + index
+        conversion = {**conversions[index], "capture_timing": {"snapshot_monotonic_seconds": 1.215 + 0.02 * index}}
+        transition_records.extend(
+            [
+                *([audits[index]] if index > 0 else []),
+                {
+                    "record_type": "control_step",
+                    **identity,
+                    "command_id": command_id,
+                    "source": "transition",
+                    "observation_timestamp": 1.215 + 0.02 * index,
+                    "command_timestamp": 1.23 + 0.02 * index,
+                    "raw_prediction": None,
+                    "executed_command": action,
+                    "action_conversion": conversion,
+                    "chunk_metadata": None,
+                    "observation_ref": _fake_observation_ref(
+                        kind=f"transition_control_{episode.episode_id}",
+                        inference_index=command_id,
+                        key=f"{episode.episode_id}/transition-observation-{command_id}",
+                    ),
+                    "intervention_id": "intervention-0",
+                    "ever_intervened": True,
+                    "correction_valid": False,
+                    "correction_exclusion_reason": "transition_control",
+                },
+            ]
+        )
+    # Even if no 30 Hz sample was captured, both 100 Hz hardware writes are durable.
+    if transition_samples < 2:
+        transition_records.append(audits[1])
+    if terminal_seal:
+        hold_ack = {
+            "protocol_version": "tailrl_piper_bridge_v4",
+            "message_type": "hold_ack",
+            "phase": "fault",
+            "fault": "client hold: operator ended attempt during TRANSITION",
+            "reason": "operator ended attempt during TRANSITION",
+            "ack_timestamp": 1.27,
+            "last_transition_sequence": 2,
+            "last_bridge_command_sequence": 2,
+            "hardware_fail_closed": True,
+            "ack_semantics": "hardware_fail_closed_returned_without_exception",
+            "active_sides": ["left", "right"],
+            "request_id": 1,
+            "attempt_number": 1,
+            "target_state": "human",
+            "requested_command_seq": 5,
+            "intervention_id": "intervention-0",
+        }
+        transition_records.append(
+            {
+                "record_type": "transition_audit_sealed",
+                **identity,
+                "attempt_number": 1,
+                "request_id": 1,
+                "intervention_id": "intervention-0",
+                "requested_command_seq": 5,
+                "final_transition_sequence": 2,
+                "terminal_phase": "fault",
+                "hold_ack": hold_ack,
+                "monotonic_timestamp": 1.27,
+            }
+        )
+    else:
+        transition_records.append(
+            {
+                "record_type": "control_effective",
+                **identity,
+                "change": {
+                    **request,
+                    "effective_at": 1.27,
+                    "effective_command_seq": 5 + transition_samples,
+                },
+                "transition_watermark": 2,
+                "monotonic_timestamp": 1.27,
+            }
+        )
+    if include_human:
+        human_command_id = 5 + transition_samples
+        transition_records.append(
+            {
+                "record_type": "control_step",
+                **identity,
+                "command_id": human_command_id,
+                "source": "human",
+                "observation_timestamp": 1.28,
+                "command_timestamp": 1.29,
+                "raw_prediction": None,
+                "executed_command": action,
+                "action_conversion": {},
+                "chunk_metadata": None,
+                "observation_ref": _fake_observation_ref(
+                    kind=f"human_control_{episode.episode_id}",
+                    inference_index=human_command_id,
+                    key=f"{episode.episode_id}/human-observation",
+                ),
+                "intervention_id": "intervention-0",
+                "ever_intervened": True,
+                "correction_valid": None,
+                "correction_exclusion_reason": None,
+            }
+        )
+    ended_index = next(index for index, record in enumerate(records) if record["record_type"] == "attempt_ended")
+    records[ended_index:ended_index] = transition_records
+    ended = records[ended_index + len(transition_records)]
+    ended["autonomous_boundary"] = boundary
+    ended["autonomous_boundary_observation_ref"] = boundary_ref
+    ended["assisted_success"] = include_human
+    annotation = next(record for record in records if record["record_type"] == "terminal_annotation")
+    annotation["annotation"]["autonomous_boundary_timestamp"] = 1.23
+    annotation["annotation"]["autonomous_boundary_observation_ref"] = boundary_ref
+    annotation["autonomous_boundary_observation_ref"] = boundary_ref
+    return records
+
+
+def _collection_records_with_zero_write_transition_seal(
+    episode: schema.RolloutEpisode,
+    member: int,
+) -> list[dict[str, object]]:
+    records = _collection_records(episode, member)
+    identity = _identity(episode, member)
+    request_ref = _fake_observation_ref(
+        kind=f"autonomous_boundary_{episode.episode_id}",
+        inference_index=2,
+        key=f"{episode.episode_id}/autonomous-boundary-observation",
+    )
+    request = {
+        "request_id": 1,
+        "attempt_number": 1,
+        "from_state": "policy",
+        "target_state": "human",
+        "intervention_id": "intervention-never-applied",
+        "requested_at": 1.2,
+        "requested_command_seq": 2,
+        "reason": "operator_toggle",
+        "generation_token": 1,
+    }
+    hold_ack = {
+        "protocol_version": "tailrl_piper_bridge_v4",
+        "message_type": "hold_ack",
+        "phase": "fault",
+        "fault": "client hold: immediate operator end",
+        "reason": "immediate operator end",
+        "ack_timestamp": 1.21,
+        "last_transition_sequence": 0,
+        "last_bridge_command_sequence": 2,
+        "hardware_fail_closed": True,
+        "ack_semantics": "hardware_fail_closed_returned_without_exception",
+        "active_sides": ["left", "right"],
+        "request_id": 1,
+        "attempt_number": 1,
+        "target_state": "human",
+        "requested_command_seq": 2,
+        "intervention_id": "intervention-never-applied",
+    }
+    inserted = [
+        {
+            "record_type": "control_requested",
+            **identity,
+            "request": request,
+            "autonomous_boundary_observation_ref": request_ref,
+            "monotonic_timestamp": 1.2,
+        },
+        {
+            "record_type": "transition_audit_sealed",
+            **identity,
+            "attempt_number": 1,
+            "request_id": 1,
+            "intervention_id": "intervention-never-applied",
+            "requested_command_seq": 2,
+            "final_transition_sequence": 0,
+            "terminal_phase": "fault",
+            "hold_ack": hold_ack,
+            "monotonic_timestamp": 1.21,
+        },
+    ]
+    ended_index = next(index for index, record in enumerate(records) if record["record_type"] == "attempt_ended")
+    records[ended_index:ended_index] = inserted
     return records
 
 
@@ -831,52 +1168,8 @@ def test_collection_preserves_and_loads_human_correction_observation_reference(
     tmp_path: Path, complete_round: tuple[schema.RolloutEpisode, ...]
 ) -> None:
     base = complete_round[0]
-    records = _collection_records(base, 0)
+    records = _collection_records_with_v4_transition(base, 0)
     identity = _identity(base, 0)
-    human_ref = _fake_observation_ref(
-        kind=f"human_control_{base.episode_id}",
-        inference_index=2,
-        key=f"{base.episode_id}/human-observation",
-    )
-    human = {
-        "record_type": "control_step",
-        **identity,
-        "command_id": "human-command",
-        "source": "human",
-        "observation_timestamp": 1.25,
-        "command_timestamp": 1.3,
-        "raw_prediction": None,
-        "executed_command": [0.7, -0.2],
-        "action_conversion": {},
-        "chunk_metadata": None,
-        "observation_ref": human_ref,
-        "intervention_id": "intervention-0",
-        "ever_intervened": True,
-        "correction_valid": None,
-        "correction_exclusion_reason": None,
-    }
-    transition_ref = _fake_observation_ref(
-        kind=f"transition_control_{base.episode_id}",
-        inference_index=3,
-        key=f"{base.episode_id}/transition-observation",
-    )
-    transition = {
-        "record_type": "control_step",
-        **identity,
-        "command_id": "transition-command",
-        "source": "transition",
-        "observation_timestamp": 1.35,
-        "command_timestamp": 1.4,
-        "raw_prediction": None,
-        "executed_command": [0.6, -0.1],
-        "action_conversion": {},
-        "chunk_metadata": None,
-        "observation_ref": transition_ref,
-        "intervention_id": "intervention-0",
-        "ever_intervened": True,
-        "correction_valid": False,
-        "correction_exclusion_reason": None,
-    }
     review = {
         "record_type": "correction_reviewed",
         **identity,
@@ -887,15 +1180,11 @@ def test_collection_preserves_and_loads_human_correction_observation_reference(
         },
     }
     ended_index = next(index for index, record in enumerate(records) if record["record_type"] == "attempt_ended")
-    records[ended_index:ended_index] = [human, transition, review]
-    ended = next(record for record in records if record["record_type"] == "attempt_ended")
-    ended["autonomous_boundary"] = {
-        "reason": "first_human",
-        "timestamp": 1.2,
-        "command_seq": 2,
-        "intervention_id": "intervention-0",
-    }
-    ended["assisted_success"] = True
+    records.insert(ended_index, review)
+    human = next(
+        record for record in records if record.get("record_type") == "control_step" and record.get("source") == "human"
+    )
+    human_ref = human["observation_ref"]
     annotation = next(record for record in records if record["record_type"] == "terminal_annotation")
     annotation["annotation"]["reward"] = 0.4
     path = tmp_path / "human.jsonl"
@@ -919,8 +1208,8 @@ def test_collection_preserves_and_loads_human_correction_observation_reference(
     )
 
     episode = episodes[0]
-    human_step = episode.steps[-2]
-    transition_step = episode.steps[-1]
+    human_step = episode.steps[-1]
+    transition_step = episode.steps[-2]
     assert human_step.control_source is schema.ControlSource.HUMAN
     assert human_step.observation == {"observation_ref": human_ref}
     assert human_step.correction_valid is True
@@ -1030,7 +1319,7 @@ def test_collection_correction_review_replacement_is_append_only_and_last_wins(
     assert human_step.correction_exclusion_reason == final_reason
 
 
-def test_human_observation_reference_must_match_control_step_index(
+def test_human_observation_reference_must_match_raw_command_id(
     tmp_path: Path,
     complete_round: tuple[schema.RolloutEpisode, ...],
 ) -> None:
@@ -1042,7 +1331,161 @@ def test_human_observation_reference_must_match_control_step_index(
     path = tmp_path / "human-index.jsonl"
     _write_direct_collection(path, records, complete_round[0])
 
-    with pytest.raises(ValueError, match="inference_index 7 does not match control step index 2"):
+    with pytest.raises(ValueError, match="inference_index 7 does not match command_id 2"):
+        dataset.load_collection_episodes(path)
+
+
+def test_v4_transition_only_episode_is_auditable_but_excluded_from_training_sources(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    records = _collection_records_with_v4_transition(base, 0, include_human=False)
+    path = tmp_path / "transition-only.jsonl"
+    _write_direct_collection(path, records, base)
+
+    episode = dataset.load_collection_episodes(path)[0]
+
+    assert [step.control_source for step in episode.steps] == [
+        schema.ControlSource.POLICY,
+        schema.ControlSource.POLICY,
+        schema.ControlSource.TRANSITION,
+        schema.ControlSource.TRANSITION,
+    ]
+    assert episode.autonomous_boundary.command_step_index == 2
+    assert episode.steps[2].command_id == "5"
+    assert episode.steps[2].correction_valid is False
+    assert episode.steps[2].correction_exclusion_reason == "transition_control"
+    trajectory = dataset.assemble_on_policy_trajectory(episode)
+    replay = trajectory.transition_payload
+    assert isinstance(replay, dataset.TrajectoryReplayPayload)
+    assert [step.command_id for step in replay.decisions[0].policy_steps] == [
+        base.steps[0].command_id,
+        base.steps[1].command_id,
+    ]
+    correction_corpus = corrections.extract_correction_segments((episode,))
+    assert correction_corpus.segments == ()
+    assert correction_corpus.audit.excluded_steps == {"source_policy": 2, "source_transition": 2}
+
+
+def test_v4_immediate_end_with_hardware_audits_and_no_30hz_step_is_trainable(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    records = _collection_records_with_v4_transition(
+        base,
+        0,
+        include_human=False,
+        transition_samples=0,
+        terminal_seal=True,
+    )
+    path = tmp_path / "transition-immediate-end.jsonl"
+    _write_direct_collection(path, records, base)
+
+    episode = dataset.load_collection_episodes(path)[0]
+
+    assert [step.control_source for step in episode.steps] == [
+        schema.ControlSource.POLICY,
+        schema.ControlSource.POLICY,
+    ]
+    assert episode.autonomous_boundary.reason is schema.TerminationReason.FIRST_INTERVENTION
+    assert episode.autonomous_boundary.command_step_index is None
+    assert episode.metadata["autonomous_boundary_hardware_command_id"] == "transition:1:1:1"
+    trajectory = dataset.assemble_on_policy_trajectory(episode)
+    assert len(trajectory.transition_payload.decisions[0].policy_steps) == 2
+
+
+def test_v4_zero_write_terminal_seal_is_not_an_intervention(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    base = complete_round[0]
+    records = _collection_records_with_zero_write_transition_seal(base, 0)
+    path = tmp_path / "transition-zero-write.jsonl"
+    _write_direct_collection(path, records, base)
+
+    episode = dataset.load_collection_episodes(path)[0]
+
+    assert episode.autonomous_boundary.reason is schema.TerminationReason.TIMEOUT
+    assert all(step.ever_intervened is False for step in episode.steps)
+    assert episode.autonomous_boundary.intervention_id is None
+    assert dataset.assemble_on_policy_trajectory(episode).trajectory_id == base.episode_id
+
+
+def test_v4_uncommitted_transition_audit_requires_terminal_seal(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+) -> None:
+    records = _collection_records_with_v4_transition(
+        complete_round[0],
+        0,
+        include_human=False,
+        transition_samples=0,
+        terminal_seal=True,
+    )
+    records = [record for record in records if record["record_type"] != "transition_audit_sealed"]
+    path = tmp_path / "transition-tail-unsealed.jsonl"
+    _write_direct_collection(path, records, complete_round[0])
+
+    with pytest.raises(ValueError, match="neither a HUMAN commit watermark nor a terminal"):
+        dataset.load_collection_episodes(path)
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("missing_sequence", "globally contiguous"),
+        ("watermark", "watermark does not match"),
+        ("training_eligible", "identity/training fields disagree"),
+        ("ack_timestamp", "latest driver ACK"),
+        ("first_transition", "first_transition_command"),
+        ("boundary_hardware_id", "boundary disagrees with the first TRANSITION audit"),
+        ("observation_kind", "observation artifact kind"),
+        ("observation_index", "does not match command_id 5"),
+        ("sample_hardware_id", "does not reference a durable"),
+    ],
+)
+def test_v4_transition_contract_fails_closed(
+    tmp_path: Path,
+    complete_round: tuple[schema.RolloutEpisode, ...],
+    case: str,
+    match: str,
+) -> None:
+    records = _collection_records_with_v4_transition(complete_round[0], 0)
+    audits = [record for record in records if record["record_type"] == "transition_hardware_command"]
+    transition_steps = [
+        record for record in records if record["record_type"] == "control_step" and record["source"] == "transition"
+    ]
+    if case == "missing_sequence":
+        audits[1]["transition_sequence"] = 3
+    elif case == "watermark":
+        effective = next(record for record in records if record["record_type"] == "control_effective")
+        effective["transition_watermark"] = 1
+    elif case == "training_eligible":
+        audits[0]["action_conversion"]["training_eligible"] = True
+    elif case == "ack_timestamp":
+        audits[0]["command_timestamp"] = 1.24
+    elif case == "first_transition":
+        sealed = next(record for record in records if record["record_type"] == "autonomous_boundary_sealed")
+        sealed["first_transition_command"]["command_id"] = "transition:1:1:999"
+    elif case == "boundary_hardware_id":
+        for record in records:
+            boundary = record.get("boundary", record.get("autonomous_boundary"))
+            if isinstance(boundary, dict):
+                boundary["hardware_command_id"] = "transition:1:1:999"
+    elif case == "observation_kind":
+        transition_steps[0]["observation_ref"]["kind"] = f"human_control_{complete_round[0].episode_id}"
+    elif case == "observation_index":
+        transition_steps[0]["observation_ref"]["inference_index"] = 99
+    elif case == "sample_hardware_id":
+        transition_steps[0]["action_conversion"]["transition_command_id"] = "transition:1:1:999"
+    else:  # pragma: no cover - parameter list invariant
+        raise AssertionError(case)
+    path = tmp_path / f"bad-transition-{case}.jsonl"
+    _write_direct_collection(path, records, complete_round[0])
+
+    with pytest.raises(ValueError, match=match):
         dataset.load_collection_episodes(path)
 
 

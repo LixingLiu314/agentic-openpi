@@ -152,23 +152,25 @@ class BridgeService:
     def step(self) -> None:
         if not self._started or self._closed:
             raise BridgeServiceError("bridge service is not running")
-        now = self._clock()
+        loop_started_at = self._clock()
         if not self._client.connected:
-            self._fail_closed("openpi client disconnected", now)
+            self._fail_closed("openpi client disconnected", loop_started_at)
             raise BridgeServiceError("openpi client disconnected")
 
         pending_replies = []
         try:
             snapshot = self._hardware.refresh()
             self._ingest_snapshot(snapshot)
-            # ``refresh`` timestamps newly received CAN/ROS samples using the
-            # same monotonic clock.  Take the cycle timestamp afterwards so a
-            # fresh sample can never appear to come from the future.
+            # Hardware refresh stamps newly received feedback.  Re-sample the
+            # clock afterwards so the core can never compare that feedback to
+            # an earlier cycle timestamp and misclassify it as being from the
+            # future.  Keep the pre-refresh timestamp only for loop-rate
+            # accounting.
             now = self._clock()
 
             pending_replies.extend(self._core.handle_client_message(payload, now) for payload in self._client.receive())
 
-            self._check_loop_rate(now)
+            self._check_loop_rate(loop_started_at)
             result = self._core.tick(now)
             if result.standby_sides:
                 self._hardware.standby(result.standby_sides)
@@ -181,6 +183,9 @@ class BridgeService:
             if result.servo_intent is not None:
                 if result.servo_intent.fail_closed:
                     self._hardware.fail_closed(self._core.fault or "bridge core fail-closed")
+                    confirm_fail_closed = getattr(self._core, "confirm_fail_closed", None)
+                    if callable(confirm_fail_closed):
+                        pending_replies.extend(confirm_fail_closed(self._clock()))
                 else:
                     self._hardware.apply(result.servo_intent)
                     apply_messages = self._core.confirm_hardware_apply(
@@ -197,7 +202,7 @@ class BridgeService:
             if pending_replies:
                 self._client.send(pending_replies)
         except Exception as exc:
-            self._fail_closed(f"bridge cycle failed: {exc}", now)
+            self._fail_closed(f"bridge cycle failed: {exc}", self._clock())
             if isinstance(exc, BridgeServiceError):
                 raise
             raise BridgeServiceError("bridge cycle failed") from exc
