@@ -105,12 +105,16 @@ def test_first_human_boundary_can_be_scored_while_physical_episode_continues(tmp
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
-    boundary_ref = LosslessObservationStore(tmp_path / "boundary-observations").write(
-        {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
-        kind="autonomous_boundary_round-1/episode-0000",
-        inference_index=0,
-        identity=session.current_identity.log_context(),
-    ).to_dict()
+    boundary_ref = (
+        LosslessObservationStore(tmp_path / "boundary-observations")
+        .write(
+            {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
+            kind="autonomous_boundary_round-1/episode-0000",
+            inference_index=0,
+            identity=session.current_identity.log_context(),
+        )
+        .to_dict()
+    )
     session.poll_controller(boundary_observation_provider=lambda: boundary_ref)
     status = _tailrl_session_status(session)
     intervention_id = status["intervention_id"]
@@ -162,6 +166,46 @@ def test_first_human_boundary_can_be_scored_while_physical_episode_continues(tmp
     end_record = next(record for record in records if record["record_type"] == "attempt_ended")
     assert end_record["assisted_success"] is True
     assert end_record["autonomous_success"] is False
+
+
+def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_path):
+    session = _active_session(tmp_path)
+    controller = session.controller
+    assert isinstance(controller, MockControllerAdapter)
+    events = []
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = session
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._broker = None
+    runner._on_event = lambda kind, payload: events.append((kind, payload))
+    runner._capture_autonomous_boundary_observation = (
+        lambda: LosslessObservationStore(tmp_path / "transition-boundary")
+        .write(
+            {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
+            kind="autonomous_boundary_round-1/episode-0000",
+            inference_index=0,
+            identity=session.current_identity.log_context(),
+        )
+        .to_dict()
+    )
+
+    runner.request_tailrl_takeover()
+
+    assert runner._tailrl_transition_hold_evt.is_set()
+    assert session.snapshot().state.value == "transition"
+    assert session.state_machine.next_command_id == 0
+
+    controller.acknowledge_next(
+        effective_at=2.0,
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+    assert runner._poll_tailrl_controller()
+    assert not runner._tailrl_transition_hold_evt.is_set()
+    assert session.snapshot().state.value == "human"
+    assert any(kind == "tailrl_status" for kind, _ in events)
+    session.close()
 
 
 def _valid_flow_trace(decision_id: str) -> dict:
@@ -274,9 +318,7 @@ def test_collection_rejects_ordinary_server_metadata() -> None:
     with pytest.raises(TailRLCollectionProtocolError, match="ordinary ODE"):
         _validate_tailrl_server_metadata({})
     with pytest.raises(TailRLCollectionProtocolError, match="policy_version"):
-        _validate_tailrl_server_metadata(
-            {"tailrl_enabled": True, "tailrl_backend": "flow_sde", "policy_version": ""}
-        )
+        _validate_tailrl_server_metadata({"tailrl_enabled": True, "tailrl_backend": "flow_sde", "policy_version": ""})
     metadata = {
         "tailrl_enabled": True,
         "tailrl_backend": "flow_sde",
@@ -292,9 +334,7 @@ def test_collection_rejects_ordinary_server_metadata() -> None:
     dynamic = {**metadata, "tailrl_max_executed_action_horizon": 7}
     assert _validate_tailrl_server_metadata(dynamic)["tailrl_max_executed_action_horizon"] == 7
     with pytest.raises(TailRLCollectionProtocolError, match=r"in \[1, 25\]"):
-        _validate_tailrl_server_metadata(
-            {**metadata, "tailrl_max_executed_action_horizon": 26}
-        )
+        _validate_tailrl_server_metadata({**metadata, "tailrl_max_executed_action_horizon": 26})
 
 
 def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path) -> None:
@@ -330,9 +370,7 @@ def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path)
     opened = next(record for record in records if record["record_type"] == "collection_opened")
     decisions = [record for record in records if record["record_type"] == "policy_decision"]
     steps = [record for record in records if record["record_type"] == "control_step"]
-    cancellation = next(
-        record for record in records if record["record_type"] == "policy_decision_cancelled"
-    )
+    cancellation = next(record for record in records if record["record_type"] == "policy_decision_cancelled")
     assert len(decisions) == 1
     assert opened["tailrl_protocol"]["sampler_version"] == "sampler-v1"
     assert "flow_sde_trace" in decisions[0]["tailrl"]
@@ -414,9 +452,7 @@ def test_boundary_capture_uses_fresh_control_boundary_observation_and_stays_froz
         def build_obs(self, raw_obs, runtime):
             del runtime
             return {
-                "images": {
-                    "cam_high": np.transpose(raw_obs["images"]["cam_high"], (2, 0, 1)).copy()
-                },
+                "images": {"cam_high": np.transpose(raw_obs["images"]["cam_high"], (2, 0, 1)).copy()},
                 "state": raw_obs["qpos"].copy(),
                 "prompt": "frozen boundary",
             }
@@ -453,9 +489,7 @@ def test_boundary_capture_uses_fresh_control_boundary_observation_and_stays_froz
         effective_at=1.2,
         effective_command_seq=session.state_machine.next_command_id,
     )
-    session.poll_controller(
-        boundary_observation_provider=runner._capture_autonomous_boundary_observation
-    )
+    session.poll_controller(boundary_observation_provider=runner._capture_autonomous_boundary_observation)
     frozen_ref = session.snapshot().autonomous_boundary_observation_ref
     assert frozen_ref is not None
     decoded = LosslessObservationStore.load_verified(

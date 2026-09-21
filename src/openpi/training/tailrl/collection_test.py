@@ -232,7 +232,7 @@ def test_handover_is_not_effective_until_controller_ack_and_cancels_chunks(tmp_p
     assert session.snapshot().state is ControlState.TRANSITION
     assert session.snapshot().stable_state is ControlState.POLICY
     assert session.actual_control_source() is ControlSource.POLICY
-    assert broker.generation == 0
+    assert broker.generation == 1
 
     controller.acknowledge_next(
         effective_at=clock.advance(),
@@ -248,6 +248,7 @@ def test_handover_is_not_effective_until_controller_ack_and_cancels_chunks(tmp_p
     session.request_policy_return(timestamp=clock.advance())
     assert session.snapshot().state is ControlState.TRANSITION
     assert session.actual_control_source() is ControlSource.HUMAN
+    assert broker.generation == 2
     controller.acknowledge_next(
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
@@ -278,7 +279,7 @@ def test_first_human_ack_requires_boundary_observation_before_becoming_effective
     assert session.snapshot().state is ControlState.TRANSITION
     assert session.snapshot().stable_state is ControlState.POLICY
     assert session.state_machine.autonomous_boundary is None
-    assert broker.generation == 0
+    assert broker.generation == 1
     assert controller.poll_confirmation() == ready
 
     applied = session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
@@ -587,7 +588,7 @@ def test_correction_quality_review_is_explicit_and_auditable(tmp_path):
     assert audits[1]["intervention"]["correction_valid"] is True
 
 
-def test_mismatched_controller_ack_does_not_cancel_policy_chunk(tmp_path):
+def test_mismatched_controller_ack_does_not_apply_transition(tmp_path):
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)
     session, broker = _session(tmp_path, controller, clock)
@@ -604,7 +605,7 @@ def test_mismatched_controller_ack_does_not_cancel_policy_chunk(tmp_path):
 
     with pytest.raises(ValueError, match="pending request"):
         session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
-    assert broker.generation == 0
+    assert broker.generation == 1
 
 
 def test_failed_start_reservation_permanently_occupies_member_slot(tmp_path):

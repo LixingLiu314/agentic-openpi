@@ -430,6 +430,7 @@ class TailRLCollectionSession:
         self._policy_observation_not_before: float | None = None
         self._policy_decisions: dict[str, _PolicyDecisionState] = {}
         self._active_decision_id: str | None = None
+        self._control_generation_by_request: dict[int, int] = {}
         self._closed = False
         self._logger.start()
         self._emit(
@@ -699,9 +700,17 @@ class TailRLCollectionSession:
                     wall_timestamp=self._wall_clock(),
                 )
                 raise
+            # A controller-accepted transition is a physical command
+            # boundary.  Invalidate the old policy chunk immediately instead
+            # of allowing it to execute while the hardware waits for standby,
+            # teach mode, or a return-to-policy lock.
+            self._close_active_policy_decision(reason=f"control_requested:{request.target_state.value}")
+            generation = self._broker.cancel_pending()
+            self._control_generation_by_request[request.request_id] = generation
             self._emit(
                 "control_requested",
                 request=request,
+                broker_generation=generation,
                 monotonic_timestamp=when,
                 wall_timestamp=self._wall_clock(),
             )
@@ -751,11 +760,12 @@ class TailRLCollectionSession:
                     boundary_observation_provider(),
                     expected_inference_index=confirmation.effective_command_seq,
                 )
-            # Both directions invalidate the old chunk.  On return to POLICY,
-            # InterventionStateMachine additionally enforces a post-boundary
-            # observation timestamp before a new inference can be installed.
-            self._close_active_policy_decision(reason=f"control_effective:{confirmation.target_state.value}")
-            generation = self._broker.cancel_pending()
+            # The request boundary already invalidated the old chunk.  On
+            # return to POLICY, InterventionStateMachine additionally enforces
+            # a post-boundary observation before a new inference is installed.
+            generation = self._control_generation_by_request.get(confirmation.request_id)
+            if generation is None:  # pragma: no cover - internal request invariant
+                raise RuntimeError(f"controller request {confirmation.request_id} has no broker generation")
             change = self._machine.confirm_state_change(
                 confirmation.request_id,
                 effective_at=confirmation.effective_at,
@@ -775,6 +785,7 @@ class TailRLCollectionSession:
                 wall_timestamp=self._wall_clock(),
             )
             self._controller.confirmation_applied(confirmation)
+            self._control_generation_by_request.pop(confirmation.request_id, None)
             return confirmation
 
     def _validate_boundary_observation_ref(
