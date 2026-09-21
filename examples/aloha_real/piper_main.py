@@ -58,16 +58,17 @@ class Args:
     reset_only: bool = False
 
     # PiperRealEnv overrides (leave empty to use defaults from piper_real_env.py)
-    img_front_topic:   str = "/camera_f/color/image_raw"
-    img_left_topic:    str = "/camera_l/color/image_raw"
-    img_right_topic:   str = "/camera_r/color/image_raw"
-    joint_left_topic:  str = "/puppet/joint_left"
+    img_front_topic: str = "/camera_f/color/image_raw"
+    img_left_topic: str = "/camera_l/color/image_raw"
+    img_right_topic: str = "/camera_r/color/image_raw"
+    joint_left_topic: str = "/puppet/joint_left"
     joint_right_topic: str = "/puppet/joint_right"
-    cmd_left_topic:    str = "/master/joint_left"
-    cmd_right_topic:   str = "/master/joint_right"
+    cmd_left_topic: str = "/master/joint_left"
+    cmd_right_topic: str = "/master/joint_right"
 
-    # Gripper radian limits — tune to match your puppet hardware
-    gripper_open:  float = 4.0
+    # Piper gripper opening in metres.  The ordinary slave driver accepts
+    # commands only in [0.0, 0.1] m (raw SDK units are micrometres).
+    gripper_open: float = 0.1
     gripper_close: float = 0.0
 
     # Seconds to interpolate from current pose to reset pose
@@ -89,19 +90,19 @@ def main(args: Args) -> None:
             "but joint commands will NOT be published to the robot."
         )
 
-    piper_kwargs = dict(
-        img_front_topic=args.img_front_topic,
-        img_left_topic=args.img_left_topic,
-        img_right_topic=args.img_right_topic,
-        joint_left_topic=args.joint_left_topic,
-        joint_right_topic=args.joint_right_topic,
-        cmd_left_topic=args.cmd_left_topic,
-        cmd_right_topic=args.cmd_right_topic,
-        gripper_open=args.gripper_open,
-        gripper_close=args.gripper_close,
-        reset_move_time=args.reset_move_time,
-        dry_run=args.dry_run,
-    )
+    piper_kwargs = {
+        "img_front_topic": args.img_front_topic,
+        "img_left_topic": args.img_left_topic,
+        "img_right_topic": args.img_right_topic,
+        "joint_left_topic": args.joint_left_topic,
+        "joint_right_topic": args.joint_right_topic,
+        "cmd_left_topic": args.cmd_left_topic,
+        "cmd_right_topic": args.cmd_right_topic,
+        "gripper_open": args.gripper_open,
+        "gripper_close": args.gripper_close,
+        "reset_move_time": args.reset_move_time,
+        "dry_run": args.dry_run,
+    }
 
     environment = _env.PiperAlohaRealEnvironment(
         reset_position=metadata.get("reset_pose"),
