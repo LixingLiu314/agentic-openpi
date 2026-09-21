@@ -128,6 +128,7 @@ def test_real_core_policy_cycle_refreshes_feedback_then_applies() -> None:
     service.start()
     service.step()
 
+    assert hardware.events[:2] == [("refresh",), ("validate", clock())]
     assert ("apply", "policy") in hardware.events
     assert client.sent[0]["message_type"] == "status"
     assert core.phase == "policy"

@@ -65,9 +65,15 @@ class ServiceConfig:
     minimum_loop_rate_hz: float = 60.0
     loop_rate_window_seconds: float = 2.0
     startup_grace_seconds: float = 0.75
+    hardware_ready_timeout_seconds: float = 5.0
 
     def __post_init__(self) -> None:
-        for name in ("minimum_loop_rate_hz", "loop_rate_window_seconds", "startup_grace_seconds"):
+        for name in (
+            "minimum_loop_rate_hz",
+            "loop_rate_window_seconds",
+            "startup_grace_seconds",
+            "hardware_ready_timeout_seconds",
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"{name} must be finite")
@@ -110,9 +116,21 @@ class BridgeService:
             return
         now = self._clock()
         try:
-            self._hardware.validate_ready(now)
             if not self._client.connected:
                 raise BridgeServiceError("openpi client is not connected")
+            deadline = now + self._config.hardware_ready_timeout_seconds
+            while True:
+                snapshot = self._hardware.refresh()
+                self._ingest_snapshot(snapshot)
+                now = self._clock()
+                try:
+                    self._hardware.validate_ready(now)
+                except Exception:
+                    if now >= deadline:
+                        raise
+                    self._sleep(0.01)
+                    continue
+                break
             self._client.send((self._core.status_message(now),))
         except Exception as exc:
             self._hardware.fail_closed(f"bridge service start failed: {exc}")
@@ -134,14 +152,7 @@ class BridgeService:
         pending_replies = []
         try:
             snapshot = self._hardware.refresh()
-            if snapshot.policy_action is not None:
-                if snapshot.policy_action_timestamp is None:
-                    raise BridgeServiceError("hardware snapshot omitted policy_action_timestamp")
-                self._core.set_policy_action(snapshot.policy_action, snapshot.policy_action_timestamp)
-            for side, feedback in snapshot.master_feedback.items():
-                self._core.update_master_feedback(side, feedback)
-            for side, feedback in snapshot.puppet_feedback.items():
-                self._core.update_puppet_feedback(side, feedback)
+            self._ingest_snapshot(snapshot)
 
             pending_replies.extend(self._core.handle_client_message(payload, now) for payload in self._client.receive())
 
@@ -217,6 +228,16 @@ class BridgeService:
             raise BridgeServiceError(
                 f"bridge loop rate {measured:.1f} Hz is not > {self._config.minimum_loop_rate_hz:.1f} Hz"
             )
+
+    def _ingest_snapshot(self, snapshot: HardwareSnapshot) -> None:
+        if snapshot.policy_action is not None:
+            if snapshot.policy_action_timestamp is None:
+                raise BridgeServiceError("hardware snapshot omitted policy_action_timestamp")
+            self._core.set_policy_action(snapshot.policy_action, snapshot.policy_action_timestamp)
+        for side, feedback in snapshot.master_feedback.items():
+            self._core.update_master_feedback(side, feedback)
+        for side, feedback in snapshot.puppet_feedback.items():
+            self._core.update_puppet_feedback(side, feedback)
 
     def _fail_closed(self, reason: str, now: float) -> None:
         self._core.report_fault(reason, now)
