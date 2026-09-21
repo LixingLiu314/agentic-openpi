@@ -137,6 +137,184 @@ class _Broker:
         self.generation += 1
         return self.generation
 
+    def reset(self) -> None:
+        self.generation += 1
+
+
+class _ObservedBoundaryLock:
+    """Lock exposing when a second thread is definitely waiting to enter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.contender_waiting = threading.Event()
+
+    def __enter__(self):
+        if self._lock.locked():
+            self.contender_waiting.set()
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        del exc_type, exc, traceback
+        self._lock.release()
+
+
+class _CommandBoundarySession:
+    def __init__(self, ordering: list[str]) -> None:
+        self.ordering = ordering
+        self.records: list[dict] = []
+        self.cancel_reasons: list[str] = []
+        self.state = ControlState.POLICY
+        self.attempt_active = True
+
+    def snapshot(self):
+        return types.SimpleNamespace(state=self.state, attempt_active=self.attempt_active)
+
+    def record_step(self, **kwargs) -> None:
+        self.ordering.append("record")
+        self.records.append(kwargs)
+
+    def request_takeover(self, *, boundary_observation_provider):
+        boundary_observation_provider()
+        self.ordering.append("request")
+        self.state = ControlState.TRANSITION
+        return types.SimpleNamespace(request_id="request-1")
+
+    def cancel_active_policy_decision(self, *, reason: str) -> None:
+        self.cancel_reasons.append(reason)
+
+    def close(self) -> None:
+        self.ordering.append("session_close")
+
+
+class _CommandBoundaryEnv:
+    def __init__(
+        self,
+        ordering: list[str],
+        *,
+        entered_step: threading.Event | None = None,
+        release_step: threading.Event | None = None,
+    ) -> None:
+        self.ordering = ordering
+        self.entered_step = entered_step
+        self.release_step = release_step
+        self.actions: list[np.ndarray] = []
+        self.policy_seeds: list[np.ndarray] = []
+        self.resets = 0
+
+    def step(self, action) -> None:
+        self.ordering.append("publish")
+        self.actions.append(np.asarray(action).copy())
+        if self.entered_step is not None:
+            self.entered_step.set()
+        if self.release_step is not None and not self.release_step.wait(timeout=2.0):
+            raise AssertionError("test did not release the blocked command")
+
+    def reset(self) -> None:
+        self.resets += 1
+
+    def get_observation(self):
+        return {"qpos": np.zeros(14, dtype=np.float64), "images": {}}
+
+    def publish_policy_seed(self, action) -> None:
+        self.policy_seeds.append(np.asarray(action).copy())
+
+    def close(self) -> None:
+        self.ordering.append("env_close")
+
+
+class _PiperLifecycleAdapter:
+    executes_human_commands = True
+    supports_policy_return = False
+
+    def __init__(self, *, readiness_error: str | None = None) -> None:
+        self.phase = "policy"
+        self.readiness_error = readiness_error
+        self.lifecycle: list[str] = []
+
+    @property
+    def available(self) -> bool:
+        return self.readiness_error is None and self.phase in ("policy", "policy_paused")
+
+    @property
+    def status(self) -> str:
+        return f"phase={self.phase}"
+
+    def assert_policy_ready(self) -> None:
+        self.lifecycle.append("assert_policy_ready")
+        if self.readiness_error is not None:
+            raise RuntimeError(self.readiness_error)
+        if self.phase != "policy":
+            raise RuntimeError(f"not POLICY-ready: {self.phase}")
+
+    def pause_policy(self, reason: str) -> None:
+        self.assert_policy_ready()
+        self.lifecycle.append(f"pause:{reason}")
+        self.phase = "policy_paused"
+
+    def assert_policy_paused(self) -> None:
+        self.lifecycle.append("assert_policy_paused")
+        if self.phase != "policy_paused":
+            raise RuntimeError(f"not POLICY-paused: {self.phase}")
+
+    def resume_policy(self) -> None:
+        self.assert_policy_paused()
+        self.lifecycle.append("resume_policy")
+        self.phase = "policy"
+
+    def hold(self, reason: str) -> None:
+        self.lifecycle.append(f"hold:{reason}")
+        self.phase = "fault"
+
+    def close(self) -> None:
+        self.lifecycle.append("adapter_close")
+
+
+def _command_boundary_runner(
+    session: _CommandBoundarySession,
+    env: _CommandBoundaryEnv,
+    *,
+    boundary_lock=None,
+) -> EvalRunner:
+    runner = object.__new__(EvalRunner)
+    runner._cfg = RunnerConfig(tailrl_collection=False)
+    runner._command_boundary_lock = boundary_lock or threading.RLock()
+    runner._env_lock = threading.Lock()
+    runner._env = env
+    runner._tailrl_session = session
+    runner._controller_adapter = _CapabilityAdapter()
+    runner._controller_held = False
+    runner._piper_policy_paused = False
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._stop_evt = threading.Event()
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._manual_control_evt = threading.Event()
+    runner._reset_evt = threading.Event()
+    runner._tailrl_requests = queue.Queue()
+    runner._broker = _Broker()
+    runner._runtime = types.SimpleNamespace(wake_subtask_waiters=lambda: None)
+    runner._tailrl_pending_takeover_boundary_ref = None
+    runner._poll_tailrl_controller = lambda: False
+    runner._emit_gripper_status = lambda action: None
+    runner._emit_tailrl_status = lambda message: None
+    runner._on_event = lambda kind, payload: None
+    runner._capture_autonomous_boundary_observation = lambda: session.ordering.append("freeze") or {"frozen": True}
+    return runner
+
+
+def _commit_test_policy_action(runner: EvalRunner) -> np.ndarray | None:
+    action = np.zeros(14, dtype=np.float32)
+    return runner._commit_control_step(  # noqa: SLF001 - exact safety boundary under test
+        source=ControlSource.POLICY,
+        action=action,
+        observation_timestamp=1.0,
+        raw_prediction=action.copy(),
+        action_conversion={"name": "test"},
+        chunk_metadata={"chunk_id": 1},
+        observation_ref={"artifact": "test"},
+    )
+
 
 def test_policy_gripper_saturation_preserves_proposal_trace_and_all_joints() -> None:
     raw_prediction = np.array(
@@ -271,6 +449,8 @@ def test_first_human_boundary_can_be_scored_while_physical_episode_continues(tmp
     events = []
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = session
+    runner._command_boundary_lock = threading.RLock()
+    runner._piper_policy_paused = False
     runner._on_event = lambda kind, payload: events.append((kind, payload))
     runner.request_tailrl_correction_review(
         intervention_id,
@@ -318,6 +498,8 @@ def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_pa
     events = []
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = session
+    runner._command_boundary_lock = threading.RLock()
+    runner._piper_policy_paused = False
     runner._tailrl_transition_hold_evt = threading.Event()
     runner._running = threading.Event()
     runner._running.set()
@@ -360,6 +542,313 @@ def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_pa
     assert session.snapshot().state.value == "human"
     assert any(kind == "tailrl_status" for kind, _ in events)
     session.close()
+
+
+def test_takeover_waits_for_publish_and_durable_record_at_shared_command_boundary() -> None:
+    ordering: list[str] = []
+    entered_step = threading.Event()
+    release_step = threading.Event()
+    boundary_lock = _ObservedBoundaryLock()
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(
+        ordering,
+        entered_step=entered_step,
+        release_step=release_step,
+    )
+    runner = _command_boundary_runner(session, env, boundary_lock=boundary_lock)
+    command_result: list[np.ndarray | None] = []
+    command_error: list[BaseException] = []
+
+    def _command() -> None:
+        try:
+            command_result.append(_commit_test_policy_action(runner))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            command_error.append(exc)
+
+    command_thread = threading.Thread(target=_command, name="command-thread")
+    takeover_thread = threading.Thread(target=runner.request_tailrl_takeover, name="takeover-thread")
+    command_thread.start()
+    assert entered_step.wait(timeout=1.0)
+    takeover_thread.start()
+    assert boundary_lock.contender_waiting.wait(timeout=1.0)
+
+    # The request has reached the exact mutex while env.step is in progress,
+    # but it cannot freeze a boundary until that command is durably recorded.
+    assert ordering == ["publish"]
+    assert not runner._tailrl_transition_hold_evt.is_set()
+    release_step.set()
+    command_thread.join(timeout=1.0)
+    takeover_thread.join(timeout=1.0)
+
+    assert not command_thread.is_alive()
+    assert not takeover_thread.is_alive()
+    assert command_error == []
+    assert command_result[0] is not None
+    assert ordering == ["publish", "record", "freeze", "request"]
+    assert len(env.actions) == 1
+    assert len(session.records) == 1
+    assert runner._tailrl_transition_hold_evt.is_set()
+
+
+def test_takeover_winning_command_boundary_prevents_policy_publish_and_record() -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    runner = _command_boundary_runner(session, env)
+
+    runner.request_tailrl_takeover()
+    result = _commit_test_policy_action(runner)
+
+    assert result is None
+    assert ordering == ["freeze", "request"]
+    assert env.actions == []
+    assert session.records == []
+
+
+def test_end_requested_while_inference_is_blocked_discards_late_policy_proposal() -> None:
+    ordering: list[str] = []
+    inference_started = threading.Event()
+    release_inference = threading.Event()
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    runner = _command_boundary_runner(session, env)
+    late_results: list[np.ndarray | None] = []
+
+    def _blocked_inference() -> None:
+        inference_started.set()
+        assert release_inference.wait(timeout=2.0)
+        late_results.append(_commit_test_policy_action(runner))
+
+    inference_thread = threading.Thread(target=_blocked_inference, name="blocked-inference")
+    inference_thread.start()
+    assert inference_started.wait(timeout=1.0)
+    runner.request_tailrl_end(EndReason.SUCCESS)
+    release_inference.set()
+    inference_thread.join(timeout=1.0)
+
+    assert not inference_thread.is_alive()
+    assert late_results == [None]
+    assert env.actions == []
+    assert session.records == []
+    assert runner._tailrl_requests.get_nowait() == ("end", {"reason": EndReason.SUCCESS})
+
+
+def test_reset_requested_while_inference_is_blocked_discards_late_policy_proposal() -> None:
+    ordering: list[str] = []
+    inference_started = threading.Event()
+    release_inference = threading.Event()
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    runner = _command_boundary_runner(session, env)
+    late_results: list[np.ndarray | None] = []
+
+    def _blocked_inference() -> None:
+        inference_started.set()
+        assert release_inference.wait(timeout=2.0)
+        late_results.append(_commit_test_policy_action(runner))
+
+    inference_thread = threading.Thread(target=_blocked_inference, name="blocked-reset-inference")
+    runner._thread = inference_thread
+    inference_thread.start()
+    assert inference_started.wait(timeout=1.0)
+    runner.request_reset()
+    release_inference.set()
+    inference_thread.join(timeout=1.0)
+
+    assert not inference_thread.is_alive()
+    assert late_results == [None]
+    assert runner._reset_evt.is_set()
+    assert env.actions == []
+    assert env.resets == 0
+    assert session.records == []
+
+
+def test_piper_policy_pause_and_resume_use_unlogged_current_pose_seed() -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    adapter = _PiperLifecycleAdapter()
+    runner = _command_boundary_runner(session, env)
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = adapter
+
+    assert runner.pause()
+    assert runner._piper_policy_paused
+    assert not runner._running.is_set()
+    assert adapter.phase == "policy_paused"
+    assert not any(item.startswith("hold:") for item in adapter.lifecycle)
+
+    assert runner.resume()
+    assert not runner._piper_policy_paused
+    assert runner._running.is_set()
+    assert adapter.phase == "policy"
+    assert len(env.policy_seeds) == 1
+    np.testing.assert_array_equal(env.policy_seeds[0], np.zeros(14))
+    assert env.actions == []
+    assert session.records == []
+    assert adapter.lifecycle == [
+        "assert_policy_ready",
+        "pause:operator paused during POLICY control",
+        "assert_policy_paused",
+        "assert_policy_paused",
+        "resume_policy",
+        "assert_policy_ready",
+    ]
+
+
+def test_piper_policy_end_is_recoverable_pause_not_irreversible_hold() -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    adapter = _PiperLifecycleAdapter()
+    runner = _command_boundary_runner(session, env)
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = adapter
+
+    runner.request_tailrl_end(EndReason.FAILURE)
+
+    assert runner._piper_policy_paused
+    assert adapter.phase == "policy_paused"
+    assert not any(item.startswith("hold:") for item in adapter.lifecycle)
+    assert runner._tailrl_requests.get_nowait() == ("end", {"reason": EndReason.FAILURE})
+    assert env.actions == []
+    assert session.records == []
+
+
+@pytest.mark.parametrize("readiness_error", ["bridge disconnected", "bridge phase=fault"])
+def test_piper_final_policy_gate_rejects_disconnect_or_fault_without_publish_or_record(readiness_error: str) -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    adapter = _PiperLifecycleAdapter(readiness_error=readiness_error)
+    runner = _command_boundary_runner(session, env)
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = adapter
+
+    with pytest.raises(_eval_runner._TailRLControllerSafetyError, match=readiness_error):  # noqa: SLF001
+        _commit_test_policy_action(runner)
+
+    assert runner._controller_held
+    assert not runner._running.is_set()
+    assert runner._tailrl_transition_hold_evt.is_set()
+    assert env.actions == []
+    assert session.records == []
+    assert any(item.startswith("hold:Piper POLICY readiness failed") for item in adapter.lifecycle)
+
+
+def test_stop_pauses_piper_policy_before_waiting_for_worker() -> None:
+    lifecycle: list[str] = []
+
+    class _Runtime:
+        def wake_subtask_waiters(self) -> None:
+            lifecycle.append("wake")
+
+        def clear(self) -> None:
+            lifecycle.append("runtime_clear")
+
+    class _Handler:
+        name = "test"
+
+        def reset(self) -> None:
+            lifecycle.append("handler_reset")
+
+    class _Worker:
+        def __init__(self, adapter: _PiperLifecycleAdapter) -> None:
+            self._alive = True
+            self._adapter = adapter
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+        def join(self, timeout: float) -> None:
+            assert timeout == 5.0
+            assert self._adapter.phase == "policy_paused"
+            lifecycle.append("join_after_pause")
+            self._alive = False
+
+    adapter = _PiperLifecycleAdapter()
+    runner = EvalRunner(
+        RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge"),
+        _Runtime(),
+        _Handler(),
+        controller_adapter=adapter,
+    )
+    session_ordering: list[str] = []
+    runner._tailrl_session = _CommandBoundarySession(session_ordering)
+    runner._env = _CommandBoundaryEnv(session_ordering)
+    runner._broker = _Broker()
+    runner._thread = _Worker(adapter)
+    runner._emit_tailrl_status = lambda message: None
+    runner._controller_connect_attempted = True
+    runner._controller_connected = True
+    runner._running.set()
+
+    runner.stop()
+
+    pause_index = next(index for index, item in enumerate(adapter.lifecycle) if item.startswith("pause:runner stopped"))
+    assert pause_index < adapter.lifecycle.index("adapter_close")
+    assert lifecycle[0] == "wake"
+    assert "join_after_pause" in lifecycle
+    assert runner._thread is None
+
+
+def test_debug_gripper_is_rejected_for_any_tailrl_session_without_reset_or_step() -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    runner = _command_boundary_runner(session, env)
+    events: list[tuple[str, dict]] = []
+    runner._on_event = lambda kind, payload: events.append((kind, payload))
+
+    runner.request_debug_gripper(0.05)
+
+    assert env.resets == 0
+    assert env.actions == []
+    assert any("disabled for every TailRL" in payload["msg"] for kind, payload in events if kind == "error")
+
+
+def test_debug_gripper_remains_available_in_ordinary_eval() -> None:
+    completed = threading.Event()
+
+    class _Runtime:
+        def wake_subtask_waiters(self) -> None:
+            pass
+
+    class _Handler:
+        name = "test"
+
+        def reset(self) -> None:
+            pass
+
+    class _Env:
+        def __init__(self) -> None:
+            self.resets = 0
+            self.actions: list[np.ndarray] = []
+
+        def reset(self):
+            self.resets += 1
+            return types.SimpleNamespace(observation={"qpos": np.zeros(14), "images": {}})
+
+        def get_observation(self):
+            return {"qpos": np.zeros(14), "images": {}}
+
+        def step(self, action):
+            self.actions.append(np.asarray(action).copy())
+            completed.set()
+            return types.SimpleNamespace(observation=self.get_observation())
+
+    env = _Env()
+    runner = EvalRunner(RunnerConfig(), _Runtime(), _Handler())
+    runner._env = env
+    runner._emit_gripper_status = lambda action: None
+
+    runner.request_debug_gripper(0.05)
+    assert completed.wait(timeout=1.0)
+
+    assert env.resets == 1
+    assert len(env.actions) == 1
+    assert env.actions[0][6] == pytest.approx(0.05)
+    assert env.actions[0][13] == pytest.approx(0.05)
 
 
 def test_controller_factory_is_opt_in_and_piper_uses_independent_policy_topics():
@@ -575,6 +1064,8 @@ def test_master_light_confirmation_and_waiting_status_are_explicitly_pushed():
     adapter = _CapabilityAdapter(executes_human_commands=True, waiting=True)
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = _Session()
+    runner._command_boundary_lock = threading.RLock()
+    runner._piper_policy_paused = False
     runner._controller_adapter = adapter
     runner._controller_held = False
     messages = []
@@ -599,6 +1090,8 @@ def test_takeover_request_exception_keeps_runner_in_transition_hold():
 
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = _Session()
+    runner._command_boundary_lock = threading.RLock()
+    runner._piper_policy_paused = False
     runner._tailrl_transition_hold_evt = threading.Event()
     runner._running = threading.Event()
     runner._running.set()
@@ -625,6 +1118,8 @@ def test_policy_return_exception_holds_external_human_controller():
     )
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = _Session()
+    runner._command_boundary_lock = threading.RLock()
+    runner._piper_policy_paused = False
     runner._controller_adapter = adapter
     runner._controller_held = False
     runner._tailrl_transition_hold_evt = threading.Event()
@@ -666,6 +1161,9 @@ def test_human_pause_end_and_reset_refuse_when_independent_controller_has_no_hol
 
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = _Session()
+    runner._command_boundary_lock = threading.RLock()
+    runner._piper_policy_paused = False
+    runner._thread = None
     runner._controller_adapter = _NoHoldAdapter()
     runner._controller_held = False
     runner._running = threading.Event()
@@ -700,6 +1198,9 @@ def test_reset_holds_external_human_controller_and_never_calls_env_reset():
     adapter = _CapabilityAdapter(executes_human_commands=True)
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = _Session()
+    runner._command_boundary_lock = threading.RLock()
+    runner._piper_policy_paused = False
+    runner._thread = None
     runner._controller_adapter = adapter
     runner._controller_held = False
     runner._running = threading.Event()

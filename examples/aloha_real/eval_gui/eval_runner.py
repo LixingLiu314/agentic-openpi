@@ -17,6 +17,7 @@ lock so we never race with ``env.step()``).
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
 from dataclasses import dataclass
 import json
 import logging
@@ -72,6 +73,10 @@ _PIPER_GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
 
 class TailRLCollectionProtocolError(RuntimeError):
     """Fail-closed error for a non-TailRL server or malformed policy decision."""
+
+
+class _TailRLControllerSafetyError(RuntimeError):
+    """A Piper bridge is not in the fresh phase required for a command."""
 
 
 class _TailRLCaptureTimingError(TailRLCollectionProtocolError):
@@ -1181,6 +1186,7 @@ class EvalRunner:
         self._controller_connected = False
         self._controller_connect_attempted = False
         self._controller_held = False
+        self._piper_policy_paused = False
         self._connected = False
         self._connect_metadata: Optional[dict] = None
         self._lifecycle_lock = threading.RLock()
@@ -1205,6 +1211,16 @@ class EvalRunner:
 
         # Guarantees we never call env.reset() and env.step() concurrently.
         self._env_lock = threading.Lock()
+        # Serialises only the physical command boundary, not inference.  A
+        # takeover request holds this lock while it freezes its boundary and
+        # submits the controller request; the run loop holds it from the final
+        # state re-check through hardware publication and durable step
+        # logging.  Therefore either a whole POLICY command precedes the
+        # frozen boundary, or the takeover wins and that command is discarded.
+        #
+        # Lock order is command_boundary -> session/env.  No path may acquire
+        # this lock while already holding the session or environment lock.
+        self._command_boundary_lock = threading.RLock()
 
         self._latest_obs: Optional[dict] = None
         self._obs_lock = threading.Lock()
@@ -1294,6 +1310,7 @@ class EvalRunner:
                     self._controller_connect_attempted = True
                     connect_controller()
                     self._controller_connected = True
+                    self._piper_policy_paused = False
 
             adapter = _BrokerAdapter(self._policy, self._handler, self._handler_lock, self._runtime, self)
             self._broker = _broker.ActionChunkBroker(policy=adapter, action_horizon=self._cfg.action_horizon)
@@ -1365,33 +1382,63 @@ class EvalRunner:
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
-        self._stop_evt.clear()
-        self._running.set()
-        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="eval-runner")
-        self._thread.start()
+        with self._command_boundary_lock:
+            try:
+                self._assert_piper_policy_ready()
+            except _TailRLControllerSafetyError:
+                return
+            self._stop_evt.clear()
+            self._running.set()
+            self._thread = threading.Thread(target=self._run_loop, daemon=True, name="eval-runner")
+            self._thread.start()
 
     def pause(self) -> bool:
-        if not self._hold_independent_controller("operator paused during HUMAN control"):
-            return False
-        self._running.clear()
+        with self._command_boundary_lock:
+            session = self._tailrl_session
+            state = None if session is None else session.snapshot().state
+            if self._uses_piper_bridge_controller() and state is _ControlState.POLICY:
+                if not self._pause_piper_policy("operator paused during POLICY control"):
+                    return False
+            elif not self._hold_independent_controller("operator paused during HUMAN control"):
+                return False
+            self._running.clear()
+            if session is not None:
+                self._cancel_tailrl_policy_work("operator_paused")
         self._runtime.wake_subtask_waiters()
         return True
 
     def resume(self) -> bool:
-        if self._controller_held:
-            self._on_event(
-                "error",
-                {"msg": "Cannot resume: the independent controller is held; restart/reconnect the bridge."},
-            )
-            return False
-        self._running.set()
-        return True
+        with self._command_boundary_lock:
+            if self._controller_held:
+                self._on_event(
+                    "error",
+                    {"msg": "Cannot resume: the independent controller is held; restart/reconnect the bridge."},
+                )
+                return False
+            if self._tailrl_session is not None and not self._tailrl_session.snapshot().attempt_active:
+                self._on_event(
+                    "error",
+                    {"msg": "Cannot resume an ended TailRL attempt; confirm reset and start a new attempt."},
+                )
+                return False
+            if not self._resume_piper_policy_with_current_pose("operator resume"):
+                return False
+            self._running.set()
+            return True
 
     def stop(self) -> None:
         # If the bridge owns the HUMAN servo loop, stop it before waiting for
         # the Python worker.  Adapter close remains the final fail-safe below.
-        self._hold_independent_controller("runner stopped")
-        self._stop_evt.set()
+        with self._command_boundary_lock:
+            self._stop_evt.set()
+            self._running.clear()
+            self._cancel_tailrl_policy_work("runner_stopped")
+            session = self._tailrl_session
+            state = None if session is None else session.snapshot().state
+            if self._uses_piper_bridge_controller() and state is _ControlState.POLICY:
+                self._pause_piper_policy("runner stopped")
+            else:
+                self._hold_independent_controller("runner stopped")
         self._running.set()
         self._runtime.wake_subtask_waiters()
         if self._thread is not None:
@@ -1502,6 +1549,133 @@ class EvalRunner:
         except Exception:  # noqa: BLE001
             return False
 
+    def _uses_piper_bridge_controller(self) -> bool:
+        cfg = getattr(self, "_cfg", None)
+        if cfg is None or not getattr(cfg, "tailrl_collection", False):
+            return False
+        try:
+            return _normalized_controller_backend(cfg) == "piper_bridge"
+        except (TypeError, ValueError):
+            return False
+
+    def _cancel_tailrl_policy_work(self, reason: str) -> None:
+        session = getattr(self, "_tailrl_session", None)
+        if session is not None:
+            cancel_decision = getattr(session, "cancel_active_policy_decision", None)
+            if callable(cancel_decision):
+                cancel_decision(reason=reason)
+        broker = getattr(self, "_broker", None)
+        if broker is not None:
+            broker.cancel_pending()
+
+    def _latch_piper_controller_unusable(self, reason: str) -> None:
+        """Permanently stop this GUI connection after an ambiguous bridge failure."""
+
+        adapter = getattr(self, "_controller_adapter", None)
+        hold = getattr(adapter, "hold", None)
+        if callable(hold):
+            with contextlib.suppress(Exception):
+                hold(f"Piper POLICY readiness failed: {reason}")
+        self._controller_held = True
+        self._piper_policy_paused = False
+        self._tailrl_transition_hold_evt.set()
+        self._running.clear()
+        self._cancel_tailrl_policy_work("piper_controller_unusable")
+        self._on_event(
+            "error",
+            {"msg": f"Piper controller failed closed; restart/reconnect the bridge: {reason}"},
+        )
+
+    def _assert_piper_policy_ready(self) -> None:
+        if not self._uses_piper_bridge_controller():
+            return
+        assert_ready = getattr(self._controller_adapter, "assert_policy_ready", None)
+        if not callable(assert_ready):
+            reason = "configured Piper adapter has no strict POLICY phase check"
+            self._latch_piper_controller_unusable(reason)
+            raise _TailRLControllerSafetyError(reason)
+        try:
+            assert_ready()
+        except Exception as exc:
+            self._latch_piper_controller_unusable(str(exc))
+            raise _TailRLControllerSafetyError(str(exc)) from exc
+
+    def _pause_piper_policy(self, reason: str) -> bool:
+        """Enter the bridge's recoverable 100 Hz POLICY hold."""
+
+        if not self._uses_piper_bridge_controller():
+            return True
+        if self._piper_policy_paused:
+            try:
+                self._controller_adapter.assert_policy_paused()
+            except Exception as exc:
+                self._latch_piper_controller_unusable(str(exc))
+                return False
+            return True
+        pause_policy = getattr(self._controller_adapter, "pause_policy", None)
+        if not callable(pause_policy):
+            self._latch_piper_controller_unusable("configured Piper adapter has no recoverable POLICY pause")
+            return False
+        try:
+            pause_policy(reason)
+        except Exception as exc:
+            self._latch_piper_controller_unusable(str(exc))
+            return False
+        self._piper_policy_paused = True
+        self._running.clear()
+        self._cancel_tailrl_policy_work("piper_policy_paused")
+        self._emit_tailrl_status(
+            f"Piper POLICY paused in a 100 Hz hold ({reason}); a fresh no-motion seed is required to resume."
+        )
+        return True
+
+    def _resume_piper_policy_with_current_pose(self, reason: str) -> bool:
+        """Seed the paused bridge without motion, then wait for its resume ACK."""
+
+        if not self._uses_piper_bridge_controller():
+            return True
+        if not self._piper_policy_paused:
+            try:
+                self._assert_piper_policy_ready()
+            except _TailRLControllerSafetyError:
+                return False
+            return True
+        try:
+            assert_paused = getattr(self._controller_adapter, "assert_policy_paused", None)
+            resume_policy = getattr(self._controller_adapter, "resume_policy", None)
+            if not callable(assert_paused) or not callable(resume_policy):
+                raise RuntimeError("configured Piper adapter has no acknowledged POLICY resume")
+            assert_paused()
+            with self._env_lock:
+                observation = self._env.get_observation()
+                seed, _ = _saturate_policy_grippers_for_execution(observation.get("qpos"))
+                # In policy_paused the bridge consumes this ROS pair as a
+                # resume seed but continues applying its old 100 Hz hold.  It
+                # is intentionally not a rollout command and is never logged.
+                publish_seed = getattr(self._env, "publish_policy_seed", None)
+                if callable(publish_seed):
+                    publish_seed(seed)
+                else:
+                    # Backward-compatible with the current ROS env.  The
+                    # dedicated method is required once ordinary env.step()
+                    # waits for a physical POLICY apply acknowledgement.
+                    self._env.step(seed)
+            resume_policy()
+            self._assert_piper_policy_ready()
+        except Exception as exc:
+            hold = getattr(self._controller_adapter, "hold", None)
+            if callable(hold):
+                with contextlib.suppress(Exception):
+                    hold(f"POLICY resume failed: {exc}")
+            self._latch_piper_controller_unusable(str(exc))
+            return False
+        self._piper_policy_paused = False
+        self._cancel_tailrl_policy_work("piper_policy_resumed")
+        if self._broker is not None:
+            self._broker.reset()
+        self._emit_tailrl_status(f"Piper POLICY resumed from a fresh current-pose seed ({reason}).")
+        return True
+
     def _independent_controller_may_own_motion(self) -> bool:
         session = self._tailrl_session
         if session is None or not self._executes_human_commands_externally():
@@ -1565,36 +1739,42 @@ class EvalRunner:
 
     def request_tailrl_takeover(self) -> None:
         session = self._require_tailrl_session()
-        # Freeze physical commands before asking the asynchronous hardware
-        # adapter to release the master arms.  The exact autonomous boundary
-        # must be persisted before the operator can enter teach mode or the
-        # bridge can align the puppet to the master; capturing it at the later
-        # hardware acknowledgement would record an already-assisted scene.
-        self._tailrl_transition_hold_evt.set()
-
-        def _freeze_before_hardware_request() -> dict[str, Any]:
-            reference = self._tailrl_pending_takeover_boundary_ref
-            if reference is None:
-                reference = self._capture_autonomous_boundary_observation()
-                self._tailrl_pending_takeover_boundary_ref = dict(reference)
-            return dict(reference)
-
-        try:
-            request = session.request_takeover(
-                boundary_observation_provider=_freeze_before_hardware_request,
-            )
-        except Exception as e:  # noqa: BLE001
-            # Once a physical handover request has been attempted, a transport
-            # exception cannot prove that the bridge did not receive a partial
-            # request.  Keep the runner latched and require an explicit stop /
-            # reconnect instead of resuming policy commands.
+        with self._command_boundary_lock:
+            if self._piper_policy_paused:
+                self._on_event(
+                    "error",
+                    {"msg": "Resume the acknowledged Piper POLICY pause before requesting HUMAN takeover."},
+                )
+                return
+            # Freeze physical commands before asking the asynchronous hardware
+            # adapter to release the master arms.  Sharing this lock with the
+            # final publish+record boundary prevents a proposal from slipping
+            # between the event check and env.step().
             self._tailrl_transition_hold_evt.set()
-            self._running.clear()
-            self._on_event(
-                "error",
-                {"msg": f"TailRL takeover request failed closed; stop/reconnect before resuming: {e}"},
-            )
-            return
+
+            def _freeze_before_hardware_request() -> dict[str, Any]:
+                reference = self._tailrl_pending_takeover_boundary_ref
+                if reference is None:
+                    reference = self._capture_autonomous_boundary_observation()
+                    self._tailrl_pending_takeover_boundary_ref = dict(reference)
+                return dict(reference)
+
+            try:
+                request = session.request_takeover(
+                    boundary_observation_provider=_freeze_before_hardware_request,
+                )
+            except Exception as e:  # noqa: BLE001
+                # Once a physical handover request has been attempted, a
+                # transport exception cannot prove that the bridge did not
+                # receive a partial request. Keep the runner latched and
+                # require an explicit stop/reconnect instead of resuming.
+                self._tailrl_transition_hold_evt.set()
+                self._running.clear()
+                self._on_event(
+                    "error",
+                    {"msg": f"TailRL takeover request failed closed; stop/reconnect before resuming: {e}"},
+                )
+                return
         self._emit_tailrl_status(
             f"Takeover requested (request {request.request_id}); waiting for controller acknowledgement."
         )
@@ -1607,18 +1787,19 @@ class EvalRunner:
                 {"msg": "HUMAN -> POLICY is disabled until the physical return sequence is validated."},
             )
             return
-        self._tailrl_transition_hold_evt.set()
-        try:
-            request = session.request_policy_return()
-        except Exception as e:  # noqa: BLE001
+        with self._command_boundary_lock:
             self._tailrl_transition_hold_evt.set()
-            self._running.clear()
-            self._hold_independent_controller("policy return request failed")
-            self._on_event(
-                "error",
-                {"msg": f"TailRL policy-return request failed closed; stop/reconnect before resuming: {e}"},
-            )
-            return
+            try:
+                request = session.request_policy_return()
+            except Exception as e:  # noqa: BLE001
+                self._tailrl_transition_hold_evt.set()
+                self._running.clear()
+                self._hold_independent_controller("policy return request failed")
+                self._on_event(
+                    "error",
+                    {"msg": f"TailRL policy-return request failed closed; stop/reconnect before resuming: {e}"},
+                )
+                return
         self._emit_tailrl_status(
             f"Policy return requested (request {request.request_id}); waiting for controller acknowledgement."
         )
@@ -1627,10 +1808,20 @@ class EvalRunner:
         reason = _EndReason(reason)
         if reason not in (_EndReason.SUCCESS, _EndReason.FAILURE, _EndReason.TIMEOUT):
             raise ValueError("TailRL UI only accepts success, failure, or timeout")
-        self._require_tailrl_session()
-        if not self._hold_independent_controller(f"episode ended: {reason.value}"):
-            return
-        self._tailrl_requests.put(("end", {"reason": reason}))
+        session = self._require_tailrl_session()
+        with self._command_boundary_lock:
+            # Whichever side wins this lock owns the exact terminal boundary:
+            # an in-progress command finishes both publish and durable record,
+            # otherwise its proposal is cancelled and can never execute.
+            self._running.clear()
+            self._cancel_tailrl_policy_work(f"attempt_end_requested:{reason.value}")
+            state = session.snapshot().state
+            if self._uses_piper_bridge_controller() and state is _ControlState.POLICY:
+                if not self._pause_piper_policy(f"episode ended: {reason.value}"):
+                    return
+            elif not self._hold_independent_controller(f"episode ended: {reason.value}"):
+                return
+            self._tailrl_requests.put(("end", {"reason": reason}))
 
     def request_tailrl_annotation(
         self,
@@ -1685,12 +1876,25 @@ class EvalRunner:
                 {"msg": "Cannot start a new attempt while the controller is held; restart/reconnect the bridge."},
             )
             return
+        if self._uses_piper_bridge_controller():
+            try:
+                if self._piper_policy_paused:
+                    self._controller_adapter.assert_policy_paused()
+                else:
+                    self._assert_piper_policy_ready()
+            except Exception as exc:  # noqa: BLE001
+                if not isinstance(exc, _TailRLControllerSafetyError):
+                    self._latch_piper_controller_unusable(str(exc))
+                return
         if self._thread is None or not self._thread.is_alive():
-            self._cfg.tailrl_group_id = group_id
-            self._cfg.tailrl_reset_config_id = reset_config_id
-            self._cfg.tailrl_reset_confirmed = reset_confirmed
-            self._cfg.tailrl_reset_confirmed_by = confirmed_by
-            self.start()
+            with self._command_boundary_lock:
+                if not self._resume_piper_policy_with_current_pose("new TailRL attempt"):
+                    return
+                self._cfg.tailrl_group_id = group_id
+                self._cfg.tailrl_reset_config_id = reset_config_id
+                self._cfg.tailrl_reset_confirmed = reset_confirmed
+                self._cfg.tailrl_reset_confirmed_by = confirmed_by
+                self.start()
             return
         self._tailrl_requests.put(
             (
@@ -1802,30 +2006,37 @@ class EvalRunner:
                     )
                     self._emit_tailrl_status(f"Attempt {attempt}: {outcome}.")
                 elif operation == "new_attempt":
-                    if session.snapshot().attempt_active:
-                        raise RuntimeError("end the active attempt before starting a new one")
-                    identity = session.reserve_attempt(
-                        group_id=payload["group_id"],
-                        initial_config_id=payload["initial_config_id"],
-                        initial_config_metadata=payload.get("initial_config_metadata"),
-                    )
-                    try:
-                        with self._env_lock:
-                            reset_result = self._env.reset()
-                            reset_obs = getattr(reset_result, "observation", None) or self._env.get_observation()
-                    except Exception as exc:
-                        session.fail_reserved_attempt(identity, error=str(exc))
-                        raise
-                    self._store_latest_obs(reset_obs)
-                    attempt = session.begin_reserved_attempt(
-                        identity,
-                        reset_confirmed=payload["reset_confirmed"],
-                        confirmed_by=payload["confirmed_by"],
-                    )
-                    self._tailrl_pending_takeover_boundary_ref = None
-                    self._step_count = 0
-                    self._running.set()
-                    self._emit_tailrl_status(f"Attempt {attempt} started from confirmed reset config.")
+                    with self._command_boundary_lock:
+                        if session.snapshot().attempt_active:
+                            raise RuntimeError("end the active attempt before starting a new one")
+                        if not self._resume_piper_policy_with_current_pose("new TailRL attempt"):
+                            raise RuntimeError("Piper bridge could not safely resume for the new attempt")
+                        self._assert_piper_policy_ready()
+                        identity = session.reserve_attempt(
+                            group_id=payload["group_id"],
+                            initial_config_id=payload["initial_config_id"],
+                            initial_config_metadata=payload.get("initial_config_metadata"),
+                        )
+                        try:
+                            with self._env_lock:
+                                reset_result = self._env.reset()
+                                reset_obs = getattr(reset_result, "observation", None) or self._env.get_observation()
+                            self._assert_piper_policy_ready()
+                        except Exception as exc:
+                            session.fail_reserved_attempt(identity, error=str(exc))
+                            if self._uses_piper_bridge_controller() and not self._controller_held:
+                                self._pause_piper_policy("new-attempt reset failed")
+                            raise
+                        self._store_latest_obs(reset_obs)
+                        attempt = session.begin_reserved_attempt(
+                            identity,
+                            reset_confirmed=payload["reset_confirmed"],
+                            confirmed_by=payload["confirmed_by"],
+                        )
+                        self._tailrl_pending_takeover_boundary_ref = None
+                        self._step_count = 0
+                        self._running.set()
+                        self._emit_tailrl_status(f"Attempt {attempt} started from confirmed reset config.")
                 else:  # pragma: no cover - private queue invariant
                     raise RuntimeError(f"unknown TailRL operation {operation!r}")
             except Exception as e:  # noqa: BLE001
@@ -1862,6 +2073,7 @@ class EvalRunner:
                 logger.warning("TailRL controller adapter close failed: %s", exc)
                 self._on_event("error", {"msg": f"TailRL controller close failed: {exc}"})
         self._controller_held = False
+        self._piper_policy_paused = False
 
     def _close_env(self) -> None:
         env = self._env
@@ -1884,6 +2096,34 @@ class EvalRunner:
         if self._env is None:
             self._on_event("error", {"msg": "Cannot reset: not connected. Click Connect first."})
             return
+        running = self._thread is not None and self._thread.is_alive()
+        if running:
+            with self._command_boundary_lock:
+                if self._controller_held or self._independent_controller_may_own_motion():
+                    self._hold_independent_controller("physical reset requested during HUMAN control")
+                    self._on_event(
+                        "error",
+                        {
+                            "msg": "Return-to-zero rejected while the independent HUMAN controller may own "
+                            "motion. The controller was held when supported; restart/reconnect before resetting."
+                        },
+                    )
+                    return
+                # Block and invalidate an in-flight inference before queueing
+                # reset. The final command gate also checks _reset_evt.
+                self._running.clear()
+                self._reset_evt.set()
+                self._cancel_tailrl_policy_work("physical_reset_requested")
+                if (
+                    self._uses_piper_bridge_controller()
+                    and not self._piper_policy_paused
+                    and not self._pause_piper_policy("physical reset requested")
+                ):
+                    self._reset_evt.clear()
+                    return
+            self._on_event("info", {"msg": "Return-to-zero queued."})
+            return
+
         if self._controller_held or self._independent_controller_may_own_motion():
             self._hold_independent_controller("physical reset requested during HUMAN control")
             self._on_event(
@@ -1895,22 +2135,22 @@ class EvalRunner:
             )
             return
 
-        running = self._thread is not None and self._thread.is_alive()
-        if running:
-            # Defer to the run loop: drained at the top of the next iteration
-            # so we don't race env.step() / broker.infer().
-            self._reset_evt.set()
-            self._on_event("info", {"msg": "Return-to-zero queued."})
-            return
-
         # Idle path: do it synchronously on the GUI thread, guarded by the
         # env lock. This is the same code path as the reference CLI's
         # `--reset-only` flag.
         def _do_idle_reset() -> None:
             try:
                 self._on_event("info", {"msg": "Return-to-zero (idle, synchronous) ..."})
-                with self._env_lock:
-                    self._env.reset()
+                with self._command_boundary_lock:
+                    if not self._resume_piper_policy_with_current_pose("idle physical reset"):
+                        return
+                    with self._env_lock:
+                        self._env.reset()
+                    self._assert_piper_policy_ready()
+                    if self._uses_piper_bridge_controller() and not self._pause_piper_policy(
+                        "idle physical reset completed"
+                    ):
+                        return
                 if self._broker is not None:
                     self._broker.reset()
                 with self._obs_lock:
@@ -1928,6 +2168,15 @@ class EvalRunner:
         """Reset to home, then send a direct continuous gripper command."""
         if self._env is None:
             self._on_event("error", {"msg": "Cannot debug gripper: not connected. Click Connect first."})
+            return
+        if self._tailrl_session is not None:
+            self._on_event(
+                "error",
+                {
+                    "msg": "Debug gripper is disabled for every TailRL collection session because its reset "
+                    "and command would not be rollout evidence. Disconnect TailRL before using it."
+                },
+            )
             return
         if self._controller_held or self._independent_controller_may_own_motion():
             self._hold_independent_controller("debug gripper reset requested during HUMAN control")
@@ -2338,6 +2587,73 @@ class EvalRunner:
             self._env.step(action)
         return True
 
+    def _commit_control_step(
+        self,
+        *,
+        source: _ControlSource,
+        action: np.ndarray,
+        observation_timestamp: float,
+        raw_prediction: np.ndarray | None,
+        action_conversion: Mapping[str, Any],
+        chunk_metadata: Mapping[str, Any] | None,
+        observation_ref: Mapping[str, Any] | None,
+    ) -> np.ndarray | None:
+        """Atomically re-check, publish, and account for one command boundary.
+
+        Policy inference deliberately happens outside this lock.  A GUI
+        takeover may therefore invalidate an expensive in-flight proposal,
+        but it can never freeze an autonomous boundary between publishing that
+        proposal and recording the corresponding executed command.
+        """
+
+        with self._command_boundary_lock:
+            # An acknowledgement may arrive while preprocessing or inference
+            # is blocked. Apply it at this final command boundary and discard
+            # the proposal from the old source.
+            if self._poll_tailrl_controller():
+                return None
+            if self._tailrl_transition_hold_evt.is_set():
+                return None
+            if self._stop_evt.is_set() or not self._running.is_set():
+                return None
+            if self._manual_control_evt.is_set() or self._reset_evt.is_set():
+                return None
+            if source is _ControlSource.POLICY:
+                self._assert_piper_policy_ready()
+
+            executed_action = action
+            conversion = action_conversion
+            if source is _ControlSource.POLICY:
+                # Saturate only the two physical Piper gripper commands.
+                # ``raw_prediction`` and its Flow-SDE trace remain the
+                # untouched behavior-policy sample.
+                executed_action, gripper_saturation = _saturate_policy_grippers_for_execution(action)
+                conversion = dict(action_conversion)
+                conversion["gripper_saturation"] = gripper_saturation
+
+            self._emit_gripper_status(executed_action)
+            # This is the runner's 30 Hz sampling/recording boundary.  The
+            # bridge's earlier 100 Hz hardware timestamp remains in
+            # conversion["controller_command_timestamp"].
+            command_timestamp = time.monotonic()
+            self._dispatch_control_command(source, executed_action)
+            if self._tailrl_session is not None:
+                if observation_ref is None:
+                    raise TailRLCollectionProtocolError(
+                        "TailRL control step is missing its lossless observation reference"
+                    )
+                self._tailrl_session.record_step(
+                    observation_timestamp=observation_timestamp,
+                    command_timestamp=command_timestamp,
+                    source=source,
+                    raw_prediction=raw_prediction,
+                    executed_command=executed_action,
+                    action_conversion=conversion,
+                    chunk_metadata=chunk_metadata,
+                    observation_ref=observation_ref,
+                )
+            return executed_action
+
     # ------------------------------------------------------------------ #
     def _run_loop(self) -> None:
         period = 1.0 / max(1.0, self._cfg.max_hz)
@@ -2359,8 +2675,11 @@ class EvalRunner:
                         initial_config_id=self._cfg.tailrl_reset_config_id,
                     )
                 try:
-                    with self._env_lock:
-                        self._env.reset()
+                    with self._command_boundary_lock:
+                        self._assert_piper_policy_ready()
+                        with self._env_lock:
+                            self._env.reset()
+                        self._assert_piper_policy_ready()
                 except Exception as exc:
                     if self._tailrl_session is not None and reserved_identity is not None:
                         self._tailrl_session.fail_reserved_attempt(
@@ -2390,37 +2709,46 @@ class EvalRunner:
                 self._drain_tailrl_requests()
                 self._poll_tailrl_controller()
                 if self._reset_evt.is_set():
-                    self._reset_evt.clear()
-                    if self._controller_held or self._independent_controller_may_own_motion():
-                        self._hold_independent_controller("queued physical reset reached HUMAN control")
-                        self._on_event(
-                            "error",
-                            {
-                                "msg": "Queued return-to-zero rejected because the independent HUMAN "
-                                "controller may own motion; restart/reconnect before resetting."
-                            },
-                        )
-                        continue
-                    try:
-                        self._on_event("info", {"msg": "Return-to-zero in progress ..."})
-                        if self._tailrl_session is not None and self._tailrl_session.snapshot().attempt_active:
-                            self._tailrl_session.abort_attempt(_EndReason.DATA_TRUNCATION)
-                        with self._env_lock:
-                            self._env.reset()
-                        if self._broker is not None:
-                            if self._tailrl_session is not None:
-                                self._tailrl_session.cancel_active_policy_decision(reason="physical_reset")
-                            self._broker.reset()
-                        if self._tailrl_session is not None:
-                            self._tailrl_pending_takeover_boundary_ref = None
-                            self._tailrl_transition_hold_evt.clear()
-                            self._running.clear()
-                            self._emit_tailrl_status(
-                                "Physical reset completed; confirm a reset config and start a new attempt."
+                    with self._command_boundary_lock:
+                        self._reset_evt.clear()
+                        if self._controller_held or self._independent_controller_may_own_motion():
+                            self._hold_independent_controller("queued physical reset reached HUMAN control")
+                            self._on_event(
+                                "error",
+                                {
+                                    "msg": "Queued return-to-zero rejected because the independent HUMAN "
+                                    "controller may own motion; restart/reconnect before resetting."
+                                },
                             )
-                        self._on_event("info", {"msg": "Return-to-zero done."})
-                    except Exception as e:  # noqa: BLE001
-                        self._on_event("error", {"msg": f"RTZ failed: {e}"})
+                            continue
+                        try:
+                            self._on_event("info", {"msg": "Return-to-zero in progress ..."})
+                            if not self._resume_piper_policy_with_current_pose("physical reset"):
+                                continue
+                            if self._tailrl_session is not None and self._tailrl_session.snapshot().attempt_active:
+                                self._tailrl_session.abort_attempt(_EndReason.DATA_TRUNCATION)
+                            with self._env_lock:
+                                self._env.reset()
+                            if self._broker is not None:
+                                if self._tailrl_session is not None:
+                                    self._tailrl_session.cancel_active_policy_decision(reason="physical_reset")
+                                self._broker.reset()
+                            if self._uses_piper_bridge_controller() and not self._pause_piper_policy(
+                                "physical reset completed"
+                            ):
+                                continue
+                            if self._tailrl_session is not None:
+                                self._tailrl_pending_takeover_boundary_ref = None
+                                self._tailrl_transition_hold_evt.clear()
+                                self._running.clear()
+                                self._emit_tailrl_status(
+                                    "Physical reset completed; confirm a reset config and start a new attempt."
+                                )
+                            self._on_event("info", {"msg": "Return-to-zero done."})
+                        except Exception as e:  # noqa: BLE001
+                            if self._uses_piper_bridge_controller():
+                                self._latch_piper_controller_unusable(str(e))
+                            self._on_event("error", {"msg": f"RTZ failed: {e}"})
 
                 if self._tailrl_transition_hold_evt.is_set():
                     # A physical handover can take several seconds.  Keep the
@@ -2538,43 +2866,17 @@ class EvalRunner:
                             action_conversion,
                             capture_timing,
                         )
-                    # An acknowledgement may arrive while preprocessing or
-                    # inference is blocked.  Apply it at this final command
-                    # boundary and discard the proposal from the old source.
-                    if self._poll_tailrl_controller():
+                    executed_action = self._commit_control_step(
+                        source=source,
+                        action=action_arr,
+                        observation_timestamp=observation_timestamp,
+                        raw_prediction=raw_prediction,
+                        action_conversion=action_conversion,
+                        chunk_metadata=chunk_metadata,
+                        observation_ref=observation_ref,
+                    )
+                    if executed_action is None:
                         continue
-                    if self._tailrl_transition_hold_evt.is_set():
-                        continue
-                    if self._stop_evt.is_set():
-                        break
-                    if not self._running.is_set():
-                        continue
-                    if self._manual_control_evt.is_set():
-                        continue
-                    if source is _ControlSource.POLICY:
-                        # Saturate only the two physical Piper gripper
-                        # commands.  ``raw_prediction`` and its Flow-SDE trace
-                        # remain the untouched behavior-policy sample.
-                        action_arr, gripper_saturation = _saturate_policy_grippers_for_execution(action_arr)
-                        action_conversion = dict(action_conversion)
-                        action_conversion["gripper_saturation"] = gripper_saturation
-                    self._emit_gripper_status(action_arr)
-                    # This is the runner's 30 Hz sampling/recording boundary.
-                    # The bridge's earlier 100 Hz hardware timestamp remains in
-                    # action_conversion["controller_command_timestamp"].
-                    command_timestamp = time.monotonic()
-                    self._dispatch_control_command(source, action_arr)
-                    if self._tailrl_session is not None:
-                        self._tailrl_session.record_step(
-                            observation_timestamp=observation_timestamp,
-                            command_timestamp=command_timestamp,
-                            source=source,
-                            raw_prediction=raw_prediction,
-                            executed_command=action_arr,
-                            action_conversion=action_conversion,
-                            chunk_metadata=chunk_metadata,
-                            observation_ref=observation_ref,
-                        )
                     self._step_count += 1
                     self._on_event("step", {"step": self._step_count})
                     if source is _ControlSource.POLICY:
@@ -2584,14 +2886,37 @@ class EvalRunner:
                         and self._step_count >= self._cfg.max_steps
                         and self._tailrl_session.snapshot().attempt_active
                     ):
-                        if not self._hold_independent_controller("maximum step count reached"):
+                        with self._command_boundary_lock:
                             self._running.clear()
-                            continue
-                        self._end_tailrl_attempt(self._tailrl_session, _EndReason.TIMEOUT)
-                        self._running.clear()
-                        self._emit_tailrl_status("Maximum step count reached; attempt ended as timeout.")
+                            self._cancel_tailrl_policy_work("maximum_step_count_reached")
+                            state = self._tailrl_session.snapshot().state
+                            if self._uses_piper_bridge_controller() and state is _ControlState.POLICY:
+                                if not self._pause_piper_policy("maximum step count reached"):
+                                    continue
+                            elif not self._hold_independent_controller("maximum step count reached"):
+                                continue
+                            self._end_tailrl_attempt(self._tailrl_session, _EndReason.TIMEOUT)
+                            self._emit_tailrl_status("Maximum step count reached; attempt ended as timeout.")
                 except _broker.StalePolicyResultError:
                     logger.info("Discarded a cancelled in-flight policy result")
+                    continue
+                except _TailRLControllerSafetyError as e:
+                    logger.exception("Piper controller failed its final POLICY phase gate")
+                    if self._tailrl_session is not None:
+                        self._tailrl_session.record_collection_failure(
+                            str(e),
+                            stage="piper_policy_command_gate",
+                        )
+                        self._tailrl_session.cancel_active_policy_decision(reason="piper_controller_unavailable")
+                        if self._tailrl_session.snapshot().attempt_active:
+                            self._tailrl_session.abort_attempt(_EndReason.DEVICE_INTERRUPTION)
+                    if self._broker is not None:
+                        self._broker.cancel_pending()
+                    self._running.clear()
+                    self._on_event(
+                        "error",
+                        {"msg": f"TailRL stopped before POLICY command; bridge restart/reconnect required: {e}"},
+                    )
                     continue
                 except _TailRLCaptureTimingError as e:
                     logger.exception("TailRL rejected unsafe observation capture timing")
