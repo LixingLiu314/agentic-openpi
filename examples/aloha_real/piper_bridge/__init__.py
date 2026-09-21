@@ -7,6 +7,7 @@ from .core import PHASE_FAULT
 from .core import PHASE_HUMAN
 from .core import PHASE_POLICY
 from .core import PHASE_POLICY_PAUSED
+from .core import PHASE_POLICY_RESUMING
 from .core import PHASE_READY_FOR_COMMIT
 from .core import PHASE_STANDBY
 from .core import PHASE_WAITING_OPERATOR_CONFIRMATION
@@ -27,6 +28,7 @@ __all__ = [
     "PHASE_HUMAN",
     "PHASE_POLICY",
     "PHASE_POLICY_PAUSED",
+    "PHASE_POLICY_RESUMING",
     "PHASE_READY_FOR_COMMIT",
     "PHASE_STANDBY",
     "PHASE_WAITING_OPERATOR_CONFIRMATION",

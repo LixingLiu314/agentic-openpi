@@ -24,6 +24,7 @@ from examples.aloha_real.eval_gui.eval_runner import _tailrl_session_status
 from examples.aloha_real.eval_gui.eval_runner import _validate_capture_timing
 from examples.aloha_real.eval_gui.eval_runner import _validate_tailrl_server_metadata
 from openpi.training.tailrl.collection import TAILRL_ACTION_LAYOUT
+from openpi.training.tailrl.collection import ControllerUnavailableError
 from openpi.training.tailrl.collection import JsonlCollectionLogger
 from openpi.training.tailrl.collection import MockControllerAdapter
 from openpi.training.tailrl.collection import TailRLCollectionSession
@@ -33,6 +34,36 @@ from openpi.training.tailrl.intervention import EndReason
 from openpi.training.tailrl.observation_codec import LosslessObservationStore
 from openpi.training.tailrl.reward import StagedProgress
 from openpi.training.tailrl.schema import ControlSource
+
+_POLICY_SESSION = "tailrl_policy_source:runner-test"
+_POLICY_ACK_SEMANTICS = "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+
+
+def _policy_ack(sequence: int, *, active_sides=("right",)) -> dict:
+    published = 1.0 + sequence * 0.1
+    received = published + 0.01
+    bridge = {
+        "schema_version": "tailrl_policy_applied_v1",
+        "policy_source_session": _POLICY_SESSION,
+        "policy_source_sequence": sequence,
+        "bridge_session_id": "a" * 32,
+        "puppet_command_session_id": f"tailrl_bridge_command:{'a' * 32}",
+        "puppet_command_sequence": sequence,
+        "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+        "driver_ack_receipt_monotonic": {"left": 10.0 + sequence, "right": 10.1 + sequence},
+        "active_master_sides": list(active_sides),
+        "master_jointctrl_returned": True,
+        "ack_semantics": _POLICY_ACK_SEMANTICS,
+    }
+    return {
+        "schema_version": "piper_env_command_ack_v1",
+        "source_session": _POLICY_SESSION,
+        "source_sequence": sequence,
+        "publish_monotonic_seconds": published,
+        "ack_receipt_monotonic_seconds": received,
+        "ack_semantics": _POLICY_ACK_SEMANTICS,
+        "bridge": bridge,
+    }
 
 
 class _CapabilityAdapter:
@@ -72,8 +103,8 @@ class _CapabilityAdapter:
     def poll_confirmation(self):
         return None
 
-    def confirmation_applied(self, confirmation) -> None:
-        del confirmation
+    def confirmation_applied(self, confirmation):
+        return confirmation
 
     def read_human_command(self, observation):
         del observation
@@ -201,6 +232,8 @@ class _CommandBoundaryEnv:
         self.actions: list[np.ndarray] = []
         self.policy_seeds: list[np.ndarray] = []
         self.resets = 0
+        self.last_command_ack_metadata = None
+        self._policy_sequence = 0
 
     def step(self, action) -> None:
         self.ordering.append("publish")
@@ -209,6 +242,8 @@ class _CommandBoundaryEnv:
             self.entered_step.set()
         if self.release_step is not None and not self.release_step.wait(timeout=2.0):
             raise AssertionError("test did not release the blocked command")
+        self._policy_sequence += 1
+        self.last_command_ack_metadata = _policy_ack(self._policy_sequence)
 
     def reset(self) -> None:
         self.resets += 1
@@ -216,8 +251,14 @@ class _CommandBoundaryEnv:
     def get_observation(self):
         return {"qpos": np.zeros(14, dtype=np.float64), "images": {}}
 
-    def publish_policy_seed(self, action) -> None:
+    def publish_policy_seed(self, action):
         self.policy_seeds.append(np.asarray(action).copy())
+        self._policy_sequence += 1
+        return types.SimpleNamespace(
+            source_session=_POLICY_SESSION,
+            sequence=self._policy_sequence,
+            publish_monotonic_seconds=1.0 + self._policy_sequence * 0.1,
+        )
 
     def close(self) -> None:
         self.ordering.append("env_close")
@@ -227,9 +268,10 @@ class _PiperLifecycleAdapter:
     executes_human_commands = True
     supports_policy_return = False
 
-    def __init__(self, *, readiness_error: str | None = None) -> None:
+    def __init__(self, *, readiness_error: str | None = None, pause_error: str | None = None) -> None:
         self.phase = "policy"
         self.readiness_error = readiness_error
+        self.pause_error = pause_error
         self.lifecycle: list[str] = []
 
     @property
@@ -249,6 +291,8 @@ class _PiperLifecycleAdapter:
 
     def pause_policy(self, reason: str) -> None:
         self.assert_policy_ready()
+        if self.pause_error is not None:
+            raise RuntimeError(self.pause_error)
         self.lifecycle.append(f"pause:{reason}")
         self.phase = "policy_paused"
 
@@ -257,9 +301,9 @@ class _PiperLifecycleAdapter:
         if self.phase != "policy_paused":
             raise RuntimeError(f"not POLICY-paused: {self.phase}")
 
-    def resume_policy(self) -> None:
+    def resume_policy(self, *, expected_source_session: str, expected_source_sequence: int) -> None:
         self.assert_policy_paused()
-        self.lifecycle.append("resume_policy")
+        self.lifecycle.append(f"resume_policy:{expected_source_session}:{expected_source_sequence}")
         self.phase = "policy"
 
     def hold(self, reason: str) -> None:
@@ -691,9 +735,37 @@ def test_piper_policy_pause_and_resume_use_unlogged_current_pose_seed() -> None:
         "pause:operator paused during POLICY control",
         "assert_policy_paused",
         "assert_policy_paused",
-        "resume_policy",
+        f"resume_policy:{_POLICY_SESSION}:1",
         "assert_policy_ready",
     ]
+
+
+@pytest.mark.parametrize("seed_mode", ["missing", "none"])
+def test_piper_resume_requires_exact_seed_token(seed_mode: str) -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+
+    class _SeedEnv:
+        def get_observation(self):
+            return {"qpos": np.zeros(14), "images": {}}
+
+        if seed_mode == "none":
+
+            def publish_policy_seed(self, action):
+                del action
+                return None
+
+    adapter = _PiperLifecycleAdapter()
+    adapter.phase = "policy_paused"
+    runner = _command_boundary_runner(session, _SeedEnv())
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = adapter
+    runner._piper_policy_paused = True
+
+    assert not runner._resume_piper_policy_with_current_pose("test invalid seed")
+    assert runner._controller_held
+    assert adapter.phase == "fault"
+    assert any(item.startswith("hold:POLICY resume failed") for item in adapter.lifecycle)
 
 
 def test_piper_policy_end_is_recoverable_pause_not_irreversible_hold() -> None:
@@ -715,6 +787,86 @@ def test_piper_policy_end_is_recoverable_pause_not_irreversible_hold() -> None:
     assert session.records == []
 
 
+def test_each_same_connection_new_attempt_resets_handler_episode_state() -> None:
+    class _Handler:
+        def __init__(self) -> None:
+            self.reset_count = 0
+            self.episode_cache = "stale"
+
+        def reset(self) -> None:
+            self.reset_count += 1
+            self.episode_cache = "fresh"
+
+    class _Session:
+        def __init__(self, handler: _Handler) -> None:
+            self.handler = handler
+            self.active = False
+            self.begin_reset_counts: list[int] = []
+
+        def snapshot(self):
+            return types.SimpleNamespace(attempt_active=self.active)
+
+        def reserve_attempt(self, **kwargs):
+            return dict(kwargs)
+
+        def fail_reserved_attempt(self, identity, *, error):
+            raise AssertionError((identity, error))
+
+        def begin_reserved_attempt(self, identity, **kwargs):
+            del identity, kwargs
+            assert self.handler.episode_cache == "fresh"
+            self.begin_reset_counts.append(self.handler.reset_count)
+            self.active = True
+            return len(self.begin_reset_counts)
+
+    class _Env:
+        def __init__(self) -> None:
+            self.reset_count = 0
+
+        def reset(self):
+            self.reset_count += 1
+            return types.SimpleNamespace(observation={"qpos": np.zeros(14), "images": {}})
+
+    handler = _Handler()
+    session = _Session(handler)
+    runner = object.__new__(EvalRunner)
+    runner._cfg = RunnerConfig(tailrl_collection=True)
+    runner._tailrl_session = session
+    runner._tailrl_requests = queue.Queue()
+    runner._command_boundary_lock = threading.RLock()
+    runner._env_lock = threading.Lock()
+    runner._handler_lock = threading.Lock()
+    runner._obs_lock = threading.Lock()
+    runner._handler = handler
+    runner._env = _Env()
+    runner._controller_adapter = _CapabilityAdapter()
+    runner._controller_held = False
+    runner._piper_policy_paused = False
+    runner._tailrl_pending_takeover_boundary_ref = None
+    runner._running = threading.Event()
+    runner._emit_tailrl_status = lambda message: None
+
+    for attempt_index in range(2):
+        handler.episode_cache = f"stale-{attempt_index}"
+        session.active = False
+        runner._tailrl_requests.put(
+            (
+                "new_attempt",
+                {
+                    "group_id": "group-a",
+                    "initial_config_id": f"fixture-{attempt_index}",
+                    "reset_confirmed": True,
+                    "confirmed_by": "operator",
+                },
+            )
+        )
+        runner._drain_tailrl_requests()
+
+    assert handler.reset_count == 2
+    assert session.begin_reset_counts == [1, 2]
+    assert runner._env.reset_count == 2
+
+
 @pytest.mark.parametrize("readiness_error", ["bridge disconnected", "bridge phase=fault"])
 def test_piper_final_policy_gate_rejects_disconnect_or_fault_without_publish_or_record(readiness_error: str) -> None:
     ordering: list[str] = []
@@ -734,6 +886,159 @@ def test_piper_final_policy_gate_rejects_disconnect_or_fault_without_publish_or_
     assert env.actions == []
     assert session.records == []
     assert any(item.startswith("hold:Piper POLICY readiness failed") for item in adapter.lifecycle)
+
+
+def test_piper_policy_record_persists_exact_apply_ack() -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    runner = _command_boundary_runner(session, env)
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = _PiperLifecycleAdapter()
+
+    result = _commit_test_policy_action(runner)
+
+    assert result is not None
+    assert ordering == ["publish", "record"]
+    record = session.records[0]
+    ack = record["action_conversion"]["policy_apply_ack"]
+    assert ack["source_session"] == _POLICY_SESSION
+    assert ack["source_sequence"] == 1
+    assert ack["bridge"]["active_master_sides"] == ["right"]
+    assert record["command_timestamp"] == ack["ack_receipt_monotonic_seconds"]
+
+
+@pytest.mark.parametrize("pause_error", [None, "no successfully applied command"])
+def test_policy_step_ack_failure_pauses_or_irreversibly_holds_before_return(pause_error: str | None) -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+
+    class _FailingEnv(_CommandBoundaryEnv):
+        def step(self, action) -> None:
+            self.ordering.append("publish")
+            self.actions.append(np.asarray(action).copy())
+            raise RuntimeError("exact ACK timed out")
+
+    env = _FailingEnv(ordering)
+    adapter = _PiperLifecycleAdapter(pause_error=pause_error)
+    runner = _command_boundary_runner(session, env)
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = adapter
+
+    with pytest.raises(RuntimeError, match="exact ACK timed out"):
+        _commit_test_policy_action(runner)
+
+    assert not runner._running.is_set()
+    assert session.records == []
+    assert len(env.actions) == 1
+    assert _commit_test_policy_action(runner) is None
+    assert len(env.actions) == 1
+    if pause_error is None:
+        assert runner._piper_policy_paused
+        assert adapter.phase == "policy_paused"
+    else:
+        assert runner._controller_held
+        assert adapter.phase == "fault"
+
+
+def test_policy_record_failure_pauses_after_exact_apply_ack() -> None:
+    ordering: list[str] = []
+
+    class _FailingRecordSession(_CommandBoundarySession):
+        def record_step(self, **kwargs) -> None:
+            del kwargs
+            self.ordering.append("record_failed")
+            raise OSError("disk full")
+
+    session = _FailingRecordSession(ordering)
+    env = _CommandBoundaryEnv(ordering)
+    adapter = _PiperLifecycleAdapter()
+    runner = _command_boundary_runner(session, env)
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = adapter
+
+    with pytest.raises(OSError, match="disk full"):
+        _commit_test_policy_action(runner)
+
+    assert ordering == ["publish", "record_failed"]
+    assert adapter.phase == "policy_paused"
+    assert runner._piper_policy_paused
+    assert not runner._running.is_set()
+
+
+def test_external_human_record_uses_real_hardware_ack_timestamp() -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    session.state = ControlState.HUMAN
+    env = _CommandBoundaryEnv(ordering)
+    adapter = _CapabilityAdapter(executes_human_commands=True)
+    runner = _command_boundary_runner(session, env)
+    runner._controller_adapter = adapter
+    action = np.zeros(14, dtype=np.float64)
+
+    result = runner._commit_control_step(
+        source=ControlSource.HUMAN,
+        action=action,
+        observation_timestamp=1.0,
+        raw_prediction=None,
+        action_conversion={"name": "human", "controller_command_timestamp": 1.25},
+        chunk_metadata=None,
+        observation_ref={"artifact": "human"},
+    )
+
+    assert result is not None
+    assert session.records[0]["command_timestamp"] == pytest.approx(1.25)
+    assert env.actions == []
+
+
+def test_human_command_alignment_timeout_holds_and_records_nothing() -> None:
+    ordering: list[str] = []
+
+    class _HumanSession(_CommandBoundarySession):
+        def read_human_command(self, observation):
+            del observation
+            raise ControllerUnavailableError("timed out waiting for post-observation command")
+
+    session = _HumanSession(ordering)
+    session.state = ControlState.HUMAN
+    adapter = _CapabilityAdapter(executes_human_commands=True)
+    runner = _command_boundary_runner(session, _CommandBoundaryEnv(ordering))
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._controller_adapter = adapter
+
+    with pytest.raises(ControllerUnavailableError, match="post-observation"):
+        runner._read_human_command_for_observation(
+            {"capture_timing": {"snapshot_monotonic_seconds": 1.0}},
+            1.0,
+        )
+
+    assert session.records == []
+    assert not runner._running.is_set()
+    assert runner._controller_held
+    assert adapter.lifecycle == ["hold:HUMAN command/observation alignment failed"]
+
+
+def test_external_human_pre_observation_timestamp_is_rejected_and_held() -> None:
+    ordering: list[str] = []
+    session = _CommandBoundarySession(ordering)
+    session.state = ControlState.HUMAN
+    adapter = _CapabilityAdapter(executes_human_commands=True)
+    runner = _command_boundary_runner(session, _CommandBoundaryEnv(ordering))
+    runner._controller_adapter = adapter
+
+    with pytest.raises(TailRLCollectionProtocolError, match="predates"):
+        runner._commit_control_step(
+            source=ControlSource.HUMAN,
+            action=np.zeros(14),
+            observation_timestamp=2.0,
+            raw_prediction=None,
+            action_conversion={"controller_command_timestamp": 1.9},
+            chunk_metadata=None,
+            observation_ref={"artifact": "human"},
+        )
+
+    assert session.records == []
+    assert runner._controller_held
 
 
 def test_stop_pauses_piper_policy_before_waiting_for_worker() -> None:
@@ -782,6 +1087,8 @@ def test_stop_pauses_piper_policy_before_waiting_for_worker() -> None:
     runner._controller_connect_attempted = True
     runner._controller_connected = True
     runner._running.set()
+    runner._reset_evt.set()
+    runner._tailrl_requests.put(("end", {"reason": EndReason.FAILURE}))
 
     runner.stop()
 
@@ -790,6 +1097,8 @@ def test_stop_pauses_piper_policy_before_waiting_for_worker() -> None:
     assert lifecycle[0] == "wake"
     assert "join_after_pause" in lifecycle
     assert runner._thread is None
+    assert not runner._reset_evt.is_set()
+    assert runner._tailrl_requests.empty()
 
 
 def test_debug_gripper_is_rejected_for_any_tailrl_session_without_reset_or_step() -> None:
@@ -853,6 +1162,7 @@ def test_debug_gripper_remains_available_in_ordinary_eval() -> None:
 
 def test_controller_factory_is_opt_in_and_piper_uses_independent_policy_topics():
     assert RunnerConfig().gripper_open == pytest.approx(0.1)
+    assert RunnerConfig().tailrl_piper_connect_timeout == pytest.approx(15.0)
     disabled = RunnerConfig(
         tailrl_collection=False,
         tailrl_controller_backend="piper_bridge",
@@ -991,6 +1301,8 @@ def test_runner_connects_and_closes_controller_once_before_ros_env(monkeypatch, 
         lifecycle.append("env_open")
         command_topics["left"] = kwargs["cmd_left_topic"]
         command_topics["right"] = kwargs["cmd_right_topic"]
+        command_topics["require_policy_applied_ack"] = kwargs["require_policy_applied_ack"]
+        command_topics["expected_active_master_sides"] = kwargs["expected_active_master_sides"]
         return _Env()
 
     monkeypatch.setattr(_eval_runner._ws, "WebsocketClientPolicy", _Policy)
@@ -1027,6 +1339,8 @@ def test_runner_connects_and_closes_controller_once_before_ros_env(monkeypatch, 
     assert command_topics == {
         "left": "/tailrl/policy_target_left",
         "right": "/tailrl/policy_target_right",
+        "require_policy_applied_ack": True,
+        "expected_active_master_sides": ("right",),
     }
     assert lifecycle == ["env_open", "adapter_connect"]
 

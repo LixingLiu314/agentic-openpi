@@ -327,6 +327,36 @@ def test_human_control_is_not_effective_or_logged_before_hardware_commit_ack(tmp
     assert not any(record["record_type"] == "control_effective" for record in _records(tmp_path))
 
 
+def test_control_effective_uses_actual_hardware_commit_boundary(tmp_path):
+    class _AppliedBoundaryController(MockControllerAdapter):
+        def confirmation_applied(self, confirmation):
+            super().confirmation_applied(confirmation)
+            return ControllerConfirmation(
+                request_id=confirmation.request_id,
+                target_state=confirmation.target_state,
+                effective_at=confirmation.effective_at + 0.25,
+                effective_command_seq=confirmation.effective_command_seq,
+            )
+
+    clock = _Clock()
+    controller = _AppliedBoundaryController(clock=clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    session.request_takeover(timestamp=clock.advance())
+    ready = controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+
+    applied = session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
+
+    assert applied is not None
+    assert applied.effective_at == pytest.approx(ready.effective_at + 0.25)
+    effective_record = next(record for record in _records(tmp_path) if record["record_type"] == "control_effective")
+    assert effective_record["monotonic_timestamp"] == pytest.approx(applied.effective_at)
+    assert effective_record["change"]["effective_at"] == pytest.approx(applied.effective_at)
+
+
 def test_takeover_boundary_is_frozen_before_hardware_request_and_reused_at_ack(tmp_path):
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)

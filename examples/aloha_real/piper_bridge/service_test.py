@@ -39,6 +39,8 @@ class _Snapshot:
     policy_action_timestamp: float | None
     master_feedback: dict
     puppet_feedback: dict
+    policy_source_session: str | None = None
+    policy_source_sequence: int | None = None
 
 
 class _Hardware:
@@ -47,12 +49,20 @@ class _Hardware:
         self.events = [] if events is None else events
         self.apply_error = None
         self.closed = False
+        self.command_sequence = 0
+        self.policy_ack_updates = 0
+        self._last_apply_metadata = None
+        self._last_policy_applied_metadata = None
+        self._policy_snapshot_consumed = False
 
     def validate_ready(self, now=None) -> None:
         self.events.append(("validate", now))
 
     def refresh(self):
         self.events.append(("refresh",))
+        if self.snapshot.policy_action is not None and self._policy_snapshot_consumed:
+            return _Snapshot(None, None, self.snapshot.master_feedback, self.snapshot.puppet_feedback)
+        self._policy_snapshot_consumed = self.snapshot.policy_action is not None
         return self.snapshot
 
     def standby(self, sides) -> None:
@@ -62,6 +72,53 @@ class _Hardware:
         self.events.append(("apply", intent.source))
         if self.apply_error is not None:
             raise self.apply_error
+        self.command_sequence += 1
+        is_policy = intent.source == "policy"
+        receipts = {"left": 10.0 + self.command_sequence, "right": 10.5 + self.command_sequence}
+        semantics = (
+            "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+            if is_policy
+            else "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+        )
+        self._last_apply_metadata = {
+            "source": intent.source,
+            "bridge_command_sequence": self.command_sequence,
+            "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+            "driver_ack_receipt_monotonic": receipts,
+            "active_master_sides": ["right"] if is_policy else [],
+            "master_jointctrl_returned": is_policy,
+            "ack_semantics": semantics,
+        }
+        token = (intent.policy_source_session, intent.policy_source_sequence)
+        previous = None
+        if self._last_policy_applied_metadata is not None:
+            previous = (
+                self._last_policy_applied_metadata["policy_source_session"],
+                self._last_policy_applied_metadata["policy_source_sequence"],
+            )
+        if is_policy and token != previous:
+            self.policy_ack_updates += 1
+            self._last_policy_applied_metadata = {
+                "schema_version": "tailrl_policy_applied_v1",
+                "policy_source_session": intent.policy_source_session,
+                "policy_source_sequence": intent.policy_source_sequence,
+                "bridge_session_id": "a" * 32,
+                "puppet_command_session_id": f"tailrl_bridge_command:{'a' * 32}",
+                "puppet_command_sequence": self.command_sequence,
+                "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+                "driver_ack_receipt_monotonic": receipts,
+                "active_master_sides": ["right"],
+                "master_jointctrl_returned": True,
+                "ack_semantics": semantics,
+            }
+
+    @property
+    def last_apply_metadata(self):
+        return self._last_apply_metadata
+
+    @property
+    def last_policy_applied_metadata(self):
+        return self._last_policy_applied_metadata
 
     def fail_closed(self, reason="") -> None:
         self.events.append(("fail_closed", reason))
@@ -119,7 +176,14 @@ def _feedback(clock: _Clock):
 def test_real_core_policy_cycle_refreshes_feedback_then_applies() -> None:
     clock = _Clock()
     master, puppet = _feedback(clock)
-    snapshot = _Snapshot((0.0,) * 14, clock(), {"right": master}, {"right": puppet})
+    snapshot = _Snapshot(
+        (0.0,) * 14,
+        clock(),
+        {"right": master},
+        {"right": puppet},
+        "tailrl_policy_source:service-test",
+        1,
+    )
     hardware = _Hardware(snapshot)
     client = _Client()
     core = BridgeCore(BridgeConfig(), clock=clock)
@@ -134,6 +198,30 @@ def test_real_core_policy_cycle_refreshes_feedback_then_applies() -> None:
     assert core.phase == "policy"
 
 
+def test_same_policy_token_repeats_four_driver_writes_but_one_source_ack() -> None:
+    clock = _Clock()
+    master, puppet = _feedback(clock)
+    hardware = _Hardware(
+        _Snapshot(
+            (0.0,) * 14,
+            clock(),
+            {"right": master},
+            {"right": puppet},
+            "tailrl_policy_source:service-repeat",
+            1,
+        )
+    )
+    service = BridgeService(BridgeCore(BridgeConfig(), clock=clock), hardware, _Client(), clock=clock)
+    service.start()
+
+    for _ in range(4):
+        service.step()
+        clock.advance(0.01)
+
+    assert hardware.command_sequence == 4
+    assert hardware.policy_ack_updates == 1
+
+
 class _CoreWithHumanTick:
     def __init__(self) -> None:
         self.config = SimpleNamespace(servo_rate_hz=100.0)
@@ -142,8 +230,8 @@ class _CoreWithHumanTick:
     def status_message(self, now):
         return {"message_type": "status", "phase": "human", "status_timestamp": now}
 
-    def set_policy_action(self, action, timestamp):
-        del action, timestamp
+    def set_policy_action(self, action, timestamp, source_session, source_sequence):
+        del action, timestamp, source_session, source_sequence
 
     def update_master_feedback(self, side, feedback):
         del side, feedback
@@ -161,19 +249,25 @@ class _CoreWithHumanTick:
             phase="human",
             servo_intent=ServoIntent(action=action, source="human", timestamp=now),
             standby_sides=(),
-            outbound_messages=(
-                {
-                    "message_type": "commit_ack",
-                    "request_id": 7,
-                    "requested_command_seq": 42,
-                    "hardware_command_timestamp": now,
-                },
-                {
-                    "message_type": "human_command",
-                    "action": list(action),
-                    "hardware_command_timestamp": now,
-                },
-            ),
+            outbound_messages=(),
+        )
+
+    def confirm_hardware_apply(self, intent, apply_metadata, policy_applied_metadata, now):
+        del intent, policy_applied_metadata
+        return (
+            {
+                "message_type": "commit_ack",
+                "request_id": 7,
+                "requested_command_seq": 42,
+                "hardware_command_timestamp": now,
+                "hardware_apply": dict(apply_metadata),
+            },
+            {
+                "message_type": "human_command",
+                "action": [0.0] * 14,
+                "hardware_command_timestamp": now,
+                "hardware_apply": dict(apply_metadata),
+            },
         )
 
     def report_fault(self, reason, now):
@@ -183,6 +277,46 @@ class _CoreWithHumanTick:
     def close(self, reason, now):
         self.fault = reason
         return self.status_message(now)
+
+
+class _CoreWithResumeTick(_CoreWithHumanTick):
+    def status_message(self, now):
+        return {"message_type": "status", "phase": "policy_resuming", "status_timestamp": now}
+
+    def tick(self, now):
+        return TickResult(
+            phase="policy_resuming",
+            servo_intent=ServoIntent(
+                action=(0.0,) * 14,
+                source="policy",
+                timestamp=now,
+                policy_source_session="tailrl_policy_source:resume-order",
+                policy_source_sequence=2,
+            ),
+            standby_sides=(),
+            outbound_messages=({"message_type": "status", "phase": "policy_resuming", "status_timestamp": now},),
+        )
+
+    def confirm_hardware_apply(self, intent, apply_metadata, policy_applied_metadata, now):
+        del intent, apply_metadata, policy_applied_metadata
+        return ({"message_type": "status", "phase": "policy", "status_timestamp": now},)
+
+
+def test_resume_confirmation_status_is_last_in_service_batch() -> None:
+    events = []
+    clock = _Clock()
+    hardware = _Hardware(_Snapshot(None, None, {}, {}), events)
+    client = _Client(events)
+    service = BridgeService(_CoreWithResumeTick(), hardware, client, clock=clock)
+    service.start()
+    client.sent.clear()
+    events.clear()
+
+    service.step()
+
+    statuses = [message for message in client.sent if message["message_type"] == "status"]
+    assert [status["phase"] for status in statuses] == ["policy_resuming", "policy"]
+    assert statuses[-1]["phase"] == "policy"
 
 
 def test_human_message_is_sent_only_after_hardware_apply() -> None:

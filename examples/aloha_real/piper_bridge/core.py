@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
-PROTOCOL_VERSION = "tailrl_piper_bridge_v2"
+PROTOCOL_VERSION = "tailrl_piper_bridge_v3"
 ACTION_DIM = 14
 SIDE_ORDER = ("left", "right")
 GRIPPER_INDICES = (6, 13)
@@ -33,6 +33,7 @@ GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
 
 PHASE_POLICY = "policy"
 PHASE_POLICY_PAUSED = "policy_paused"
+PHASE_POLICY_RESUMING = "policy_resuming"
 PHASE_STANDBY = "standby"
 PHASE_WAITING_TEACH = "waiting_teach"
 PHASE_WAITING_OPERATOR_CONFIRMATION = "waiting_operator_confirmation"
@@ -237,6 +238,8 @@ class ServoIntent:
     source: str
     timestamp: float
     fail_closed: bool = False
+    policy_source_session: Optional[str] = None
+    policy_source_sequence: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -279,11 +282,24 @@ class BridgeCore:
         self._policy_action: Optional[Tuple[float, ...]] = None
         self._policy_action_timestamp: Optional[float] = None
         self._policy_action_generation = 0
+        self._policy_source_session: Optional[str] = None
+        self._policy_source_sequence: Optional[int] = None
         self._hold_action: Optional[Tuple[float, ...]] = None
         self._last_servo_action: Optional[Tuple[float, ...]] = None
+        self._last_applied_action: Optional[Tuple[float, ...]] = None
+        self._last_applied_policy_source_session: Optional[str] = None
+        self._last_applied_policy_source_sequence: Optional[int] = None
+        self._last_bridge_command_sequence: Optional[int] = None
+        self._pending_servo_intent: Optional[ServoIntent] = None
         self._policy_pause_generation = 0
         self._policy_pause_action_generation: Optional[int] = None
+        self._policy_pause_source_session: Optional[str] = None
+        self._policy_pause_source_sequence: Optional[int] = None
+        self._pending_policy_resume_source_session: Optional[str] = None
+        self._pending_policy_resume_source_sequence: Optional[int] = None
         self._last_resumed_policy_pause_generation = 0
+        self._last_resumed_policy_source_session: Optional[str] = None
+        self._last_resumed_policy_source_sequence: Optional[int] = None
         self._pending_human_commit: Optional[_PendingRequest] = None
 
         self._standby_stable_since: Optional[float] = None
@@ -313,7 +329,13 @@ class BridgeCore:
         with self._lock:
             return self._fault
 
-    def set_policy_action(self, action: Sequence[float], timestamp: Optional[float] = None) -> None:
+    def set_policy_action(
+        self,
+        action: Sequence[float],
+        timestamp: Optional[float],
+        source_session: str,
+        source_sequence: int,
+    ) -> None:
         """Record the latest 14-D policy target.
 
         The target is frozen at HUMAN prepare time.  Later policy updates do
@@ -323,6 +345,7 @@ class BridgeCore:
         now = self._resolve_time(timestamp)
         try:
             converted = _validate_vector(action, ACTION_DIM, "policy action")
+            session, sequence = self._validate_policy_source_token(source_session, source_sequence)
         except (TypeError, ValueError) as exc:
             with self._lock:
                 self._enter_fault(f"invalid policy action: {exc}")
@@ -330,10 +353,22 @@ class BridgeCore:
         with self._lock:
             if self._phase in (PHASE_FAULT, PHASE_CLOSED):
                 return
+            if self._policy_source_session is not None and session != self._policy_source_session:
+                self._enter_fault("policy source session changed without a bridge restart")
+                raise ValueError("policy source session changed without a bridge restart")
+            if self._policy_source_sequence is not None and sequence <= self._policy_source_sequence:
+                self._enter_fault(
+                    f"policy source sequence must strictly increase ({sequence} <= {self._policy_source_sequence})"
+                )
+                raise ValueError(
+                    f"policy source sequence must strictly increase ({sequence} <= {self._policy_source_sequence})"
+                )
             self._policy_action = converted
             self._policy_action_timestamp = now
             self._policy_action_generation += 1
-            if self._phase == PHASE_POLICY_PAUSED:
+            self._policy_source_session = session
+            self._policy_source_sequence = sequence
+            if self._phase in (PHASE_POLICY_PAUSED, PHASE_POLICY_RESUMING):
                 # Publish a prompt status ACK for a post-pause no-motion seed.
                 self._status_dirty = True
 
@@ -421,7 +456,11 @@ class BridgeCore:
 
             servo_intent = None
             if self._force_servo or self._servo_due(current_time):
+                if self._pending_servo_intent is not None:
+                    self._enter_fault("previous servo intent has no successful hardware.apply acknowledgement")
                 servo_intent = self._make_servo_intent(current_time)
+                if servo_intent is not None and not servo_intent.fail_closed:
+                    self._pending_servo_intent = servo_intent
                 self._force_servo = False
                 self._next_servo_at = current_time + 1.0 / self._config.servo_rate_hz
 
@@ -432,15 +471,6 @@ class BridgeCore:
             )
             if self._status_dirty or heartbeat_due:
                 messages.append(self._emit_status(current_time))
-            if servo_intent is not None and servo_intent.source == "human":
-                human_message = self._human_command_message(servo_intent)
-                pending_commit = self._pending_human_commit
-                if pending_commit is not None:
-                    messages.append(self._human_commit_ack_message(pending_commit, servo_intent))
-                    human_message["commit_request_id"] = pending_commit.request_id
-                    human_message["commit_requested_command_seq"] = pending_commit.requested_command_seq
-                    self._pending_human_commit = None
-                messages.append(human_message)
 
             return TickResult(
                 phase=self._phase,
@@ -448,6 +478,92 @@ class BridgeCore:
                 standby_sides=standby_sides,
                 outbound_messages=tuple(messages),
             )
+
+    def confirm_hardware_apply(
+        self,
+        intent: ServoIntent,
+        apply_metadata: Mapping[str, Any],
+        policy_applied_metadata: Optional[Mapping[str, Any]] = None,
+        now: Optional[float] = None,
+    ) -> Tuple[Dict[str, Any], ...]:
+        """Commit one intent only after the backend proves both SDK writes.
+
+        ``tick`` proposes an intent; this method is the sole point that makes
+        it an applied command in the protocol state.  The service calls it
+        synchronously after ``hardware.apply`` returns and before publishing
+        any IPC messages derived from that tick.
+        """
+
+        current_time = self._resolve_time(now)
+        with self._lock:
+            if not isinstance(intent, ServoIntent) or intent != self._pending_servo_intent:
+                raise ValueError("hardware apply acknowledgement does not match the pending servo intent")
+            normalized_apply = self._validate_hardware_apply_metadata(apply_metadata, intent.source)
+            command_sequence = normalized_apply["bridge_command_sequence"]
+            if (
+                self._last_bridge_command_sequence is not None
+                and command_sequence <= self._last_bridge_command_sequence
+            ):
+                raise ValueError("hardware apply bridge command sequence did not strictly advance")
+            normalized_policy = None
+            if intent.source == "policy":
+                token_is_new = (intent.policy_source_session, intent.policy_source_sequence) != (
+                    self._last_applied_policy_source_session,
+                    self._last_applied_policy_source_sequence,
+                )
+                if token_is_new:
+                    normalized_policy = self._validate_policy_applied_metadata(policy_applied_metadata, intent)
+                    if normalized_policy["puppet_command_sequence"] != normalized_apply["bridge_command_sequence"]:
+                        raise ValueError("policy and hardware apply acknowledgements identify different commands")
+                    if normalized_policy["driver_boot_ids"] != normalized_apply["driver_boot_ids"]:
+                        raise ValueError("policy and hardware apply acknowledgements identify different driver boots")
+                    if (
+                        normalized_policy["driver_ack_receipt_monotonic"]
+                        != normalized_apply["driver_ack_receipt_monotonic"]
+                    ):
+                        raise ValueError(
+                            "policy and hardware apply acknowledgements identify different driver receipts"
+                        )
+                if self._phase == PHASE_POLICY_RESUMING:
+                    expected = (
+                        self._pending_policy_resume_source_session,
+                        self._pending_policy_resume_source_sequence,
+                    )
+                    actual = (intent.policy_source_session, intent.policy_source_sequence)
+                    if actual != expected:
+                        raise ValueError("applied POLICY resume token differs from the requested seed token")
+
+            self._pending_servo_intent = None
+            self._last_applied_action = intent.action
+            self._last_bridge_command_sequence = command_sequence
+            messages = []
+            if intent.source == "policy":
+                if token_is_new:
+                    self._last_applied_policy_source_session = intent.policy_source_session
+                    self._last_applied_policy_source_sequence = intent.policy_source_sequence
+                    self._status_dirty = True
+                if self._phase == PHASE_POLICY_RESUMING:
+                    self._last_resumed_policy_pause_generation = self._policy_pause_generation
+                    self._last_resumed_policy_source_session = intent.policy_source_session
+                    self._last_resumed_policy_source_sequence = intent.policy_source_sequence
+                    self._pending_policy_resume_source_session = None
+                    self._pending_policy_resume_source_sequence = None
+                    self._policy_pause_action_generation = None
+                    self._policy_pause_source_session = None
+                    self._policy_pause_source_sequence = None
+                    self._hold_action = None
+                    self._set_phase(PHASE_POLICY, "POLICY resumed after the exact no-motion seed was applied")
+                    messages.append(self._emit_status(current_time))
+            elif intent.source == "human":
+                human_message = self._human_command_message(intent, normalized_apply)
+                pending_commit = self._pending_human_commit
+                if pending_commit is not None:
+                    messages.append(self._human_commit_ack_message(pending_commit, intent, normalized_apply))
+                    human_message["commit_request_id"] = pending_commit.request_id
+                    human_message["commit_requested_command_seq"] = pending_commit.requested_command_seq
+                    self._pending_human_commit = None
+                messages.append(human_message)
+            return tuple(messages)
 
     def _handle_client_message(self, payload: Mapping[str, Any], now: float) -> None:
         if not isinstance(payload, Mapping):
@@ -480,7 +596,11 @@ class BridgeCore:
                     raise ValueError("policy_pause reason must be a non-empty string")
                 self._handle_policy_pause(generation, reason.strip(), now)
             else:
-                self._handle_policy_resume(generation, now)
+                session, sequence = self._validate_policy_source_token(
+                    payload.get("expected_policy_source_session"),
+                    payload.get("expected_policy_source_sequence"),
+                )
+                self._handle_policy_resume(generation, session, sequence, now)
             return
 
         self._validate_active_sides(payload.get("active_sides"))
@@ -504,35 +624,48 @@ class BridgeCore:
                 f"pause_generation must advance exactly once from {self._policy_pause_generation} "
                 f"to {self._policy_pause_generation + 1}"
             )
-        if self._last_servo_action is None:
-            raise ValueError("policy_pause requires an already-issued policy command")
+        if self._last_applied_action is None:
+            raise ValueError("policy_pause requires a successfully applied policy command")
+        if self._last_applied_policy_source_session is None or self._last_applied_policy_source_sequence is None:
+            raise ValueError("policy_pause requires a successfully applied policy source token")
         problem = self._feedback_problem(now)
         if problem:
             raise ValueError(problem)
         self._policy_pause_generation = generation
         self._policy_pause_action_generation = self._policy_action_generation
-        self._hold_action = self._last_servo_action
+        self._policy_pause_source_session = self._last_applied_policy_source_session
+        self._policy_pause_source_sequence = self._last_applied_policy_source_sequence
+        self._hold_action = self._last_applied_action
         self._set_phase(PHASE_POLICY_PAUSED, f"POLICY paused at an applied command boundary: {reason}")
 
-    def _handle_policy_resume(self, generation: int, now: float) -> None:
+    def _handle_policy_resume(
+        self,
+        generation: int,
+        expected_source_session: str,
+        expected_source_sequence: int,
+        now: float,
+    ) -> None:
         if self._pending is not None or self._pending_human_commit is not None:
             raise ValueError("policy_resume is invalid while a control request is pending")
         if self._phase != PHASE_POLICY_PAUSED:
             raise ValueError("policy_resume is only valid from policy_paused")
         if generation != self._policy_pause_generation:
             raise ValueError("policy_resume pause_generation does not match the active pause")
-        baseline = self._policy_pause_action_generation
-        if baseline is None or self._policy_action_generation <= baseline:
-            raise ValueError("policy_resume requires a new ROS policy target received after policy_pause")
-        if self._policy_action is None:
-            raise ValueError("policy_resume has no finite policy target")
+        if self._policy_action is None or self._policy_source_session is None or self._policy_source_sequence is None:
+            raise ValueError("policy_resume has no finite sequenced policy target")
+        received = (self._policy_source_session, self._policy_source_sequence)
+        expected = (expected_source_session, expected_source_sequence)
+        if received != expected:
+            raise ValueError("policy_resume expected seed token does not match the latest received policy target")
+        paused = (self._policy_pause_source_session, self._policy_pause_source_sequence)
+        if paused[0] != expected_source_session or paused[1] is None or expected_source_sequence <= paused[1]:
+            raise ValueError("policy_resume seed token must be newer than the successfully applied pause token")
         problem = self._feedback_problem(now)
         if problem:
             raise ValueError(problem)
-        self._last_resumed_policy_pause_generation = generation
-        self._policy_pause_action_generation = None
-        self._hold_action = None
-        self._set_phase(PHASE_POLICY, "POLICY resumed after a fresh no-motion seed")
+        self._pending_policy_resume_source_session = expected_source_session
+        self._pending_policy_resume_source_sequence = expected_source_sequence
+        self._set_phase(PHASE_POLICY_RESUMING, "applying the exact no-motion seed before POLICY resume ACK")
 
     def _handle_prepare(self, request: _PendingRequest, now: float) -> None:
         if self._pending is not None:
@@ -543,7 +676,7 @@ class BridgeCore:
             problem = self._feedback_problem(now)
             if problem:
                 raise ValueError(problem)
-            if self._last_servo_action is None:
+            if self._last_applied_action is None:
                 raise ValueError("no previously applied policy action is available to freeze")
             self._pending = request
             # A ROS callback may have received the next target after the last
@@ -551,7 +684,7 @@ class BridgeCore:
             # that tick, never the merely received target, so prepare cannot
             # jump one unaccounted POLICY command ahead of the runner's
             # durable boundary.
-            self._hold_action = self._last_servo_action
+            self._hold_action = self._last_applied_action
             self._standby_stable_since = None
             self._teach_stable_since = None
             self._alignment_settled_since = None
@@ -612,7 +745,7 @@ class BridgeCore:
         self._pending = None
 
     def _advance_state(self, now: float) -> None:
-        if self._phase == PHASE_POLICY:
+        if self._phase in (PHASE_POLICY, PHASE_POLICY_RESUMING):
             if self._policy_action is not None:
                 problem = self._feedback_problem(now)
                 if problem:
@@ -688,7 +821,7 @@ class BridgeCore:
                 self._enter_fault(follow_problem)
 
     def _make_servo_intent(self, now: float) -> Optional[ServoIntent]:
-        if self._phase == PHASE_POLICY:
+        if self._phase in (PHASE_POLICY, PHASE_POLICY_RESUMING):
             action = self._policy_action
             source = "policy"
             fail_closed = False
@@ -711,9 +844,9 @@ class BridgeCore:
             fail_closed = False
         else:
             # Never turn a merely received policy target into a command while
-            # failing closed.  Only an already-issued target (or a takeover
-            # hold frozen after healthy feedback checks) is safe to retain.
-            action = self._last_servo_action or self._hold_action
+            # failing closed. Only a successfully applied target is safe to
+            # retain while the backend moves its masters to standby.
+            action = self._last_applied_action or self._hold_action
             source = "fail_closed"
             fail_closed = True
 
@@ -721,7 +854,14 @@ class BridgeCore:
             return None
         if action is not None:
             self._last_servo_action = action
-        return ServoIntent(action=action, source=source, timestamp=now, fail_closed=fail_closed)
+        return ServoIntent(
+            action=action,
+            source=source,
+            timestamp=now,
+            fail_closed=fail_closed,
+            policy_source_session=self._policy_source_session if source == "policy" else None,
+            policy_source_sequence=self._policy_source_sequence if source == "policy" else None,
+        )
 
     def _next_alignment_action(self) -> Tuple[float, ...]:
         current = self._alignment_command
@@ -768,7 +908,10 @@ class BridgeCore:
                 if age > self._config.feedback_timeout_seconds:
                     return f"{side} {kind} feedback is stale ({age:.3f}s)"
                 if feedback.feedback_rate_hz <= self._config.minimum_feedback_hz:
-                    return f"{side} {kind} feedback rate {feedback.feedback_rate_hz:.1f} Hz is not > {self._config.minimum_feedback_hz:.1f} Hz"
+                    return (
+                        f"{side} {kind} feedback rate {feedback.feedback_rate_hz:.1f} Hz is not > "
+                        f"{self._config.minimum_feedback_hz:.1f} Hz"
+                    )
         return ""
 
     def _precommit_problem(self, now: float) -> str:
@@ -790,7 +933,10 @@ class BridgeCore:
             puppet = self._puppet_feedback[side]
             maximum_error = max(abs(master.joints_rad[index] - puppet.joints_rad[index]) for index in range(6))
             if maximum_error > self._config.alignment_start_joint_error_rad:
-                return f"{side} alignment start error {math.degrees(maximum_error):.1f} deg exceeds {math.degrees(self._config.alignment_start_joint_error_rad):.1f} deg"
+                return (
+                    f"{side} alignment start error {math.degrees(maximum_error):.1f} deg exceeds "
+                    f"{math.degrees(self._config.alignment_start_joint_error_rad):.1f} deg"
+                )
         return ""
 
     def _alignment_master_motion_problem(self) -> str:
@@ -802,10 +948,16 @@ class BridgeCore:
             offset = self._side_offset(side)
             maximum_joint_motion = max(abs(current[offset + index] - anchor[offset + index]) for index in range(6))
             if maximum_joint_motion > self._config.alignment_master_motion_joint_rad:
-                return f"{side} master moved {math.degrees(maximum_joint_motion):.1f} deg during alignment (limit {math.degrees(self._config.alignment_master_motion_joint_rad):.1f} deg)"
+                return (
+                    f"{side} master moved {math.degrees(maximum_joint_motion):.1f} deg during alignment "
+                    f"(limit {math.degrees(self._config.alignment_master_motion_joint_rad):.1f} deg)"
+                )
             gripper_motion = abs(current[offset + 6] - anchor[offset + 6])
             if gripper_motion > self._config.alignment_master_motion_gripper_m:
-                return f"{side} master gripper moved {gripper_motion:.4f} m during alignment (limit {self._config.alignment_master_motion_gripper_m:.4f} m)"
+                return (
+                    f"{side} master gripper moved {gripper_motion:.4f} m during alignment "
+                    f"(limit {self._config.alignment_master_motion_gripper_m:.4f} m)"
+                )
         return ""
 
     def _is_alignment_settled(self) -> bool:
@@ -829,7 +981,10 @@ class BridgeCore:
             puppet = self._puppet_feedback[side]
             maximum_error = max(abs(master.joints_rad[index] - puppet.joints_rad[index]) for index in range(6))
             if maximum_error > self._config.human_follow_joint_error_rad:
-                return f"{side} HUMAN follow error {math.degrees(maximum_error):.1f} deg exceeds {math.degrees(self._config.human_follow_joint_error_rad):.1f} deg"
+                return (
+                    f"{side} HUMAN follow error {math.degrees(maximum_error):.1f} deg exceeds "
+                    f"{math.degrees(self._config.human_follow_joint_error_rad):.1f} deg"
+                )
         return ""
 
     def _raw_master_target_action(self) -> Tuple[float, ...]:
@@ -870,7 +1025,167 @@ class BridgeCore:
             for side in self._config.active_sides
         )
 
-    def _human_command_message(self, intent: ServoIntent) -> Dict[str, Any]:
+    @staticmethod
+    def _validate_policy_source_token(session: Any, sequence: Any) -> Tuple[str, int]:
+        if not isinstance(session, str) or not session.strip() or len(session) > 160:
+            raise ValueError("policy source session must be a non-empty bounded string")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or not 1 <= sequence <= 2**32 - 1:
+            raise ValueError("policy source sequence must be an integer in [1, 2^32-1]")
+        return session, sequence
+
+    @staticmethod
+    def _validate_driver_evidence(
+        boot_ids: Any,
+        receipts: Any,
+    ) -> Tuple[Dict[str, str], Dict[str, float]]:
+        if not isinstance(boot_ids, Mapping) or set(boot_ids) != set(SIDE_ORDER):
+            raise ValueError("hardware apply driver_boot_ids must contain left and right")
+        normalized_boots = {}
+        for side in SIDE_ORDER:
+            value = boot_ids[side]
+            if (
+                not isinstance(value, str)
+                or len(value) != 32
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise ValueError(f"hardware apply {side} driver boot ID is invalid")
+            normalized_boots[side] = value
+        if not isinstance(receipts, Mapping) or set(receipts) != set(SIDE_ORDER):
+            raise ValueError("hardware apply driver receipts must contain left and right")
+        normalized_receipts = {}
+        for side in SIDE_ORDER:
+            value = receipts[side]
+            if not _is_finite_number(value):
+                raise ValueError(f"hardware apply {side} driver receipt is invalid")
+            normalized_receipts[side] = float(value)
+        return normalized_boots, normalized_receipts
+
+    def _validate_hardware_apply_metadata(self, metadata: Any, source: str) -> Dict[str, Any]:
+        if not isinstance(metadata, Mapping):
+            raise ValueError("hardware apply metadata must be a mapping")
+        required = {
+            "source",
+            "bridge_command_sequence",
+            "driver_boot_ids",
+            "driver_ack_receipt_monotonic",
+            "active_master_sides",
+            "master_jointctrl_returned",
+            "ack_semantics",
+        }
+        if set(metadata) != required or metadata.get("source") != source:
+            raise ValueError("hardware apply metadata schema/source mismatch")
+        command_sequence = metadata.get("bridge_command_sequence")
+        if (
+            isinstance(command_sequence, bool)
+            or not isinstance(command_sequence, int)
+            or not 1 <= command_sequence <= 2**32 - 1
+        ):
+            raise ValueError("hardware apply bridge command sequence is invalid")
+        boots, receipts = self._validate_driver_evidence(
+            metadata.get("driver_boot_ids"),
+            metadata.get("driver_ack_receipt_monotonic"),
+        )
+        active_master_sides = metadata.get("active_master_sides")
+        master_write = metadata.get("master_jointctrl_returned")
+        if source == "policy":
+            if active_master_sides != list(self._config.active_sides) or master_write is not True:
+                raise ValueError("POLICY apply metadata is missing active-master JointCtrl evidence")
+            expected_semantics = (
+                "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+            )
+        else:
+            if active_master_sides != [] or master_write is not False:
+                raise ValueError("non-POLICY apply metadata must prove that no master position write occurred")
+            expected_semantics = (
+                "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+            )
+        if metadata.get("ack_semantics") != expected_semantics:
+            raise ValueError("hardware apply acknowledgement semantics mismatch")
+        return {
+            "source": source,
+            "bridge_command_sequence": command_sequence,
+            "driver_boot_ids": boots,
+            "driver_ack_receipt_monotonic": receipts,
+            "active_master_sides": list(active_master_sides),
+            "master_jointctrl_returned": master_write,
+            "ack_semantics": expected_semantics,
+        }
+
+    def _validate_policy_applied_metadata(
+        self,
+        metadata: Any,
+        intent: ServoIntent,
+    ) -> Dict[str, Any]:
+        if not isinstance(metadata, Mapping):
+            raise ValueError("POLICY applied metadata must be a mapping")
+        required = {
+            "schema_version",
+            "policy_source_session",
+            "policy_source_sequence",
+            "bridge_session_id",
+            "puppet_command_session_id",
+            "puppet_command_sequence",
+            "driver_boot_ids",
+            "driver_ack_receipt_monotonic",
+            "active_master_sides",
+            "master_jointctrl_returned",
+            "ack_semantics",
+        }
+        if set(metadata) != required or metadata.get("schema_version") != "tailrl_policy_applied_v1":
+            raise ValueError("POLICY applied metadata schema mismatch")
+        session, sequence = self._validate_policy_source_token(
+            metadata.get("policy_source_session"),
+            metadata.get("policy_source_sequence"),
+        )
+        if (session, sequence) != (intent.policy_source_session, intent.policy_source_sequence):
+            raise ValueError("POLICY applied metadata does not match the pending source token")
+        bridge_session = metadata.get("bridge_session_id")
+        if (
+            not isinstance(bridge_session, str)
+            or len(bridge_session) != 32
+            or any(character not in "0123456789abcdef" for character in bridge_session)
+        ):
+            raise ValueError("POLICY applied bridge session ID is invalid")
+        command_session = metadata.get("puppet_command_session_id")
+        if command_session != f"tailrl_bridge_command:{bridge_session}":
+            raise ValueError("POLICY applied puppet command session does not match the bridge session")
+        command_sequence = metadata.get("puppet_command_sequence")
+        if (
+            isinstance(command_sequence, bool)
+            or not isinstance(command_sequence, int)
+            or not 1 <= command_sequence <= 2**32 - 1
+        ):
+            raise ValueError("POLICY applied puppet command sequence is invalid")
+        boots, receipts = self._validate_driver_evidence(
+            metadata.get("driver_boot_ids"),
+            metadata.get("driver_ack_receipt_monotonic"),
+        )
+        expected_semantics = "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+        if (
+            metadata.get("active_master_sides") != list(self._config.active_sides)
+            or metadata.get("master_jointctrl_returned") is not True
+            or metadata.get("ack_semantics") != expected_semantics
+        ):
+            raise ValueError("POLICY applied active-master evidence is invalid")
+        return {
+            "schema_version": "tailrl_policy_applied_v1",
+            "policy_source_session": session,
+            "policy_source_sequence": sequence,
+            "bridge_session_id": bridge_session,
+            "puppet_command_session_id": command_session,
+            "puppet_command_sequence": command_sequence,
+            "driver_boot_ids": boots,
+            "driver_ack_receipt_monotonic": receipts,
+            "active_master_sides": list(self._config.active_sides),
+            "master_jointctrl_returned": True,
+            "ack_semantics": expected_semantics,
+        }
+
+    def _human_command_message(
+        self,
+        intent: ServoIntent,
+        apply_metadata: Mapping[str, Any],
+    ) -> Dict[str, Any]:
         if intent.action is None:
             raise RuntimeError("HUMAN intent must contain an action")
         raw_master_action = self._raw_master_target_action()
@@ -878,13 +1193,15 @@ class BridgeCore:
         if applied_action != intent.action:
             raise RuntimeError("HUMAN audit action differs from the action applied this tick")
         self._human_sequence += 1
+        ack_timestamp = max(apply_metadata["driver_ack_receipt_monotonic"].values())
         return {
             "protocol_version": PROTOCOL_VERSION,
             "message_type": "human_command",
             "action": list(intent.action),
             "raw_master_action": list(raw_master_action),
             "gripper_saturation": saturation,
-            "hardware_command_timestamp": intent.timestamp,
+            "hardware_command_timestamp": ack_timestamp,
+            "hardware_apply": dict(apply_metadata),
             "sequence": self._human_sequence,
             "servo_rate_hz": self._config.servo_rate_hz,
             "master_feedback_timestamps": {
@@ -897,9 +1214,11 @@ class BridgeCore:
         self,
         request: _PendingRequest,
         intent: ServoIntent,
+        apply_metadata: Mapping[str, Any],
     ) -> Dict[str, Any]:
         """Build the ACK that service sends only after this intent is applied."""
 
+        ack_timestamp = max(apply_metadata["driver_ack_receipt_monotonic"].values())
         return {
             "protocol_version": PROTOCOL_VERSION,
             "message_type": "commit_ack",
@@ -907,7 +1226,8 @@ class BridgeCore:
             "attempt_number": request.attempt_number,
             "target_state": request.target_state,
             "requested_command_seq": request.requested_command_seq,
-            "hardware_command_timestamp": intent.timestamp,
+            "hardware_command_timestamp": ack_timestamp,
+            "hardware_apply": dict(apply_metadata),
             "human_sequence": self._human_sequence,
             "active_sides": list(self._config.active_sides),
         }
@@ -928,8 +1248,18 @@ class BridgeCore:
             "status_timestamp": now,
             "servo_rate_hz": self._config.servo_rate_hz,
             "policy_action_generation": self._policy_action_generation,
+            "policy_source_session": self._policy_source_session,
+            "policy_source_sequence": self._policy_source_sequence,
+            "last_applied_policy_source_session": self._last_applied_policy_source_session,
+            "last_applied_policy_source_sequence": self._last_applied_policy_source_sequence,
             "policy_pause_generation": self._policy_pause_generation,
+            "policy_pause_source_session": self._policy_pause_source_session,
+            "policy_pause_source_sequence": self._policy_pause_source_sequence,
             "last_resumed_policy_pause_generation": self._last_resumed_policy_pause_generation,
+            "last_resumed_policy_source_session": self._last_resumed_policy_source_session,
+            "last_resumed_policy_source_sequence": self._last_resumed_policy_source_sequence,
+            "pending_policy_resume_source_session": self._pending_policy_resume_source_session,
+            "pending_policy_resume_source_sequence": self._pending_policy_resume_source_sequence,
         }
         if self._policy_pause_action_generation is not None:
             message["policy_pause_action_generation"] = self._policy_pause_action_generation
@@ -1007,6 +1337,9 @@ class BridgeCore:
             self._fault = reason
             self._pending = None
             self._pending_human_commit = None
+            self._pending_policy_resume_source_session = None
+            self._pending_policy_resume_source_sequence = None
+            self._pending_servo_intent = None
             self._set_phase(PHASE_FAULT, f"fail-closed: {reason}")
             self._pending_standby_sides = self._config.active_sides
             self._force_servo = True
@@ -1015,6 +1348,9 @@ class BridgeCore:
         self._fault = reason
         self._pending = None
         self._pending_human_commit = None
+        self._pending_policy_resume_source_session = None
+        self._pending_policy_resume_source_sequence = None
+        self._pending_servo_intent = None
         self._set_phase(PHASE_CLOSED, f"fail-closed: {reason}")
         self._pending_standby_sides = self._config.active_sides
         self._force_servo = True
@@ -1034,6 +1370,7 @@ __all__ = [
     "PHASE_HUMAN",
     "PHASE_POLICY",
     "PHASE_POLICY_PAUSED",
+    "PHASE_POLICY_RESUMING",
     "PHASE_READY_FOR_COMMIT",
     "PHASE_STANDBY",
     "PHASE_WAITING_OPERATOR_CONFIRMATION",

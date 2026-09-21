@@ -31,6 +31,8 @@ class HardwareSnapshot(Protocol):
 
     policy_action: Optional[Tuple[float, ...]]
     policy_action_timestamp: Optional[float]
+    policy_source_sequence: Optional[int]
+    policy_source_session: Optional[str]
     master_feedback: Mapping[str, MasterFeedback]
     puppet_feedback: Mapping[str, PuppetFeedback]
 
@@ -43,6 +45,12 @@ class HardwareBackend(Protocol):
     def standby(self, sides: Sequence[str]) -> None: ...
 
     def apply(self, intent: ServoIntent) -> None: ...
+
+    @property
+    def last_apply_metadata(self) -> Optional[Mapping[str, Any]]: ...
+
+    @property
+    def last_policy_applied_metadata(self) -> Optional[Mapping[str, Any]]: ...
 
     def fail_closed(self, reason: str = "") -> None: ...
 
@@ -160,16 +168,28 @@ class BridgeService:
             result = self._core.tick(now)
             if result.standby_sides:
                 self._hardware.standby(result.standby_sides)
+            # Any status constructed by ``tick`` describes the state before
+            # this cycle's hardware write is confirmed.  Queue it before the
+            # confirmation messages so a resume-complete status cannot be
+            # overwritten at the client by an older ``policy_resuming`` one.
+            # Nothing is sent until after a successful apply below.
+            pending_replies.extend(result.outbound_messages)
             if result.servo_intent is not None:
                 if result.servo_intent.fail_closed:
                     self._hardware.fail_closed(self._core.fault or "bridge core fail-closed")
                 else:
                     self._hardware.apply(result.servo_intent)
+                    apply_messages = self._core.confirm_hardware_apply(
+                        result.servo_intent,
+                        self._hardware.last_apply_metadata,
+                        self._hardware.last_policy_applied_metadata,
+                        self._clock(),
+                    )
+                    pending_replies.extend(apply_messages)
 
             # A HUMAN action becomes observable to the learner only after the
-            # corresponding hardware write succeeds.  Never send the tick's
-            # outbound messages from a failed SDK/ROS cycle.
-            pending_replies.extend(result.outbound_messages)
+            # corresponding hardware write succeeds.  Never send any queued
+            # messages from a failed SDK/ROS cycle.
             if pending_replies:
                 self._client.send(pending_replies)
         except Exception as exc:
@@ -233,7 +253,16 @@ class BridgeService:
         if snapshot.policy_action is not None:
             if snapshot.policy_action_timestamp is None:
                 raise BridgeServiceError("hardware snapshot omitted policy_action_timestamp")
-            self._core.set_policy_action(snapshot.policy_action, snapshot.policy_action_timestamp)
+            if snapshot.policy_source_session is None or snapshot.policy_source_sequence is None:
+                raise BridgeServiceError("hardware snapshot omitted the policy source session/sequence")
+            self._core.set_policy_action(
+                snapshot.policy_action,
+                snapshot.policy_action_timestamp,
+                snapshot.policy_source_session,
+                snapshot.policy_source_sequence,
+            )
+        elif snapshot.policy_source_session is not None or snapshot.policy_source_sequence is not None:
+            raise BridgeServiceError("hardware snapshot exposed a policy source token without an action")
         for side, feedback in snapshot.master_feedback.items():
             self._core.update_master_feedback(side, feedback)
         for side, feedback in snapshot.puppet_feedback.items():

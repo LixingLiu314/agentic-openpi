@@ -69,6 +69,8 @@ _PIPER_GRIPPER_INDICES = (6, 13)
 _PIPER_GRIPPER_COMMAND_MIN_M = 0.0
 _PIPER_GRIPPER_COMMAND_MAX_M = 0.1
 _PIPER_GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
+_PIPER_POLICY_ACK_SEMANTICS = "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+_PIPER_POLICY_SOURCE_PREFIX = "tailrl_policy_source:"
 
 
 class TailRLCollectionProtocolError(RuntimeError):
@@ -81,6 +83,121 @@ class _TailRLControllerSafetyError(RuntimeError):
 
 class _TailRLCaptureTimingError(TailRLCollectionProtocolError):
     """A latest-sample sensor bundle is missing or unsafe for collection."""
+
+
+def _validated_policy_apply_ack(
+    value: Any,
+    *,
+    expected_active_sides: tuple[str, ...],
+    previous: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and detach one exact env/bridge/driver POLICY receipt."""
+
+    def finite_number(raw: Any, name: str) -> float:
+        if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(float(raw)):
+            raise TailRLCollectionProtocolError(f"Piper env POLICY {name} must be finite")
+        return float(raw)
+
+    if not isinstance(value, Mapping):
+        raise TailRLCollectionProtocolError("Piper env did not expose exact POLICY apply acknowledgement metadata")
+    required = {
+        "schema_version",
+        "source_session",
+        "source_sequence",
+        "publish_monotonic_seconds",
+        "ack_receipt_monotonic_seconds",
+        "ack_semantics",
+        "bridge",
+    }
+    if set(value) != required or value.get("schema_version") != "piper_env_command_ack_v1":
+        raise TailRLCollectionProtocolError("Piper env POLICY apply acknowledgement schema mismatch")
+    session = value.get("source_session")
+    sequence = value.get("source_sequence")
+    if not isinstance(session, str) or not session.startswith(_PIPER_POLICY_SOURCE_PREFIX):
+        raise TailRLCollectionProtocolError("Piper env POLICY source session is invalid")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or not 1 <= sequence <= 2**32 - 1:
+        raise TailRLCollectionProtocolError("Piper env POLICY source sequence is invalid")
+    published = finite_number(value.get("publish_monotonic_seconds"), "publish time")
+    received = finite_number(value.get("ack_receipt_monotonic_seconds"), "ACK receipt time")
+    if received < published:
+        raise TailRLCollectionProtocolError("Piper env POLICY acknowledgement predates its publication")
+    if value.get("ack_semantics") != _PIPER_POLICY_ACK_SEMANTICS:
+        raise TailRLCollectionProtocolError("Piper env POLICY acknowledgement semantics mismatch")
+    if previous is not None and (previous.get("source_session"), previous.get("source_sequence")) == (
+        session,
+        sequence,
+    ):
+        raise TailRLCollectionProtocolError("Piper env returned a stale POLICY apply acknowledgement")
+
+    bridge = value.get("bridge")
+    bridge_required = {
+        "schema_version",
+        "policy_source_session",
+        "policy_source_sequence",
+        "bridge_session_id",
+        "puppet_command_session_id",
+        "puppet_command_sequence",
+        "driver_boot_ids",
+        "driver_ack_receipt_monotonic",
+        "active_master_sides",
+        "master_jointctrl_returned",
+        "ack_semantics",
+    }
+    if (
+        not isinstance(bridge, Mapping)
+        or set(bridge) != bridge_required
+        or bridge.get("schema_version") != "tailrl_policy_applied_v1"
+        or bridge.get("policy_source_session") != session
+        or bridge.get("policy_source_sequence") != sequence
+        or bridge.get("ack_semantics") != _PIPER_POLICY_ACK_SEMANTICS
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge POLICY apply evidence does not match the env token")
+    normalized_sides = tuple(side for side in ("left", "right") if side in expected_active_sides)
+    if (
+        bridge.get("active_master_sides") != list(normalized_sides)
+        or bridge.get("master_jointctrl_returned") is not True
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge active-master write evidence is invalid")
+    bridge_session = bridge.get("bridge_session_id")
+    if (
+        not isinstance(bridge_session, str)
+        or len(bridge_session) != 32
+        or any(character not in "0123456789abcdef" for character in bridge_session)
+        or bridge.get("puppet_command_session_id") != f"tailrl_bridge_command:{bridge_session}"
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge command session evidence is invalid")
+    command_sequence = bridge.get("puppet_command_sequence")
+    if (
+        isinstance(command_sequence, bool)
+        or not isinstance(command_sequence, int)
+        or not 1 <= command_sequence <= 2**32 - 1
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge command sequence evidence is invalid")
+    boot_ids = bridge.get("driver_boot_ids")
+    receipts = bridge.get("driver_ack_receipt_monotonic")
+    if not isinstance(boot_ids, Mapping) or set(boot_ids) != {"left", "right"}:
+        raise TailRLCollectionProtocolError("Piper bridge driver boot evidence is invalid")
+    if not all(
+        isinstance(boot_id, str)
+        and len(boot_id) == 32
+        and all(character in "0123456789abcdef" for character in boot_id)
+        for boot_id in boot_ids.values()
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge driver boot evidence is invalid")
+    if not isinstance(receipts, Mapping) or set(receipts) != {"left", "right"}:
+        raise TailRLCollectionProtocolError("Piper bridge driver ACK evidence is invalid")
+    if not all(
+        not isinstance(receipt, bool) and isinstance(receipt, int | float) and math.isfinite(float(receipt))
+        for receipt in receipts.values()
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge driver ACK evidence is invalid")
+
+    # The schema above is JSON-only.  Round-tripping both detaches mutable
+    # producer dictionaries and rejects any hidden non-finite value.
+    try:
+        return json.loads(json.dumps(dict(value), allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise TailRLCollectionProtocolError("Piper POLICY apply evidence is not canonical JSON") from exc
 
 
 def _finite_capture_number(value: Any, *, name: str) -> float:
@@ -312,7 +429,7 @@ class RunnerConfig:
     tailrl_piper_bridge_port: int = 8765
     tailrl_piper_active_sides: tuple[str, ...] = ("right",)
     tailrl_piper_allow_policy_return: bool = False
-    tailrl_piper_connect_timeout: float = 5.0
+    tailrl_piper_connect_timeout: float = 15.0
     tailrl_piper_status_timeout: float = 0.5
     tailrl_piper_human_command_timeout: float = 0.1
     # With the bridge enabled, the policy publishes here and only the bridge
@@ -1301,6 +1418,10 @@ class EvalRunner:
                 gripper_close=self._cfg.gripper_close,
                 reset_move_time=self._cfg.reset_move_time,
                 dry_run=self._cfg.dry_run,
+                require_policy_applied_ack=(
+                    self._cfg.tailrl_collection and _normalized_controller_backend(self._cfg) == "piper_bridge"
+                ),
+                expected_active_master_sides=tuple(self._cfg.tailrl_piper_active_sides),
             )
 
             if self._cfg.tailrl_collection:
@@ -1465,6 +1586,16 @@ class EvalRunner:
             self._close_controller_adapter()
             self._close_env()
             self._thread = None
+            # A reset/end request may have lost the race with stop_evt and
+            # remained queued.  Clear these gates only after the worker is
+            # proven dead and the old collection session is closed, so a
+            # later reconnect cannot apply an old request to a new attempt.
+            self._reset_evt.clear()
+            while True:
+                try:
+                    self._tailrl_requests.get_nowait()
+                except queue.Empty:
+                    break
             with self._lifecycle_lock:
                 self._connected = False
                 self._connect_metadata = None
@@ -1653,14 +1784,28 @@ class EvalRunner:
                 # resume seed but continues applying its old 100 Hz hold.  It
                 # is intentionally not a rollout command and is never logged.
                 publish_seed = getattr(self._env, "publish_policy_seed", None)
-                if callable(publish_seed):
-                    publish_seed(seed)
-                else:
-                    # Backward-compatible with the current ROS env.  The
-                    # dedicated method is required once ordinary env.step()
-                    # waits for a physical POLICY apply acknowledgement.
-                    self._env.step(seed)
-            resume_policy()
+                if not callable(publish_seed):
+                    raise RuntimeError("Piper env has no exact-token publish_policy_seed API")
+                token = publish_seed(seed)
+            if token is None:
+                raise RuntimeError("Piper env returned no token for the no-motion POLICY seed")
+            source_session = getattr(token, "source_session", None)
+            source_sequence = getattr(token, "sequence", None)
+            published = getattr(token, "publish_monotonic_seconds", None)
+            if not isinstance(source_session, str) or not source_session.startswith(_PIPER_POLICY_SOURCE_PREFIX):
+                raise RuntimeError("Piper env returned an invalid POLICY seed source session")
+            if (
+                isinstance(source_sequence, bool)
+                or not isinstance(source_sequence, int)
+                or not 1 <= source_sequence <= 2**32 - 1
+            ):
+                raise RuntimeError("Piper env returned an invalid POLICY seed sequence")
+            if isinstance(published, bool) or not isinstance(published, int | float) or not math.isfinite(published):
+                raise RuntimeError("Piper env returned an invalid POLICY seed publication timestamp")
+            resume_policy(
+                expected_source_session=source_session,
+                expected_source_sequence=source_sequence,
+            )
             self._assert_piper_policy_ready()
         except Exception as exc:
             hold = getattr(self._controller_adapter, "hold", None)
@@ -1714,6 +1859,18 @@ class EvalRunner:
             f"Controller entered fail-closed hold ({reason}); restart/reconnect before another attempt."
         )
         return True
+
+    def _stop_tailrl_motion_after_failure(self, reason: str) -> bool:
+        """Synchronously revoke whichever out-of-process source owns motion."""
+
+        with self._command_boundary_lock:
+            self._running.clear()
+            self._cancel_tailrl_policy_work("tailrl_control_failure")
+            session = self._tailrl_session
+            state = None if session is None else session.snapshot().state
+            if self._uses_piper_bridge_controller() and state is _ControlState.POLICY:
+                return self._pause_piper_policy(reason)
+            return self._hold_independent_controller(reason)
 
     def confirm_tailrl_master_is_light(self) -> None:
         """Forward the operator's explicit 'master is light' confirmation."""
@@ -2022,6 +2179,12 @@ class EvalRunner:
                                 reset_result = self._env.reset()
                                 reset_obs = getattr(reset_result, "observation", None) or self._env.get_observation()
                             self._assert_piper_policy_ready()
+                            # Mode handlers carry episode-local trajectory,
+                            # subtask and subgoal state.  Reset it only after
+                            # the physical reset succeeds, before the reserved
+                            # attempt becomes active.
+                            with self._handler_lock:
+                                self._handler.reset()
                         except Exception as exc:
                             session.fail_reserved_attempt(identity, error=str(exc))
                             if self._uses_piper_bridge_controller() and not self._controller_held:
@@ -2573,19 +2736,54 @@ class EvalRunner:
             if recorder.sampler_error:
                 self._on_event("info", {"msg": f"Video recording issue: {recorder.sampler_error}"})
 
-    def _dispatch_control_command(self, source: _ControlSource, action: np.ndarray) -> bool:
+    def _dispatch_control_command(self, source: _ControlSource, action: np.ndarray) -> bool | dict[str, Any]:
         """Execute a command unless the bridge already owns HUMAN transport.
 
-        Returns whether ``env.step`` was called.  HUMAN samples are still
-        recorded by the caller at the configured loop rate when this returns
-        ``False``.
+        Ordinary eval retains the historical boolean result.  A Piper POLICY
+        dispatch returns the exact env/bridge/driver acknowledgement that the
+        caller must persist with the recorded command.
         """
 
         if source is _ControlSource.HUMAN and self._executes_human_commands_externally():
             return False
         with self._env_lock:
+            needs_exact_ack = source is _ControlSource.POLICY and self._uses_piper_bridge_controller()
+            previous_ack = getattr(self._env, "last_command_ack_metadata", None) if needs_exact_ack else None
             self._env.step(action)
+            if needs_exact_ack:
+                ack = getattr(self._env, "last_command_ack_metadata", None)
+                return _validated_policy_apply_ack(
+                    ack,
+                    expected_active_sides=tuple(self._cfg.tailrl_piper_active_sides),
+                    previous=previous_ack,
+                )
         return True
+
+    def _read_human_command_for_observation(
+        self,
+        raw_observation: Mapping[str, Any],
+        observation_timestamp: float,
+    ) -> _collection.ControllerCommand:
+        """Read the first proven HUMAN write causally after this observation."""
+
+        if self._tailrl_session is None:
+            raise RuntimeError("HUMAN command requested without a TailRL session")
+        try:
+            command = self._tailrl_session.read_human_command(raw_observation)
+            timestamp = command.command_timestamp
+            if (
+                isinstance(timestamp, bool)
+                or not isinstance(timestamp, int | float)
+                or not math.isfinite(timestamp)
+                or float(timestamp) < observation_timestamp
+            ):
+                raise TailRLCollectionProtocolError(
+                    "HUMAN controller did not return a hardware ACK at or after the observation"
+                )
+            return command
+        except Exception:
+            self._stop_tailrl_motion_after_failure("HUMAN command/observation alignment failed")
+            raise
 
     def _commit_control_step(
         self,
@@ -2632,26 +2830,62 @@ class EvalRunner:
                 conversion["gripper_saturation"] = gripper_saturation
 
             self._emit_gripper_status(executed_action)
-            # This is the runner's 30 Hz sampling/recording boundary.  The
-            # bridge's earlier 100 Hz hardware timestamp remains in
-            # conversion["controller_command_timestamp"].
+            try:
+                dispatch_result = self._dispatch_control_command(source, executed_action)
+            except Exception:
+                # A timed-out exact ACK is ambiguous: the ROS target may still
+                # arrive later.  While the command boundary mutex is held,
+                # synchronously establish a bridge pause; if that cannot be
+                # acknowledged, `_pause_piper_policy` latches an irreversible
+                # hold.  No command record is emitted on this path.
+                if source is _ControlSource.POLICY and self._uses_piper_bridge_controller():
+                    self._pause_piper_policy("POLICY command apply acknowledgement failed")
+                raise
             command_timestamp = time.monotonic()
-            self._dispatch_control_command(source, executed_action)
-            if self._tailrl_session is not None:
-                if observation_ref is None:
+            if isinstance(dispatch_result, Mapping):
+                conversion = dict(conversion)
+                conversion["policy_apply_ack"] = dict(dispatch_result)
+                command_timestamp = float(dispatch_result["ack_receipt_monotonic_seconds"])
+            elif source is _ControlSource.HUMAN and self._executes_human_commands_externally():
+                controller_timestamp = conversion.get("controller_command_timestamp")
+                if (
+                    isinstance(controller_timestamp, bool)
+                    or not isinstance(controller_timestamp, int | float)
+                    or not math.isfinite(controller_timestamp)
+                ):
+                    self._hold_independent_controller("HUMAN command omitted its hardware ACK timestamp")
+                    raise TailRLCollectionProtocolError("HUMAN command timestamp must be a finite hardware ACK time")
+                command_timestamp = float(controller_timestamp)
+                if command_timestamp < observation_timestamp:
+                    self._hold_independent_controller("HUMAN command predates its recorded observation")
                     raise TailRLCollectionProtocolError(
-                        "TailRL control step is missing its lossless observation reference"
+                        "HUMAN hardware command timestamp predates the recorded observation"
                     )
-                self._tailrl_session.record_step(
-                    observation_timestamp=observation_timestamp,
-                    command_timestamp=command_timestamp,
-                    source=source,
-                    raw_prediction=raw_prediction,
-                    executed_command=executed_action,
-                    action_conversion=conversion,
-                    chunk_metadata=chunk_metadata,
-                    observation_ref=observation_ref,
-                )
+            try:
+                if self._tailrl_session is not None:
+                    if observation_ref is None:
+                        raise TailRLCollectionProtocolError(
+                            "TailRL control step is missing its lossless observation reference"
+                        )
+                    self._tailrl_session.record_step(
+                        observation_timestamp=observation_timestamp,
+                        command_timestamp=command_timestamp,
+                        source=source,
+                        raw_prediction=raw_prediction,
+                        executed_command=executed_action,
+                        action_conversion=conversion,
+                        chunk_metadata=chunk_metadata,
+                        observation_ref=observation_ref,
+                    )
+            except Exception:
+                # Successful physical dispatch without durable accounting is
+                # also an ambiguous boundary.  Revoke POLICY ownership before
+                # propagating the storage/validation failure.
+                if source is _ControlSource.POLICY and self._uses_piper_bridge_controller():
+                    self._pause_piper_policy("POLICY command record failed after apply acknowledgement")
+                elif source is _ControlSource.HUMAN and self._executes_human_commands_externally():
+                    self._hold_independent_controller("HUMAN command record failed after apply acknowledgement")
+                raise
             return executed_action
 
     # ------------------------------------------------------------------ #
@@ -2798,7 +3032,7 @@ class EvalRunner:
                     chunk_metadata = None
                     observation_ref = None
                     if source is _ControlSource.HUMAN:
-                        human_command = self._tailrl_session.read_human_command(raw_obs)
+                        human_command = self._read_human_command_for_observation(raw_obs, observation_timestamp)
                         observation_ref = self._write_human_observation_artifact(raw_obs)
                         # The bridge reports the exact float64 values already
                         # applied at 100 Hz.  Do not round the canonical 0.1 m
@@ -2921,12 +3155,12 @@ class EvalRunner:
                 except _TailRLCaptureTimingError as e:
                     logger.exception("TailRL rejected unsafe observation capture timing")
                     if self._tailrl_session is not None:
+                        self._stop_tailrl_motion_after_failure("TailRL observation capture timing failure")
                         self._tailrl_session.record_collection_failure(
                             str(e),
                             stage="observation_capture_timing",
                         )
                         self._tailrl_session.cancel_active_policy_decision(reason="observation_capture_timing")
-                        self._hold_independent_controller("TailRL observation capture timing failure")
                     if self._broker is not None:
                         self._broker.cancel_pending()
                     self._running.clear()
@@ -2938,12 +3172,12 @@ class EvalRunner:
                 except TailRLCollectionProtocolError as e:
                     logger.exception("TailRL policy protocol rejected the command")
                     if self._tailrl_session is not None:
+                        self._stop_tailrl_motion_after_failure("TailRL policy protocol failure")
                         self._tailrl_session.record_policy_protocol_failure(
                             str(e),
                             chunk_metadata=failed_chunk_metadata,
                         )
                         self._tailrl_session.cancel_active_policy_decision(reason="policy_protocol_failure")
-                        self._hold_independent_controller("TailRL policy protocol failure")
                     if self._broker is not None:
                         self._broker.cancel_pending()
                     self._running.clear()
@@ -2955,11 +3189,11 @@ class EvalRunner:
                 except Exception as e:  # noqa: BLE001
                     logger.exception("Inference / step failed")
                     if self._tailrl_session is not None:
+                        self._stop_tailrl_motion_after_failure("collection runtime failure")
                         self._tailrl_session.record_collection_failure(
                             str(e),
                             stage="control_loop",
                         )
-                        self._hold_independent_controller("collection runtime failure")
                         self._tailrl_session.cancel_active_policy_decision(reason="collection_runtime_failure")
                         if self._broker is not None:
                             self._broker.cancel_pending()

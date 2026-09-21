@@ -6,6 +6,7 @@
 import math
 from pathlib import Path
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -17,6 +18,7 @@ from core import PHASE_FAULT
 from core import PHASE_HUMAN
 from core import PHASE_POLICY
 from core import PHASE_POLICY_PAUSED
+from core import PHASE_POLICY_RESUMING
 from core import PHASE_READY_FOR_COMMIT
 from core import PHASE_STANDBY
 from core import PHASE_WAITING_OPERATOR_CONFIRMATION
@@ -29,6 +31,12 @@ from core import PuppetFeedback
 
 
 SERVO_PERIOD = 0.01
+POLICY_SOURCE_SESSION = "tailrl_policy_source:test-core"
+DRIVER_BOOT_IDS = {"left": "1" * 32, "right": "2" * 32}
+POLICY_ACK_SEMANTICS = "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+NON_POLICY_ACK_SEMANTICS = (
+    "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+)
 
 
 class FakeClock:
@@ -105,7 +113,13 @@ def request_payload(message_type, request_id=7, target_state="human", active_sid
     }
 
 
-def policy_lifecycle_payload(message_type, generation=1, active_sides=("right",)):
+def policy_lifecycle_payload(
+    message_type,
+    generation=1,
+    active_sides=("right",),
+    expected_session=POLICY_SOURCE_SESSION,
+    expected_sequence=2,
+):
     payload = {
         "protocol_version": PROTOCOL_VERSION,
         "message_type": message_type,
@@ -114,7 +128,66 @@ def policy_lifecycle_payload(message_type, generation=1, active_sides=("right",)
     }
     if message_type == "policy_pause":
         payload["reason"] = "operator pause"
+    else:
+        payload["expected_policy_source_session"] = expected_session
+        payload["expected_policy_source_sequence"] = expected_sequence
     return payload
+
+
+def set_policy(core, clock, action, *, sequence=None):
+    if sequence is None:
+        sequence = getattr(core, "_test_policy_sequence", 0) + 1
+    core._test_policy_sequence = sequence
+    core.set_policy_action(action, clock(), POLICY_SOURCE_SESSION, sequence)
+    return POLICY_SOURCE_SESSION, sequence
+
+
+def _apply_metadata(core, clock, intent):
+    sequence = getattr(core, "_test_bridge_command_sequence", 0) + 1
+    core._test_bridge_command_sequence = sequence
+    receipts = {"left": clock(), "right": clock()}
+    is_policy = intent.source == "policy"
+    apply_metadata = {
+        "source": intent.source,
+        "bridge_command_sequence": sequence,
+        "driver_boot_ids": dict(DRIVER_BOOT_IDS),
+        "driver_ack_receipt_monotonic": receipts,
+        "active_master_sides": list(core.config.active_sides) if is_policy else [],
+        "master_jointctrl_returned": is_policy,
+        "ack_semantics": POLICY_ACK_SEMANTICS if is_policy else NON_POLICY_ACK_SEMANTICS,
+    }
+    policy_metadata = None
+    if is_policy:
+        policy_metadata = {
+            "schema_version": "tailrl_policy_applied_v1",
+            "policy_source_session": intent.policy_source_session,
+            "policy_source_sequence": intent.policy_source_sequence,
+            "bridge_session_id": "a" * 32,
+            "puppet_command_session_id": f"tailrl_bridge_command:{'a' * 32}",
+            "puppet_command_sequence": sequence,
+            "driver_boot_ids": dict(DRIVER_BOOT_IDS),
+            "driver_ack_receipt_monotonic": receipts,
+            "active_master_sides": list(core.config.active_sides),
+            "master_jointctrl_returned": True,
+            "ack_semantics": POLICY_ACK_SEMANTICS,
+        }
+    return apply_metadata, policy_metadata
+
+
+def tick_and_confirm(core, clock, rig=None, *, follow_servo=False):
+    result = core.tick()
+    intent = result.servo_intent
+    if intent is None or intent.fail_closed:
+        return result
+    if follow_servo and rig is not None:
+        rig.apply_servo(intent.action)
+    apply_metadata, policy_metadata = _apply_metadata(core, clock, intent)
+    messages = core.confirm_hardware_apply(intent, apply_metadata, policy_metadata, clock())
+    return replace(
+        result,
+        phase=core.phase,
+        outbound_messages=(*result.outbound_messages, *messages),
+    )
 
 
 def run_until_phase(core, clock, rig, expected_phase, *, follow_servo=False, timeout_seconds=3.0):
@@ -122,9 +195,7 @@ def run_until_phase(core, clock, rig, expected_phase, *, follow_servo=False, tim
     latest = None
     for _ in range(steps):
         rig.publish(core, clock)
-        latest = core.tick()
-        if follow_servo and latest.servo_intent is not None:
-            rig.apply_servo(latest.servo_intent.action)
+        latest = tick_and_confirm(core, clock, rig, follow_servo=follow_servo)
         if core.phase == expected_phase:
             return latest
         clock.advance(SERVO_PERIOD)
@@ -141,15 +212,15 @@ def make_core(active_sides=("right",)):
 def reach_waiting_operator(core, clock, rig, policy_action=None):
     if policy_action is None:
         policy_action = (0.0,) * 14
-    core.set_policy_action(policy_action)
+    set_policy(core, clock, policy_action)
     rig.publish(core, clock)
-    applied = core.tick()
+    applied = tick_and_confirm(core, clock, rig)
     assert applied.servo_intent is not None
     assert applied.servo_intent.source == "policy"
     status = core.handle_client_message(request_payload("prepare", active_sides=rig.active_sides))
     assert status["phase"] == PHASE_STANDBY
 
-    first_tick = core.tick()
+    first_tick = tick_and_confirm(core, clock, rig)
     assert first_tick.standby_sides == tuple(side for side in ("left", "right") if side in rig.active_sides)
     run_until_phase(core, clock, rig, PHASE_WAITING_TEACH)
     rig.enter_teach()
@@ -161,21 +232,21 @@ def test_prepare_freezes_last_applied_policy_target_not_new_unapplied_target() -
     applied_action = (0.01,) * 14
     received_only_action = (0.02,) * 14
 
-    core.set_policy_action(applied_action)
+    set_policy(core, clock, applied_action)
     rig.publish(core, clock)
-    applied = core.tick()
+    applied = tick_and_confirm(core, clock, rig)
     assert applied.servo_intent is not None
     assert applied.servo_intent.action == applied_action
     rig.apply_servo(applied.servo_intent.action)
 
     # Simulate a ROS callback racing ahead of the next hardware tick.  The
     # prepare boundary must keep the command that hardware already received.
-    core.set_policy_action(received_only_action)
+    set_policy(core, clock, received_only_action)
     status = core.handle_client_message(request_payload("prepare"))
     assert status["phase"] == PHASE_STANDBY
     clock.advance(SERVO_PERIOD)
     rig.publish(core, clock)
-    frozen = core.tick()
+    frozen = tick_and_confirm(core, clock, rig)
 
     assert frozen.servo_intent is not None
     assert frozen.servo_intent.source == "hold"
@@ -209,7 +280,7 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
     precommit_messages = []
     while core.phase != PHASE_READY_FOR_COMMIT:
         rig.publish(core, clock)
-        result = core.tick()
+        result = tick_and_confirm(core, clock, rig)
         precommit_messages.extend(result.outbound_messages)
         if result.servo_intent is not None:
             assert result.servo_intent.source == "alignment"
@@ -223,7 +294,7 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
     rig.master_joints["right"] = [0.05, -0.02, 0.01, 0.0, 0.02, -0.01]
     rig.master_grippers["right"] = 0.005
     rig.publish(core, clock)
-    result = core.tick()
+    result = tick_and_confirm(core, clock, rig)
 
     assert result.servo_intent is not None
     assert result.servo_intent.source == "human"
@@ -232,19 +303,20 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
     assert result.servo_intent.action[13] == rig.master_grippers["right"]
     human = [message for message in result.outbound_messages if message["message_type"] == "human_command"]
     commit_ack = [message for message in result.outbound_messages if message["message_type"] == "commit_ack"]
-    assert commit_ack == [
-        {
-            "protocol_version": PROTOCOL_VERSION,
-            "message_type": "commit_ack",
-            "request_id": 7,
-            "attempt_number": 1,
-            "target_state": "human",
-            "requested_command_seq": 42,
-            "hardware_command_timestamp": clock(),
-            "human_sequence": 1,
-            "active_sides": ["right"],
-        }
-    ]
+    assert len(commit_ack) == 1
+    expected_commit = {
+        "protocol_version": PROTOCOL_VERSION,
+        "message_type": "commit_ack",
+        "request_id": 7,
+        "attempt_number": 1,
+        "target_state": "human",
+        "requested_command_seq": 42,
+        "hardware_command_timestamp": clock(),
+        "human_sequence": 1,
+        "active_sides": ["right"],
+    }
+    assert all(commit_ack[0].get(key) == value for key, value in expected_commit.items())
+    assert commit_ack[0]["hardware_apply"]["source"] == "human"
     assert len(human) == 1
     assert human[0]["action"] == list(result.servo_intent.action)
     assert human[0]["raw_master_action"] == list(result.servo_intent.action)
@@ -263,10 +335,11 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
     assert human[0]["master_feedback_timestamps"] == {"right": clock()}
     assert human[0]["commit_request_id"] == 7
     assert human[0]["commit_requested_command_seq"] == 42
+    assert human[0]["hardware_apply"] == commit_ack[0]["hardware_apply"]
 
     clock.advance(SERVO_PERIOD)
     rig.publish(core, clock)
-    later = core.tick()
+    later = tick_and_confirm(core, clock, rig)
     assert not any(message["message_type"] == "commit_ack" for message in later.outbound_messages)
     later_human = next(message for message in later.outbound_messages if message["message_type"] == "human_command")
     assert "commit_request_id" not in later_human
@@ -275,9 +348,9 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
 def test_policy_pause_holds_last_applied_target_and_requires_post_pause_seed() -> None:
     core, clock, rig = make_core()
     first = (0.02,) * 14
-    core.set_policy_action(first)
+    set_policy(core, clock, first)
     rig.publish(core, clock)
-    applied = core.tick()
+    applied = tick_and_confirm(core, clock, rig)
     assert applied.servo_intent is not None
     assert applied.servo_intent.source == "policy"
 
@@ -289,7 +362,7 @@ def test_policy_pause_holds_last_applied_target_and_requires_post_pause_seed() -
     for _ in range(3):
         clock.advance(SERVO_PERIOD)
         rig.publish(core, clock)
-        held = core.tick()
+        held = tick_and_confirm(core, clock, rig)
         assert held.servo_intent is not None
         assert held.servo_intent.source == "hold"
         assert held.servo_intent.action == first
@@ -298,33 +371,71 @@ def test_policy_pause_holds_last_applied_target_and_requires_post_pause_seed() -
     # never an optimistic return to POLICY.
     status = core.handle_client_message(policy_lifecycle_payload("policy_resume"))
     assert status["phase"] == PHASE_FAULT
-    assert "new ROS policy target" in status["fault"]
+    assert "expected seed token" in status["fault"]
 
     core, clock, rig = make_core()
-    core.set_policy_action(first)
+    set_policy(core, clock, first)
     rig.publish(core, clock)
-    core.tick()
+    tick_and_confirm(core, clock, rig)
     core.handle_client_message(policy_lifecycle_payload("policy_pause"))
     seed = tuple(0.03 if index not in (6, 13) else 0.1 for index in range(14))
-    core.set_policy_action(seed)
+    set_policy(core, clock, seed)
     seeded = core.status_message()
     assert seeded["policy_action_generation"] == 2
     status = core.handle_client_message(policy_lifecycle_payload("policy_resume"))
-    assert status["phase"] == PHASE_POLICY
-    assert status["last_resumed_policy_pause_generation"] == 1
+    assert status["phase"] == PHASE_POLICY_RESUMING
     clock.advance(SERVO_PERIOD)
     rig.publish(core, clock)
-    resumed = core.tick()
+    resumed = tick_and_confirm(core, clock, rig)
     assert resumed.servo_intent is not None
     assert resumed.servo_intent.source == "policy"
     assert resumed.servo_intent.action == seed
+    assert core.phase == PHASE_POLICY
+    final_status = core.status_message()
+    assert final_status["last_resumed_policy_pause_generation"] == 1
+    assert final_status["last_resumed_policy_source_sequence"] == 2
+
+
+def test_repeated_policy_token_requires_fresh_driver_ack_but_only_one_source_ack() -> None:
+    core, clock, rig = make_core()
+    set_policy(core, clock, (0.02,) * 14)
+
+    for tick_index in range(4):
+        rig.publish(core, clock)
+        result = core.tick()
+        assert result.servo_intent is not None
+        apply_metadata, policy_metadata = _apply_metadata(core, clock, result.servo_intent)
+        # Hardware publishes source-level evidence once, when a new ROS
+        # source token is first applied.  Later 100 Hz repeats only carry the
+        # fresh per-write driver acknowledgement.
+        if tick_index:
+            policy_metadata = None
+        core.confirm_hardware_apply(result.servo_intent, apply_metadata, policy_metadata, clock())
+        clock.advance(SERVO_PERIOD)
+
+    assert core.status_message()["last_applied_policy_source_sequence"] == 1
+
+
+def test_resume_rejects_delayed_pre_seed_token() -> None:
+    core, clock, rig = make_core()
+    set_policy(core, clock, (0.01,) * 14, sequence=1)
+    rig.publish(core, clock)
+    tick_and_confirm(core, clock, rig)
+    core.handle_client_message(policy_lifecycle_payload("policy_pause"))
+
+    # A delayed target can arrive after pause, but it is not the exact seed
+    # token requested by the client and therefore cannot release the hold.
+    set_policy(core, clock, (0.02,) * 14, sequence=2)
+    status = core.handle_client_message(policy_lifecycle_payload("policy_resume", expected_sequence=3))
+    assert status["phase"] == PHASE_FAULT
+    assert "expected seed token" in status["fault"]
 
 
 def test_policy_pause_generation_and_phase_mismatches_fail_closed() -> None:
     core, clock, rig = make_core()
-    core.set_policy_action((0.0,) * 14)
+    set_policy(core, clock, (0.0,) * 14)
     rig.publish(core, clock)
-    core.tick()
+    tick_and_confirm(core, clock, rig)
 
     status = core.handle_client_message(policy_lifecycle_payload("policy_pause", generation=2))
     assert status["phase"] == PHASE_FAULT
@@ -341,7 +452,7 @@ def test_human_gripper_feedback_is_saturated_before_alignment_and_apply() -> Non
     reach_human(core, clock, rig, policy_action)
     clock.advance(SERVO_PERIOD)
     rig.publish(core, clock)
-    result = core.tick()
+    result = tick_and_confirm(core, clock, rig)
 
     assert result.servo_intent is not None
     assert result.servo_intent.source == "human"
@@ -390,7 +501,7 @@ def test_both_sides_are_checked_and_emitted_left_first() -> None:
     reach_human(core, clock, rig)
     clock.advance(SERVO_PERIOD)
     rig.publish(core, clock)
-    result = core.tick()
+    result = tick_and_confirm(core, clock, rig)
 
     assert core.config.active_sides == ("left", "right")
     assert result.servo_intent is not None
@@ -404,9 +515,9 @@ def test_both_sides_are_checked_and_emitted_left_first() -> None:
 
 def test_teach_requires_ctrl_mode_two_and_teach_status_one() -> None:
     core, clock, rig = make_core()
-    core.set_policy_action((0.0,) * 14)
+    set_policy(core, clock, (0.0,) * 14)
     rig.publish(core, clock)
-    core.tick()
+    tick_and_confirm(core, clock, rig)
     core.handle_client_message(request_payload("prepare"))
     run_until_phase(core, clock, rig, PHASE_WAITING_TEACH)
 
@@ -415,7 +526,7 @@ def test_teach_requires_ctrl_mode_two_and_teach_status_one() -> None:
     for _ in range(40):
         clock.advance(SERVO_PERIOD)
         rig.publish(core, clock)
-        core.tick()
+        tick_and_confirm(core, clock, rig)
     assert core.phase == PHASE_WAITING_TEACH
 
     rig.ctrl_modes["right"] = 0
@@ -423,7 +534,7 @@ def test_teach_requires_ctrl_mode_two_and_teach_status_one() -> None:
     for _ in range(40):
         clock.advance(SERVO_PERIOD)
         rig.publish(core, clock)
-        core.tick()
+        tick_and_confirm(core, clock, rig)
     assert core.phase == PHASE_WAITING_TEACH
 
     rig.enter_teach()
@@ -439,7 +550,7 @@ def test_alignment_is_rate_limited_and_requires_settled_puppet_feedback() -> Non
 
     clock.advance(SERVO_PERIOD)
     rig.publish(core, clock)
-    result = core.tick()
+    result = tick_and_confirm(core, clock, rig)
     assert result.servo_intent is not None
     assert result.servo_intent.source == "alignment"
     maximum_joint_step = math.radians(8.0) / 100.0
@@ -449,7 +560,7 @@ def test_alignment_is_rate_limited_and_requires_settled_puppet_feedback() -> Non
     for _ in range(40):
         clock.advance(SERVO_PERIOD)
         rig.publish(core, clock)
-        core.tick()
+        tick_and_confirm(core, clock, rig)
     assert core.phase == PHASE_ALIGNING
 
     run_until_phase(core, clock, rig, PHASE_READY_FOR_COMMIT, follow_servo=True)
@@ -470,7 +581,7 @@ def test_alignment_rejects_large_start_error_and_master_motion() -> None:
     rig.master_joints["right"][0] = math.radians(15.1)
     clock.advance(SERVO_PERIOD)
     rig.publish(core, clock)
-    result = core.tick()
+    result = tick_and_confirm(core, clock, rig)
     assert result.phase == PHASE_FAULT
     assert result.servo_intent is not None
     assert result.servo_intent.fail_closed
@@ -478,7 +589,7 @@ def test_alignment_rejects_large_start_error_and_master_motion() -> None:
 
 def test_feedback_must_be_fresh_and_strictly_faster_than_sixty_hz() -> None:
     core, clock, rig = make_core()
-    core.set_policy_action((0.0,) * 14)
+    set_policy(core, clock, (0.0,) * 14)
     rig.master_rates["right"] = 60.0
     rig.publish(core, clock)
     status = core.handle_client_message(request_payload("prepare"))
@@ -486,12 +597,12 @@ def test_feedback_must_be_fresh_and_strictly_faster_than_sixty_hz() -> None:
     assert "not > 60.0 Hz" in status["fault"]
 
     core, clock, rig = make_core()
-    core.set_policy_action((0.0,) * 14)
+    set_policy(core, clock, (0.0,) * 14)
     rig.publish(core, clock)
-    core.tick()
+    tick_and_confirm(core, clock, rig)
     core.handle_client_message(request_payload("prepare"))
     clock.advance(core.config.feedback_timeout_seconds + 0.001)
-    result = core.tick()
+    result = tick_and_confirm(core, clock, rig)
     assert result.phase == PHASE_FAULT
     assert result.servo_intent is not None
     assert result.servo_intent.fail_closed
@@ -504,7 +615,7 @@ def test_human_follow_error_above_sixty_degrees_faults_closed() -> None:
     clock.advance(SERVO_PERIOD)
     rig.master_joints["right"][0] = math.radians(60.1)
     rig.publish(core, clock)
-    result = core.tick()
+    result = tick_and_confirm(core, clock, rig)
 
     assert result.phase == PHASE_FAULT
     assert result.servo_intent is not None
@@ -514,25 +625,25 @@ def test_human_follow_error_above_sixty_degrees_faults_closed() -> None:
 
 def test_servo_intents_are_throttled_to_one_hundred_hz() -> None:
     core, clock, rig = make_core()
-    core.set_policy_action((0.0,) * 14)
+    set_policy(core, clock, (0.0,) * 14)
     rig.publish(core, clock)
-    assert core.tick().servo_intent is not None
+    assert tick_and_confirm(core, clock, rig).servo_intent is not None
 
     clock.advance(0.005)
-    core.set_policy_action((0.1,) * 14)
+    set_policy(core, clock, (0.1,) * 14)
     rig.publish(core, clock)
-    assert core.tick().servo_intent is None
+    assert tick_and_confirm(core, clock, rig).servo_intent is None
 
     clock.advance(0.005)
     rig.publish(core, clock)
-    intent = core.tick().servo_intent
+    intent = tick_and_confirm(core, clock, rig).servo_intent
     assert intent is not None
     assert intent.action == (0.1,) * 14
 
 
 def test_policy_servo_requires_fresh_fast_master_and_puppet_feedback() -> None:
-    core, _, _ = make_core()
-    core.set_policy_action((0.1,) * 14)
+    core, clock, _ = make_core()
+    set_policy(core, clock, (0.1,) * 14)
     result = core.tick()
     assert result.phase == PHASE_FAULT
     assert result.servo_intent is not None
@@ -542,7 +653,7 @@ def test_policy_servo_requires_fresh_fast_master_and_puppet_feedback() -> None:
     assert "feedback is missing" in core.fault
 
     core, clock, rig = make_core()
-    core.set_policy_action((0.1,) * 14)
+    set_policy(core, clock, (0.1,) * 14)
     rig.puppet_rates["right"] = 60.0
     rig.publish(core, clock)
     result = core.tick()
@@ -550,7 +661,7 @@ def test_policy_servo_requires_fresh_fast_master_and_puppet_feedback() -> None:
     assert "not > 60.0 Hz" in core.fault
 
     core, clock, rig = make_core()
-    core.set_policy_action((0.1,) * 14)
+    set_policy(core, clock, (0.1,) * 14)
     rig.publish(core, clock)
     clock.advance(core.config.feedback_timeout_seconds + 0.001)
     result = core.tick()
@@ -583,9 +694,9 @@ def test_status_advertises_topic_contract_and_config_prevents_loops() -> None:
 @pytest.mark.parametrize(("message_type", "expected_phase"), [("hold", PHASE_FAULT), ("client_close", PHASE_CLOSED)])
 def test_hold_and_close_are_fail_closed(message_type, expected_phase) -> None:
     core, clock, rig = make_core()
-    core.set_policy_action((0.2,) * 14)
+    set_policy(core, clock, (0.2,) * 14)
     rig.publish(core, clock)
-    assert core.tick().servo_intent is not None
+    assert tick_and_confirm(core, clock, rig).servo_intent is not None
     payload = {"protocol_version": PROTOCOL_VERSION, "message_type": message_type}
     if message_type == "hold":
         payload["reason"] = "pause"
@@ -617,7 +728,7 @@ def test_request_identity_and_active_sides_are_fail_closed() -> None:
     assert status["phase"] == PHASE_FAULT
 
     core, clock, rig = make_core()
-    core.set_policy_action((0.0,) * 14)
+    set_policy(core, clock, (0.0,) * 14)
     rig.publish(core, clock)
     mismatched_sides = request_payload("prepare", active_sides=("left",))
     status = core.handle_client_message(mismatched_sides)

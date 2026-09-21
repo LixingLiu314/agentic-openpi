@@ -9,6 +9,8 @@ contract.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections import deque
 from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
@@ -25,13 +27,16 @@ from openpi.training.tailrl.collection import ControllerUnavailableError
 from openpi.training.tailrl.intervention import ControlState
 from openpi.training.tailrl.intervention import StateChangeRequest
 
-PIPER_BRIDGE_PROTOCOL_VERSION = "tailrl_piper_bridge_v2"
+PIPER_BRIDGE_PROTOCOL_VERSION = "tailrl_piper_bridge_v3"
 PIPER_ACTION_DIM = 14
 PIPER_SIDES = frozenset({"left", "right"})
 PIPER_GRIPPER_INDICES = (6, 13)
 PIPER_GRIPPER_COMMAND_MIN_M = 0.0
 PIPER_GRIPPER_COMMAND_MAX_M = 0.1
 PIPER_GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
+PIPER_NON_POLICY_ACK_SEMANTICS = (
+    "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+)
 PIPER_TOPIC_KEYS = (
     "policy_target_left",
     "policy_target_right",
@@ -56,6 +61,90 @@ def _validated_action14(value: Any, *, name: str) -> tuple[float, ...]:
     if len(action) != PIPER_ACTION_DIM or not all(math.isfinite(item) for item in action):
         raise PiperBridgeProtocolError(f"{name} must contain 14 finite values")
     return action
+
+
+def _validated_optional_policy_token(
+    payload: Mapping[str, Any],
+    *,
+    session_key: str,
+    sequence_key: str,
+) -> tuple[str, int] | None:
+    if session_key not in payload or sequence_key not in payload:
+        raise PiperBridgeProtocolError(f"bridge status omitted {session_key}/{sequence_key}")
+    session = payload.get(session_key)
+    sequence = payload.get(sequence_key)
+    if session is None and sequence is None:
+        return None
+    if not isinstance(session, str) or not session.strip() or len(session) > 160:
+        raise PiperBridgeProtocolError(f"bridge status {session_key} is invalid")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or not 1 <= sequence <= 2**32 - 1:
+        raise PiperBridgeProtocolError(f"bridge status {sequence_key} is invalid")
+    return session, sequence
+
+
+def _validated_hardware_apply(
+    value: Any,
+    *,
+    expected_source: str,
+) -> dict[str, Any]:
+    """Validate per-tick evidence returned by both puppet SDK writers."""
+
+    if not isinstance(value, Mapping):
+        raise PiperBridgeProtocolError("Piper command is missing hardware_apply metadata")
+    required = {
+        "source",
+        "bridge_command_sequence",
+        "driver_boot_ids",
+        "driver_ack_receipt_monotonic",
+        "active_master_sides",
+        "master_jointctrl_returned",
+        "ack_semantics",
+    }
+    if set(value) != required or value.get("source") != expected_source:
+        raise PiperBridgeProtocolError("Piper hardware_apply metadata has an invalid schema/source")
+    sequence = value.get("bridge_command_sequence")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or not 1 <= sequence <= 2**32 - 1:
+        raise PiperBridgeProtocolError("Piper hardware_apply bridge command sequence is invalid")
+
+    boot_ids = value.get("driver_boot_ids")
+    if not isinstance(boot_ids, Mapping) or set(boot_ids) != PIPER_SIDES:
+        raise PiperBridgeProtocolError("Piper hardware_apply driver boot IDs are invalid")
+    normalized_boots = {}
+    for side in sorted(PIPER_SIDES):
+        boot_id = boot_ids[side]
+        if (
+            not isinstance(boot_id, str)
+            or len(boot_id) != 32
+            or any(character not in "0123456789abcdef" for character in boot_id)
+        ):
+            raise PiperBridgeProtocolError(f"Piper hardware_apply {side} driver boot ID is invalid")
+        normalized_boots[side] = boot_id
+
+    receipts = value.get("driver_ack_receipt_monotonic")
+    if not isinstance(receipts, Mapping) or set(receipts) != PIPER_SIDES:
+        raise PiperBridgeProtocolError("Piper hardware_apply driver ACK receipts are invalid")
+    normalized_receipts = {}
+    for side in sorted(PIPER_SIDES):
+        receipt = receipts[side]
+        if isinstance(receipt, bool) or not isinstance(receipt, int | float) or not math.isfinite(receipt):
+            raise PiperBridgeProtocolError(f"Piper hardware_apply {side} driver ACK receipt is invalid")
+        normalized_receipts[side] = float(receipt)
+
+    if (
+        value.get("active_master_sides") != []
+        or value.get("master_jointctrl_returned") is not False
+        or value.get("ack_semantics") != PIPER_NON_POLICY_ACK_SEMANTICS
+    ):
+        raise PiperBridgeProtocolError("Piper HUMAN hardware_apply evidence permits an unexpected master write")
+    return {
+        "source": expected_source,
+        "bridge_command_sequence": sequence,
+        "driver_boot_ids": normalized_boots,
+        "driver_ack_receipt_monotonic": normalized_receipts,
+        "active_master_sides": [],
+        "master_jointctrl_returned": False,
+        "ack_semantics": PIPER_NON_POLICY_ACK_SEMANTICS,
+    }
 
 
 def _validated_human_saturation(
@@ -154,7 +243,7 @@ class PiperControllerConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     active_sides: tuple[str, ...] = ("right",)
-    connect_timeout_seconds: float = 5.0
+    connect_timeout_seconds: float = 15.0
     status_timeout_seconds: float = 0.5
     human_command_timeout_seconds: float = 0.1
     allow_policy_return: bool = False
@@ -216,7 +305,15 @@ class PiperBridgeTransport(Protocol):
 
     def latest_human_command(self) -> ReceivedBridgeMessage | None: ...
 
+    def take_next_human_command(self, after_sequence: int) -> ReceivedBridgeMessage | None: ...
+
     def latest_commit_ack(self) -> ReceivedBridgeMessage | None: ...
+
+    def take_human_command_for_commit(
+        self,
+        request_id: int,
+        human_sequence: int,
+    ) -> ReceivedBridgeMessage | None: ...
 
     def close(self) -> None: ...
 
@@ -237,41 +334,51 @@ class JsonSocketPiperBridgeTransport:
         self._socket: socket.socket | None = None
         self._reader: threading.Thread | None = None
         self._stop = threading.Event()
+        self._connection_lock = threading.RLock()
         self._send_lock = threading.Lock()
         self._message_lock = threading.Lock()
         self._status: ReceivedBridgeMessage | None = None
         self._human_command: ReceivedBridgeMessage | None = None
+        self._human_commands: deque[ReceivedBridgeMessage] = deque()
+        self._last_received_human_sequence = 0
         self._commit_ack: ReceivedBridgeMessage | None = None
+        self._commit_human_commands: OrderedDict[tuple[int, int], ReceivedBridgeMessage] = OrderedDict()
         self._reader_error: BaseException | None = None
 
     @property
     def connected(self) -> bool:
-        reader = self._reader
-        return (
-            self._socket is not None
-            and reader is not None
-            and reader.is_alive()
-            and self._reader_error is None
-            and not self._stop.is_set()
-        )
+        with self._connection_lock:
+            reader = self._reader
+            return (
+                self._socket is not None
+                and reader is not None
+                and reader.is_alive()
+                and self._reader_error is None
+                and not self._stop.is_set()
+            )
 
     def connect(self, *, timeout_seconds: float) -> None:
-        if self._socket is not None:
-            raise RuntimeError("Piper bridge transport is already connected")
-        sock = socket.create_connection((self._host, self._port), timeout=timeout_seconds)
-        sock.settimeout(0.25)
-        self._socket = sock
-        self._stop.clear()
-        self._reader_error = None
-        self._reader = threading.Thread(
-            target=self._read_loop,
-            daemon=True,
-            name="tailrl-piper-bridge-reader",
-        )
-        self._reader.start()
+        with self._connection_lock:
+            if self._socket is not None or (self._reader is not None and self._reader.is_alive()):
+                raise RuntimeError("Piper bridge transport is already connected")
+        self._clear_received_state()
+        with self._connection_lock:
+            sock = socket.create_connection((self._host, self._port), timeout=timeout_seconds)
+            sock.settimeout(0.25)
+            self._socket = sock
+            self._stop.clear()
+            self._reader_error = None
+            reader = threading.Thread(
+                target=self._read_loop,
+                daemon=True,
+                name="tailrl-piper-bridge-reader",
+            )
+            self._reader = reader
+        reader.start()
 
     def _read_loop(self) -> None:
-        sock = self._socket
+        with self._connection_lock:
+            sock = self._socket
         if sock is None:  # pragma: no cover - thread construction invariant
             return
         buffer = bytearray()
@@ -298,24 +405,66 @@ class JsonSocketPiperBridgeTransport:
                         if message_type == "status":
                             self._status = message
                         elif message_type == "human_command":
+                            human_sequence = decoded.get("sequence")
+                            if (
+                                isinstance(human_sequence, bool)
+                                or not isinstance(human_sequence, int)
+                                or human_sequence <= self._last_received_human_sequence
+                            ):
+                                raise PiperBridgeProtocolError(
+                                    "HUMAN command sequence is invalid, duplicate, or out of order"
+                                )
+                            if len(self._human_commands) >= 512:
+                                raise PiperBridgeProtocolError("HUMAN command audit queue overflow")
+                            self._last_received_human_sequence = human_sequence
                             self._human_command = message
+                            self._human_commands.append(message)
+                            request_id = decoded.get("commit_request_id")
+                            if request_id is not None:
+                                if (
+                                    isinstance(request_id, bool)
+                                    or not isinstance(request_id, int)
+                                    or request_id < 0
+                                    or isinstance(human_sequence, bool)
+                                    or not isinstance(human_sequence, int)
+                                    or human_sequence <= 0
+                                ):
+                                    raise PiperBridgeProtocolError(
+                                        "commit-bound HUMAN command has invalid request/sequence identity"
+                                    )
+                                key = (request_id, human_sequence)
+                                if key in self._commit_human_commands:
+                                    raise PiperBridgeProtocolError("duplicate commit-bound HUMAN command identity")
+                                self._commit_human_commands[key] = message
+                                while len(self._commit_human_commands) > 64:
+                                    self._commit_human_commands.popitem(last=False)
                         elif message_type == "commit_ack":
                             self._commit_ack = message
                         else:
                             raise PiperBridgeProtocolError(f"unknown bridge message_type {message_type!r}")
         except Exception as exc:
             if not self._stop.is_set():
-                self._reader_error = exc
+                self._abort_socket(exc, expected_socket=sock)
 
     def send(self, payload: Mapping[str, Any]) -> None:
-        if self._reader_error is not None:
-            raise ConnectionError("Piper bridge reader failed") from self._reader_error
-        sock = self._socket
-        if sock is None or not self.connected:
-            raise ConnectionError("Piper bridge is not connected")
         encoded = json.dumps(dict(payload), allow_nan=False, separators=(",", ":")).encode() + b"\n"
         with self._send_lock:
-            sock.sendall(encoded)
+            with self._connection_lock:
+                reader_error = self._reader_error
+                sock = self._socket
+                reader = self._reader
+                stopped = self._stop.is_set()
+            if reader_error is not None:
+                raise ConnectionError("Piper bridge reader failed") from reader_error
+            if sock is None or reader is None or not reader.is_alive() or stopped:
+                error = ConnectionError("Piper bridge is not connected")
+                self._abort_socket(error, expected_socket=sock)
+                raise error
+            try:
+                sock.sendall(encoded)
+            except OSError as exc:
+                self._abort_socket(exc, expected_socket=sock)
+                raise ConnectionError("Piper bridge send failed") from exc
 
     def latest_status(self) -> ReceivedBridgeMessage | None:
         with self._message_lock:
@@ -325,22 +474,72 @@ class JsonSocketPiperBridgeTransport:
         with self._message_lock:
             return self._human_command
 
+    def take_next_human_command(self, after_sequence: int) -> ReceivedBridgeMessage | None:
+        with self._message_lock:
+            while self._human_commands:
+                message = self._human_commands.popleft()
+                sequence = message.payload.get("sequence")
+                if isinstance(sequence, int) and not isinstance(sequence, bool) and sequence > after_sequence:
+                    return message
+            return None
+
     def latest_commit_ack(self) -> ReceivedBridgeMessage | None:
         with self._message_lock:
             return self._commit_ack
 
+    def take_human_command_for_commit(
+        self,
+        request_id: int,
+        human_sequence: int,
+    ) -> ReceivedBridgeMessage | None:
+        with self._message_lock:
+            return self._commit_human_commands.pop((request_id, human_sequence), None)
+
     def close(self) -> None:
         self._stop.set()
-        sock = self._socket
-        self._socket = None
+        with self._connection_lock:
+            sock = self._socket
+            self._socket = None
+            reader = self._reader
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            sock.close()
-        reader = self._reader
+            with contextlib.suppress(OSError):
+                sock.close()
         if reader is not None and reader is not threading.current_thread():
             reader.join(timeout=1.0)
-        self._reader = None
+        with self._connection_lock:
+            if self._reader is reader:
+                self._reader = None
+        self._clear_received_state()
+
+    def _abort_socket(self, error: BaseException, *, expected_socket: socket.socket | None) -> None:
+        """Make any transport failure visible to the peer as an immediate EOF."""
+
+        with self._connection_lock:
+            if self._socket is not expected_socket:
+                return
+            if self._reader_error is None:
+                self._reader_error = error
+            self._stop.set()
+            sock = self._socket
+            self._socket = None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+
+    def _clear_received_state(self) -> None:
+        with self._message_lock:
+            self._status = None
+            self._human_command = None
+            self._commit_ack = None
+            self._human_commands.clear()
+            self._commit_human_commands.clear()
+            self._last_received_human_sequence = 0
+        with self._connection_lock:
+            self._reader_error = None
 
 
 class PiperBridgeControllerAdapter:
@@ -370,7 +569,11 @@ class PiperBridgeControllerAdapter:
         self._hold_sent = False
         self._policy_pause_generation = 0
         self._policy_pause_action_generation: int | None = None
+        self._policy_pause_source_session: str | None = None
+        self._policy_pause_source_sequence: int | None = None
         self._policy_paused = False
+        self._last_human_sequence = 0
+        self._last_human_bridge_command_sequence = 0
 
     @property
     def executes_human_commands(self) -> bool:
@@ -401,7 +604,11 @@ class PiperBridgeControllerAdapter:
                     self._hold_sent = False
                     self._policy_pause_generation = int(status.payload.get("policy_pause_generation", 0))
                     self._policy_pause_action_generation = None
+                    self._policy_pause_source_session = None
+                    self._policy_pause_source_sequence = None
                     self._policy_paused = False
+                    self._last_human_sequence = 0
+                    self._last_human_bridge_command_sequence = 0
                     return
             self._sleep(0.01)
         self._transport.close()
@@ -441,6 +648,45 @@ class PiperBridgeControllerAdapter:
             value = payload.get(key)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise PiperBridgeProtocolError(f"bridge status {key} must be a non-negative integer")
+        received_token = _validated_optional_policy_token(
+            payload,
+            session_key="policy_source_session",
+            sequence_key="policy_source_sequence",
+        )
+        applied_token = _validated_optional_policy_token(
+            payload,
+            session_key="last_applied_policy_source_session",
+            sequence_key="last_applied_policy_source_sequence",
+        )
+        pause_token = _validated_optional_policy_token(
+            payload,
+            session_key="policy_pause_source_session",
+            sequence_key="policy_pause_source_sequence",
+        )
+        resumed_token = _validated_optional_policy_token(
+            payload,
+            session_key="last_resumed_policy_source_session",
+            sequence_key="last_resumed_policy_source_sequence",
+        )
+        pending_resume_token = _validated_optional_policy_token(
+            payload,
+            session_key="pending_policy_resume_source_session",
+            sequence_key="pending_policy_resume_source_sequence",
+        )
+        if applied_token is not None:
+            if received_token is None or applied_token[0] != received_token[0] or applied_token[1] > received_token[1]:
+                raise PiperBridgeProtocolError("bridge applied POLICY token is ahead of/inconsistent with reception")
+        if phase in ("policy_paused", "policy_resuming"):
+            if pause_token is None or pause_token != applied_token:
+                raise PiperBridgeProtocolError("bridge POLICY pause token is not its last applied source token")
+        if phase == "policy_resuming":
+            if pending_resume_token is None or received_token != pending_resume_token:
+                raise PiperBridgeProtocolError("bridge POLICY resume token is not its latest received source token")
+        elif pending_resume_token is not None:
+            raise PiperBridgeProtocolError("bridge exposed a pending POLICY resume token outside policy_resuming")
+        if resumed_token is not None and applied_token is not None:
+            if resumed_token[0] != applied_token[0] or resumed_token[1] > applied_token[1]:
+                raise PiperBridgeProtocolError("bridge resumed POLICY token is not an applied token")
         return message
 
     @property
@@ -500,6 +746,13 @@ class PiperBridgeControllerAdapter:
                 )
             if payload.get("policy_pause_generation") != self._policy_pause_generation:
                 raise PiperBridgeProtocolError("Piper bridge pause generation changed unexpectedly")
+            pause_token = _validated_optional_policy_token(
+                payload,
+                session_key="policy_pause_source_session",
+                sequence_key="policy_pause_source_sequence",
+            )
+            if pause_token != (self._policy_pause_source_session, self._policy_pause_source_sequence):
+                raise PiperBridgeProtocolError("Piper bridge pause source token changed unexpectedly")
 
     def pause_policy(self, reason: str) -> None:
         """Enter a recoverable 100 Hz hold, acknowledged by bridge generation."""
@@ -545,6 +798,14 @@ class PiperBridgeControllerAdapter:
                                 raise PiperBridgeProtocolError("POLICY pause ACK has invalid action generation")
                             self._policy_pause_generation = generation
                             self._policy_pause_action_generation = baseline
+                            pause_token = _validated_optional_policy_token(
+                                payload,
+                                session_key="policy_pause_source_session",
+                                sequence_key="policy_pause_source_sequence",
+                            )
+                            if pause_token is None:
+                                raise PiperBridgeProtocolError("POLICY pause ACK omitted its applied source token")
+                            self._policy_pause_source_session, self._policy_pause_source_sequence = pause_token
                             self._policy_paused = True
                             return
                         if phase != "policy":
@@ -554,36 +815,66 @@ class PiperBridgeControllerAdapter:
             except Exception as exc:
                 self._fail_closed_lifecycle("POLICY pause failed", exc)
 
-    def resume_policy(self) -> None:
-        """Resume only after a post-pause ROS seed and an applied resume ACK."""
+    def resume_policy(self, *, expected_source_session: str, expected_source_sequence: int) -> None:
+        """Apply and acknowledge exactly the post-pause no-motion seed."""
 
         with self._lock:
-            if not self._policy_paused or self._policy_pause_action_generation is None:
+            if (
+                not self._policy_paused
+                or self._policy_pause_action_generation is None
+                or self._policy_pause_source_session is None
+                or self._policy_pause_source_sequence is None
+            ):
                 raise RuntimeError("Piper POLICY is not paused")
+            if not isinstance(expected_source_session, str) or not expected_source_session.strip():
+                raise ValueError("expected POLICY source session must be non-empty")
+            if (
+                isinstance(expected_source_sequence, bool)
+                or not isinstance(expected_source_sequence, int)
+                or not 1 <= expected_source_sequence <= 2**32 - 1
+            ):
+                raise ValueError("expected POLICY source sequence is invalid")
+            if (
+                expected_source_session != self._policy_pause_source_session
+                or expected_source_sequence <= self._policy_pause_source_sequence
+            ):
+                raise ValueError("resume seed token must be newer than the paused applied token in the same session")
+
             generation = self._policy_pause_generation
-            baseline = self._policy_pause_action_generation
+            expected_token = (expected_source_session, expected_source_sequence)
             try:
+                # ROS target publication and TCP lifecycle messages are
+                # independent transports.  Wait until a fresh heartbeat says
+                # the bridge received this exact seed before sending resume.
                 deadline = self._clock() + self._config.status_timeout_seconds
                 while self._clock() < deadline:
                     self.assert_policy_paused()
                     status = self._validated_status(require_fresh=True)
                     assert status is not None
-                    action_generation = status.payload.get("policy_action_generation")
-                    if (
-                        not isinstance(action_generation, bool)
-                        and isinstance(action_generation, int)
-                        and action_generation > baseline
-                    ):
+                    received_token = _validated_optional_policy_token(
+                        status.payload,
+                        session_key="policy_source_session",
+                        sequence_key="policy_source_sequence",
+                    )
+                    if received_token == expected_token:
                         break
+                    if received_token is not None and (
+                        received_token[0] != expected_source_session or received_token[1] > expected_source_sequence
+                    ):
+                        raise PiperBridgeProtocolError(
+                            "bridge received a POLICY token that cannot match the requested resume seed"
+                        )
                     self._sleep(0.01)
                 else:
-                    raise ControllerUnavailableError("timed out waiting for the post-pause POLICY seed")
+                    raise ControllerUnavailableError("timed out waiting for the exact post-pause POLICY seed")
 
                 self._transport.send(
                     {
                         "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
                         "message_type": "policy_resume",
                         "pause_generation": generation,
+                        "expected_policy_source_session": expected_source_session,
+                        "expected_policy_source_sequence": expected_source_sequence,
                         "active_sides": list(self._config.active_sides),
                     }
                 )
@@ -598,11 +889,25 @@ class PiperBridgeControllerAdapter:
                         if phase == "policy":
                             if payload.get("last_resumed_policy_pause_generation") != generation:
                                 raise PiperBridgeProtocolError("POLICY resume ACK generation mismatch")
+                            applied_token = _validated_optional_policy_token(
+                                payload,
+                                session_key="last_applied_policy_source_session",
+                                sequence_key="last_applied_policy_source_sequence",
+                            )
+                            resumed_token = _validated_optional_policy_token(
+                                payload,
+                                session_key="last_resumed_policy_source_session",
+                                sequence_key="last_resumed_policy_source_sequence",
+                            )
+                            if applied_token != expected_token or resumed_token != expected_token:
+                                raise PiperBridgeProtocolError("POLICY resume ACK did not apply the exact seed token")
                             self._policy_paused = False
                             self._policy_pause_action_generation = None
+                            self._policy_pause_source_session = None
+                            self._policy_pause_source_sequence = None
                             self.assert_policy_ready()
                             return
-                        if phase != "policy_paused":
+                        if phase not in ("policy_paused", "policy_resuming"):
                             raise PiperBridgeProtocolError(f"unexpected bridge phase during POLICY resume: {phase!r}")
                     self._sleep(0.01)
                 raise ControllerUnavailableError("timed out waiting for POLICY resume acknowledgement")
@@ -624,6 +929,8 @@ class PiperBridgeControllerAdapter:
         self._hold_sent = True
         self._policy_paused = False
         self._policy_pause_action_generation = None
+        self._policy_pause_source_session = None
+        self._policy_pause_source_sequence = None
         self._pending_request = None
         self._ready_confirmation = None
         self._operator_confirm_sent_for_request = None
@@ -703,7 +1010,7 @@ class PiperBridgeControllerAdapter:
             )
             return self._ready_confirmation
 
-    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> ControllerConfirmation:
         with self._lock:
             if confirmation != self._ready_confirmation or self._pending_request is None:
                 raise ValueError("Piper bridge confirmation is not the pending ready confirmation")
@@ -720,15 +1027,32 @@ class PiperBridgeControllerAdapter:
                             f"unexpected bridge phase during HUMAN commit: {status.payload.get('phase')!r}"
                         )
                     ack = self._transport.latest_commit_ack()
-                    human = self._transport.latest_human_command()
+                    human = None
+                    if ack is not None:
+                        ack_sequence = ack.payload.get("human_sequence")
+                        if ack.payload.get("request_id") != request.request_id:
+                            raise PiperBridgeProtocolError("Piper HUMAN commit ACK request_id mismatch")
+                        if isinstance(ack_sequence, bool) or not isinstance(ack_sequence, int) or ack_sequence <= 0:
+                            raise PiperBridgeProtocolError("Piper HUMAN commit ACK sequence is invalid")
+                        human = self._transport.take_human_command_for_commit(request.request_id, ack_sequence)
                     if ack is not None and human is not None:
-                        self._validate_human_commit_ack(ack, human, request)
+                        hardware_timestamp = self._validate_human_commit_ack(ack, human, request)
                         if status is None or status.payload.get("phase") != "human":
                             raise PiperBridgeProtocolError("HUMAN commit ACK arrived without a HUMAN status")
+                        if hardware_timestamp < confirmation.effective_at:
+                            raise PiperBridgeProtocolError(
+                                "HUMAN hardware apply timestamp predates its ready confirmation"
+                            )
+                        applied = ControllerConfirmation(
+                            request_id=confirmation.request_id,
+                            target_state=confirmation.target_state,
+                            effective_at=hardware_timestamp,
+                            effective_command_seq=confirmation.effective_command_seq,
+                        )
                         self._pending_request = None
                         self._ready_confirmation = None
                         self._operator_confirm_sent_for_request = None
-                        return
+                        return applied
                     self._sleep(0.01)
                 raise ControllerUnavailableError("timed out waiting for first applied HUMAN command ACK")
             except Exception as exc:
@@ -739,7 +1063,7 @@ class PiperBridgeControllerAdapter:
         ack: ReceivedBridgeMessage,
         human: ReceivedBridgeMessage,
         request: StateChangeRequest,
-    ) -> None:
+    ) -> float:
         now = self._clock()
         for name, message in (("commit ACK", ack), ("first HUMAN command", human)):
             age = now - message.received_at
@@ -759,9 +1083,17 @@ class PiperBridgeControllerAdapter:
             raise PiperBridgeProtocolError("Piper HUMAN commit ACK does not match the pending request")
         if ack_payload.get("human_sequence") != 1:
             raise PiperBridgeProtocolError("Piper HUMAN commit ACK must identify human_sequence=1")
+        ack_apply = _validated_hardware_apply(ack_payload.get("hardware_apply"), expected_source="human")
         timestamp = ack_payload.get("hardware_command_timestamp")
         if isinstance(timestamp, bool) or not isinstance(timestamp, int | float) or not math.isfinite(timestamp):
             raise PiperBridgeProtocolError("Piper HUMAN commit ACK timestamp must be finite")
+        if not math.isclose(
+            float(timestamp),
+            max(ack_apply["driver_ack_receipt_monotonic"].values()),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise PiperBridgeProtocolError("Piper HUMAN commit timestamp is not its driver ACK boundary")
 
         human_payload = human.payload
         if human_payload.get("sequence") != 1:
@@ -770,6 +1102,11 @@ class PiperBridgeControllerAdapter:
             raise PiperBridgeProtocolError("first HUMAN command request_id mismatch")
         if human_payload.get("commit_requested_command_seq") != request.requested_command_seq:
             raise PiperBridgeProtocolError("first HUMAN command sequence boundary mismatch")
+        if human_payload.get("active_sides") != list(self._config.active_sides):
+            raise PiperBridgeProtocolError("first HUMAN command active_sides mismatch")
+        human_apply = _validated_hardware_apply(human_payload.get("hardware_apply"), expected_source="human")
+        if human_apply != ack_apply:
+            raise PiperBridgeProtocolError("HUMAN commit ACK and first command identify different hardware writes")
         human_timestamp = human_payload.get("hardware_command_timestamp")
         if (
             isinstance(human_timestamp, bool)
@@ -778,40 +1115,90 @@ class PiperBridgeControllerAdapter:
             or not math.isclose(float(human_timestamp), float(timestamp), rel_tol=0.0, abs_tol=1e-12)
         ):
             raise PiperBridgeProtocolError("HUMAN commit ACK and command timestamps differ")
+        return float(timestamp)
 
     def read_human_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
-        del observation
         if self._hold_sent:
             raise ControllerUnavailableError("Piper bridge is in a fail-closed hold")
-        status = self._validated_status(require_fresh=True)
-        if status is None or status.payload.get("phase") != "human":
-            phase = None if status is None else status.payload.get("phase")
-            raise ControllerUnavailableError(f"Piper bridge is not in the committed HUMAN phase (phase={phase!r})")
-        message = self._transport.latest_human_command()
-        if message is None:
-            raise ControllerUnavailableError("Piper bridge has not published a HUMAN command")
+        not_before = -math.inf
+        capture_timing = observation.get("capture_timing")
+        if isinstance(capture_timing, Mapping) and "snapshot_monotonic_seconds" in capture_timing:
+            raw_not_before = capture_timing.get("snapshot_monotonic_seconds")
+            if (
+                isinstance(raw_not_before, bool)
+                or not isinstance(raw_not_before, int | float)
+                or not math.isfinite(raw_not_before)
+            ):
+                raise PiperBridgeProtocolError("HUMAN observation snapshot timestamp is invalid")
+            not_before = float(raw_not_before)
+
+        deadline = self._clock() + self._config.human_command_timeout_seconds
+        search_after = self._last_human_sequence
+        while self._clock() < deadline:
+            status = self._validated_status(require_fresh=True)
+            if status is None or status.payload.get("phase") != "human":
+                phase = None if status is None else status.payload.get("phase")
+                raise ControllerUnavailableError(f"Piper bridge is not in the committed HUMAN phase (phase={phase!r})")
+            message = self._transport.take_next_human_command(search_after)
+            if message is None:
+                self._sleep(0.001)
+                continue
+            command = self._decode_human_command(message)
+            sequence = int(command.conversion["bridge_sequence"])
+            bridge_sequence = int(command.conversion["hardware_apply"]["bridge_command_sequence"])
+            if sequence <= self._last_human_sequence:
+                raise PiperBridgeProtocolError("Piper HUMAN command sequence did not strictly advance")
+            if bridge_sequence <= self._last_human_bridge_command_sequence:
+                raise PiperBridgeProtocolError("Piper HUMAN hardware command sequence did not strictly advance")
+            search_after = sequence
+            if command.command_timestamp < not_before:
+                continue
+            self._last_human_sequence = sequence
+            self._last_human_bridge_command_sequence = bridge_sequence
+            return command
+        raise ControllerUnavailableError("timed out waiting for the first applied HUMAN command after observation")
+
+    def _decode_human_command(self, message: ReceivedBridgeMessage) -> ControllerCommand:
         age = self._clock() - message.received_at
-        if age > self._config.human_command_timeout_seconds:
+        if age < -1e-6 or age > self._config.human_command_timeout_seconds:
             raise ControllerUnavailableError(f"Piper HUMAN command is stale ({age:.3f}s)")
         payload = message.payload
         if payload.get("protocol_version") != PIPER_BRIDGE_PROTOCOL_VERSION:
             raise PiperBridgeProtocolError("HUMAN command protocol version mismatch")
+        sequence = payload.get("sequence")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0:
+            raise PiperBridgeProtocolError("Piper HUMAN command sequence must be positive")
+        if payload.get("active_sides") != list(self._config.active_sides):
+            raise PiperBridgeProtocolError("Piper HUMAN command active_sides mismatch")
         action = _validated_action14(payload.get("action"), name="Piper HUMAN action")
         raw_master_action, saturation = _validated_human_saturation(payload, action=action)
+        hardware_apply = _validated_hardware_apply(payload.get("hardware_apply"), expected_source="human")
         command_timestamp = payload.get("hardware_command_timestamp")
-        if not isinstance(command_timestamp, int | float) or not math.isfinite(command_timestamp):
+        if (
+            isinstance(command_timestamp, bool)
+            or not isinstance(command_timestamp, int | float)
+            or not math.isfinite(command_timestamp)
+        ):
             raise PiperBridgeProtocolError("Piper HUMAN command timestamp must be finite")
+        if not math.isclose(
+            float(command_timestamp),
+            max(hardware_apply["driver_ack_receipt_monotonic"].values()),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise PiperBridgeProtocolError("Piper HUMAN command timestamp is not its driver ACK boundary")
         conversion = {
             "name": "piper_absolute_joint_and_gripper",
             "layout": "left_joints_6_gripper_m_right_joints_6_gripper_m",
             "joint_units": "rad",
             "gripper_units": "m",
-            "bridge_sequence": payload.get("sequence"),
+            "bridge_sequence": sequence,
             "servo_rate_hz": payload.get("servo_rate_hz"),
             "master_feedback_timestamps": payload.get("master_feedback_timestamps"),
             "active_sides": list(self._config.active_sides),
             "raw_master_action": list(raw_master_action),
             "gripper_saturation": saturation,
+            "hardware_apply": hardware_apply,
         }
         return ControllerCommand(
             action=action,
@@ -845,7 +1232,11 @@ class PiperBridgeControllerAdapter:
             )
             self._hold_sent = True
             self._policy_paused = False
+            self._last_human_sequence = 0
+            self._last_human_bridge_command_sequence = 0
             self._policy_pause_action_generation = None
+            self._policy_pause_source_session = None
+            self._policy_pause_source_sequence = None
             self._pending_request = None
             self._ready_confirmation = None
             self._operator_confirm_sent_for_request = None
@@ -876,6 +1267,8 @@ class PiperBridgeControllerAdapter:
             self._hold_sent = False
             self._policy_pause_generation = 0
             self._policy_pause_action_generation = None
+            self._policy_pause_source_session = None
+            self._policy_pause_source_sequence = None
             self._policy_paused = False
             self._pending_request = None
             self._ready_confirmation = None

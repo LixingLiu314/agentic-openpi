@@ -123,8 +123,8 @@ class ControllerAdapter(Protocol):
 
         ...
 
-    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
-        """Commit hardware and return only after its command-boundary ACK."""
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> ControllerConfirmation:
+        """Commit hardware and return its actual command-boundary confirmation."""
 
         ...
 
@@ -166,7 +166,7 @@ class UnavailableControllerAdapter:
     def poll_confirmation(self) -> ControllerConfirmation | None:
         return None
 
-    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> ControllerConfirmation:
         del confirmation
         raise ControllerUnavailableError(self._reason)
 
@@ -239,13 +239,14 @@ class MockControllerAdapter:
     def poll_confirmation(self) -> ControllerConfirmation | None:
         return self._confirmations[0] if self._confirmations else None
 
-    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> ControllerConfirmation:
         if not self._confirmations:
             raise RuntimeError("no controller confirmation is waiting to be committed")
         expected = self._confirmations[0]
         if confirmation != expected:
             raise ValueError(f"attempted to commit confirmation {confirmation!r}, but {expected!r} is pending")
         self._confirmations.popleft()
+        return confirmation
 
     def queue_confirmation(self, confirmation: ControllerConfirmation) -> None:
         """Queue an explicit dry-run acknowledgement, including negative tests."""
@@ -859,7 +860,17 @@ class TailRLCollectionSession:
             # locally effective until the bridge proves that its first command
             # reached hardware.  A failed/timeout commit therefore cannot emit
             # a misleading control_effective event.
-            self._controller.confirmation_applied(confirmation)
+            applied_confirmation = self._controller.confirmation_applied(confirmation)
+            if not isinstance(applied_confirmation, ControllerConfirmation):
+                raise TypeError("controller confirmation_applied must return the actual hardware confirmation")
+            if (
+                applied_confirmation.request_id != confirmation.request_id
+                or applied_confirmation.target_state is not confirmation.target_state
+                or applied_confirmation.effective_command_seq != confirmation.effective_command_seq
+                or applied_confirmation.effective_at < confirmation.effective_at
+            ):
+                raise ValueError("applied controller confirmation changed identity/boundary or moved backwards")
+            confirmation = applied_confirmation
             change = self._machine.confirm_state_change(
                 confirmation.request_id,
                 effective_at=confirmation.effective_at,

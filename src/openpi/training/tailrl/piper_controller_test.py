@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import socket
 
 import pytest
 
@@ -8,10 +9,28 @@ from openpi.training.tailrl.collection import ControllerUnavailableError
 from openpi.training.tailrl.intervention import ControlState
 from openpi.training.tailrl.intervention import StateChangeRequest
 from openpi.training.tailrl.piper_controller import PIPER_BRIDGE_PROTOCOL_VERSION
+from openpi.training.tailrl.piper_controller import JsonSocketPiperBridgeTransport
 from openpi.training.tailrl.piper_controller import PiperBridgeControllerAdapter
 from openpi.training.tailrl.piper_controller import PiperBridgeProtocolError
 from openpi.training.tailrl.piper_controller import PiperControllerConfig
 from openpi.training.tailrl.piper_controller import ReceivedBridgeMessage
+
+POLICY_SOURCE_SESSION = "tailrl_policy_source:controller-test"
+NON_POLICY_ACK_SEMANTICS = (
+    "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+)
+
+
+def _human_apply_metadata(*, sequence: int = 1, timestamp: float = 10.0) -> dict:
+    return {
+        "source": "human",
+        "bridge_command_sequence": sequence,
+        "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+        "driver_ack_receipt_monotonic": {"left": timestamp, "right": timestamp},
+        "active_master_sides": [],
+        "master_jointctrl_returned": False,
+        "ack_semantics": NON_POLICY_ACK_SEMANTICS,
+    }
 
 
 class _Clock:
@@ -33,7 +52,9 @@ class _Transport:
         self.sent: list[dict] = []
         self.status = None
         self.command = None
+        self.commands: list[ReceivedBridgeMessage] = []
         self.commit_ack = None
+        self.commit_commands: dict[tuple[int, int], ReceivedBridgeMessage] = {}
         self.auto_lifecycle_ack = True
         self.auto_commit_ack = True
         self.topics = PiperControllerConfig().topic_contract
@@ -60,11 +81,21 @@ class _Transport:
         elif payload.get("message_type") == "policy_resume" and self.auto_lifecycle_ack:
             generation = payload["pause_generation"]
             current = self.status.payload.get("policy_action_generation", 1)
+            session = payload["expected_policy_source_session"]
+            sequence = payload["expected_policy_source_sequence"]
             self.set_status(
                 "policy",
                 policy_action_generation=current,
                 policy_pause_generation=generation,
                 last_resumed_policy_pause_generation=generation,
+                policy_source_session=session,
+                policy_source_sequence=sequence,
+                last_applied_policy_source_session=session,
+                last_applied_policy_source_sequence=sequence,
+                policy_pause_source_session=None,
+                policy_pause_source_sequence=None,
+                last_resumed_policy_source_session=session,
+                last_resumed_policy_source_sequence=sequence,
             )
         elif payload.get("message_type") == "commit" and self.auto_commit_ack:
             self.set_status("human", request_id=payload["request_id"], target_state="human")
@@ -82,8 +113,18 @@ class _Transport:
     def latest_human_command(self):
         return self.command
 
+    def take_next_human_command(self, after_sequence: int):
+        while self.commands:
+            command = self.commands.pop(0)
+            if command.payload["sequence"] > after_sequence:
+                return command
+        return None
+
     def latest_commit_ack(self):
         return self.commit_ack
+
+    def take_human_command_for_commit(self, request_id: int, human_sequence: int):
+        return self.commit_commands.pop((request_id, human_sequence), None)
 
     def close(self) -> None:
         self.is_connected = False
@@ -92,6 +133,28 @@ class _Transport:
         policy_action_generation = extra.pop("policy_action_generation", 1)
         policy_pause_generation = extra.pop("policy_pause_generation", 0)
         last_resumed = extra.pop("last_resumed_policy_pause_generation", 0)
+        received_session = extra.pop("policy_source_session", POLICY_SOURCE_SESSION)
+        received_sequence = extra.pop("policy_source_sequence", policy_action_generation)
+        applied_session = extra.pop("last_applied_policy_source_session", POLICY_SOURCE_SESSION)
+        applied_sequence = extra.pop("last_applied_policy_source_sequence", 1)
+        pause_session = extra.pop(
+            "policy_pause_source_session",
+            applied_session if phase in ("policy_paused", "policy_resuming") else None,
+        )
+        pause_sequence = extra.pop(
+            "policy_pause_source_sequence",
+            applied_sequence if phase in ("policy_paused", "policy_resuming") else None,
+        )
+        resumed_session = extra.pop("last_resumed_policy_source_session", None)
+        resumed_sequence = extra.pop("last_resumed_policy_source_sequence", None)
+        pending_session = extra.pop(
+            "pending_policy_resume_source_session",
+            received_session if phase == "policy_resuming" else None,
+        )
+        pending_sequence = extra.pop(
+            "pending_policy_resume_source_sequence",
+            received_sequence if phase == "policy_resuming" else None,
+        )
         self.status = ReceivedBridgeMessage(
             {
                 "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
@@ -102,12 +165,29 @@ class _Transport:
                 "policy_action_generation": policy_action_generation,
                 "policy_pause_generation": policy_pause_generation,
                 "last_resumed_policy_pause_generation": last_resumed,
+                "policy_source_session": received_session,
+                "policy_source_sequence": received_sequence,
+                "last_applied_policy_source_session": applied_session,
+                "last_applied_policy_source_sequence": applied_sequence,
+                "policy_pause_source_session": pause_session,
+                "policy_pause_source_sequence": pause_sequence,
+                "last_resumed_policy_source_session": resumed_session,
+                "last_resumed_policy_source_sequence": resumed_sequence,
+                "pending_policy_resume_source_session": pending_session,
+                "pending_policy_resume_source_sequence": pending_sequence,
                 **extra,
             },
             self.clock(),
         )
 
     def set_commit_ack(self, request: Mapping, **extra) -> None:
+        hardware_apply = extra.pop(
+            "hardware_apply",
+            None if self.command is None else self.command.payload["hardware_apply"],
+        )
+        if hardware_apply is None:
+            hardware_apply = _human_apply_metadata(timestamp=self.clock())
+        timestamp = max(hardware_apply["driver_ack_receipt_monotonic"].values())
         self.commit_ack = ReceivedBridgeMessage(
             {
                 "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
@@ -116,7 +196,8 @@ class _Transport:
                 "attempt_number": request["attempt_number"],
                 "target_state": request["target_state"],
                 "requested_command_seq": request["requested_command_seq"],
-                "hardware_command_timestamp": self.clock(),
+                "hardware_command_timestamp": timestamp,
+                "hardware_apply": hardware_apply,
                 "human_sequence": 1,
                 "active_sides": ["right"],
                 **extra,
@@ -141,6 +222,8 @@ class _Transport:
                 "clipped": [before != after for before, after in zip(raw_grippers, output_grippers, strict=True)],
             },
         )
+        hardware_apply = extra.pop("hardware_apply", _human_apply_metadata(timestamp=self.clock()))
+        timestamp = max(hardware_apply["driver_ack_receipt_monotonic"].values())
         self.command = ReceivedBridgeMessage(
             {
                 "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
@@ -148,14 +231,20 @@ class _Transport:
                 "action": action,
                 "raw_master_action": raw_master_action,
                 "gripper_saturation": saturation,
-                "hardware_command_timestamp": self.clock(),
+                "hardware_command_timestamp": timestamp,
+                "hardware_apply": hardware_apply,
                 "sequence": 7,
                 "servo_rate_hz": 100.0,
                 "master_feedback_timestamps": {"right": 123.0},
+                "active_sides": ["right"],
                 **extra,
             },
             self.clock(),
         )
+        self.commands.append(self.command)
+        request_id = self.command.payload.get("commit_request_id")
+        if request_id is not None:
+            self.commit_commands[(request_id, self.command.payload["sequence"])] = self.command
 
 
 def _request(target: ControlState, *, request_id: int = 1) -> StateChangeRequest:
@@ -216,7 +305,10 @@ def test_takeover_requires_teach_and_explicit_operator_confirmation():
     assert ready.effective_command_seq == request.requested_command_seq
     assert adapter.poll_confirmation() == ready
 
-    adapter.confirmation_applied(ready)
+    clock.advance(0.02)
+    applied = adapter.confirmation_applied(ready)
+    assert applied.effective_at == pytest.approx(clock())
+    assert applied.effective_at > ready.effective_at
     assert transport.sent[-1]["message_type"] == "commit"
     assert adapter.poll_confirmation() is None
 
@@ -240,11 +332,13 @@ def test_policy_pause_and_resume_require_generation_ack_and_post_pause_seed():
         policy_pause_generation=1,
         policy_pause_action_generation=1,
     )
-    adapter.resume_policy()
+    adapter.resume_policy(expected_source_session=POLICY_SOURCE_SESSION, expected_source_sequence=2)
 
     assert not adapter.policy_paused
     assert transport.sent[-1]["message_type"] == "policy_resume"
     assert transport.sent[-1]["pause_generation"] == 1
+    assert transport.sent[-1]["expected_policy_source_session"] == POLICY_SOURCE_SESSION
+    assert transport.sent[-1]["expected_policy_source_sequence"] == 2
     adapter.assert_policy_ready()
 
 
@@ -310,6 +404,7 @@ def test_human_command_preserves_left_right_rad_and_meter_contract():
     assert command.conversion["gripper_units"] == "m"
     assert command.conversion["raw_master_action"] == action
     assert command.conversion["gripper_saturation"]["clipped"] == [False, False]
+    assert command.conversion["hardware_apply"]["bridge_command_sequence"] == 1
 
 
 def test_human_command_round_trip_preserves_raw_and_reports_applied_saturation():
@@ -331,6 +426,62 @@ def test_human_command_round_trip_preserves_raw_and_reports_applied_saturation()
     assert command.conversion["gripper_saturation"]["input_gripper_m"] == pytest.approx([0.0595, 0.11004])
     assert command.conversion["gripper_saturation"]["output_gripper_m"] == pytest.approx([0.0595, 0.1])
     assert command.conversion["gripper_saturation"]["clipped"] == [False, True]
+
+
+def test_human_command_waits_for_first_strictly_new_sequence_after_observation() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    config = PiperControllerConfig(human_command_timeout_seconds=0.05)
+    transport.is_connected = True
+    transport.topics = config.topic_contract
+    transport.set_status("human")
+    transport.set_command(
+        [0.0] * 14,
+        sequence=7,
+        hardware_apply=_human_apply_metadata(sequence=1, timestamp=clock()),
+    )
+    observation_timestamp = clock() + 0.01
+    delivered = False
+
+    def sleep_and_deliver(duration: float) -> None:
+        nonlocal delivered
+        clock.advance(duration)
+        if not delivered:
+            delivered = True
+            timestamp = observation_timestamp + 0.01
+            clock.value = timestamp
+            transport.set_status("human")
+            transport.set_command(
+                [0.02] * 14,
+                sequence=8,
+                hardware_apply=_human_apply_metadata(sequence=2, timestamp=timestamp),
+            )
+
+    adapter = PiperBridgeControllerAdapter(config, transport=transport, clock=clock, sleep=sleep_and_deliver)
+    command = adapter.read_human_command({"capture_timing": {"snapshot_monotonic_seconds": observation_timestamp}})
+
+    assert command.conversion["bridge_sequence"] == 8
+    assert command.conversion["hardware_apply"]["bridge_command_sequence"] == 2
+    assert command.command_timestamp == pytest.approx(observation_timestamp + 0.01)
+
+
+def test_human_command_times_out_when_only_pre_observation_command_exists() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    config = PiperControllerConfig(human_command_timeout_seconds=0.01)
+    transport.is_connected = True
+    transport.topics = config.topic_contract
+    transport.set_status("human")
+    transport.set_command([0.0] * 14, sequence=7)
+    adapter = PiperBridgeControllerAdapter(
+        config,
+        transport=transport,
+        clock=clock,
+        sleep=lambda duration: clock.advance(duration),
+    )
+
+    with pytest.raises(ControllerUnavailableError, match="first applied HUMAN command after observation"):
+        adapter.read_human_command({"capture_timing": {"snapshot_monotonic_seconds": clock() + 0.001}})
 
 
 def test_human_command_rejects_saturation_metadata_or_joint_mismatch():
@@ -481,3 +632,228 @@ def test_hold_is_fail_closed_idempotent_and_blocks_later_commands():
         adapter.request_state_change(_request(ControlState.HUMAN))
     with pytest.raises(ControllerUnavailableError, match="fail-closed hold"):
         adapter.read_human_command({})
+
+
+def test_resume_waits_for_exact_seed_across_transport_reordering() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+    adapter.pause_policy("test ordering")
+    sleep_count = 0
+
+    def advance_and_deliver(_duration: float) -> None:
+        nonlocal sleep_count
+        assert not any(message["message_type"] == "policy_resume" for message in transport.sent)
+        sleep_count += 1
+        clock.advance(0.01)
+        sequence = 2 if sleep_count == 1 else 3
+        transport.set_status(
+            "policy_paused",
+            policy_action_generation=sequence,
+            policy_pause_generation=1,
+            policy_pause_action_generation=1,
+            policy_source_sequence=sequence,
+            last_applied_policy_source_sequence=1,
+        )
+
+    adapter._sleep = advance_and_deliver
+    adapter.resume_policy(expected_source_session=POLICY_SOURCE_SESSION, expected_source_sequence=3)
+
+    assert sleep_count == 2
+    assert transport.sent[-1]["message_type"] == "policy_resume"
+    assert transport.sent[-1]["expected_policy_source_sequence"] == 3
+
+
+def test_resume_rejects_token_newer_than_expected_and_holds() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+    adapter.pause_policy("test ordering")
+    transport.set_status(
+        "policy_paused",
+        policy_action_generation=4,
+        policy_pause_generation=1,
+        policy_pause_action_generation=1,
+        policy_source_sequence=4,
+        last_applied_policy_source_sequence=1,
+    )
+
+    with pytest.raises(ControllerUnavailableError, match="cannot match"):
+        adapter.resume_policy(expected_source_session=POLICY_SOURCE_SESSION, expected_source_sequence=3)
+    assert transport.sent[-1]["message_type"] == "hold"
+
+
+def test_connect_default_allows_status_after_more_than_five_seconds() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    config = PiperControllerConfig()
+    transport.topics = config.topic_contract
+
+    def advance_until_ready(_duration: float) -> None:
+        clock.advance(1.0)
+        if clock() >= 16.0 and transport.status is None:
+            transport.set_status("policy")
+
+    adapter = PiperBridgeControllerAdapter(
+        config,
+        transport=transport,
+        clock=clock,
+        sleep=advance_until_ready,
+    )
+    adapter.connect()
+
+    assert config.connect_timeout_seconds == 15.0
+    assert adapter.available
+
+
+def test_commit_uses_bound_first_human_command_when_latest_is_already_sequence_two() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    transport.auto_commit_ack = False
+    adapter = _adapter(clock, transport)
+    request = _request(ControlState.HUMAN)
+    adapter.request_state_change(request)
+    transport.set_status("ready_for_commit", request_id=request.request_id, target_state="human")
+    ready = adapter.poll_confirmation()
+    assert ready is not None
+
+    transport.set_command(
+        [0.0] * 14,
+        sequence=1,
+        commit_request_id=request.request_id,
+        commit_requested_command_seq=request.requested_command_seq,
+    )
+    transport.set_commit_ack(request.__dict__)
+    transport.set_command([0.01] * 14, sequence=2)
+    transport.set_status("human", request_id=request.request_id, target_state="human")
+
+    adapter.confirmation_applied(ready)
+
+    assert transport.command is not None
+    assert transport.command.payload["sequence"] == 2
+    assert adapter.poll_confirmation() is None
+
+
+@pytest.mark.parametrize(
+    "wire_payload",
+    [
+        b"{not-json}\n",
+        (b'{"message_type":"human_command","sequence":1}\n{"message_type":"human_command","sequence":1}\n'),
+        b"".join(f'{{"message_type":"human_command","sequence":{sequence}}}\n'.encode() for sequence in range(1, 514)),
+    ],
+    ids=("malformed-json", "out-of-order-human-command", "human-command-queue-overflow"),
+)
+def test_json_transport_protocol_failure_closes_peer(
+    monkeypatch: pytest.MonkeyPatch,
+    wire_payload: bytes,
+) -> None:
+    client, peer = socket.socketpair()
+    monkeypatch.setattr(socket, "create_connection", lambda *_args, **_kwargs: client)
+    transport = JsonSocketPiperBridgeTransport("127.0.0.1", 8765)
+    try:
+        transport.connect(timeout_seconds=1.0)
+        peer.settimeout(2.0)
+        peer.sendall(wire_payload)
+
+        assert peer.recv(1) == b""
+        assert not transport.connected
+        assert transport._reader_error is not None
+    finally:
+        transport.close()
+        transport.close()
+        peer.close()
+
+
+def test_json_transport_close_and_reconnect_clear_all_received_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    peers: list[socket.socket] = []
+
+    def create_socket(*_args, **_kwargs) -> socket.socket:
+        client, peer = socket.socketpair()
+        peers.append(peer)
+        return client
+
+    monkeypatch.setattr(socket, "create_connection", create_socket)
+    transport = JsonSocketPiperBridgeTransport("127.0.0.1", 8765)
+    stale = ReceivedBridgeMessage({"message_type": "status"}, 1.0)
+
+    def populate_stale_state() -> None:
+        with transport._message_lock:
+            transport._status = stale
+            transport._human_command = stale
+            transport._commit_ack = stale
+            transport._human_commands.append(stale)
+            transport._commit_human_commands[(1, 1)] = stale
+            transport._last_received_human_sequence = 1
+        with transport._connection_lock:
+            transport._reader_error = RuntimeError("stale reader failure")
+
+    try:
+        populate_stale_state()
+        transport.connect(timeout_seconds=1.0)
+        assert transport.latest_status() is None
+        assert transport.latest_human_command() is None
+        assert transport.latest_commit_ack() is None
+        assert transport.take_next_human_command(0) is None
+        assert transport.take_human_command_for_commit(1, 1) is None
+        assert transport._reader_error is None
+
+        populate_stale_state()
+        transport.close()
+        assert transport.latest_status() is None
+        assert transport.latest_human_command() is None
+        assert transport.latest_commit_ack() is None
+        assert transport._reader_error is None
+
+        populate_stale_state()
+        transport.connect(timeout_seconds=1.0)
+        assert transport.latest_status() is None
+        assert transport.latest_human_command() is None
+        assert transport.latest_commit_ack() is None
+        assert transport.take_next_human_command(0) is None
+        assert transport.take_human_command_for_commit(1, 1) is None
+        assert transport._reader_error is None
+    finally:
+        transport.close()
+        for peer in peers:
+            peer.close()
+
+
+def test_json_transport_send_failure_aborts_socket() -> None:
+    class FailingSocket:
+        def __init__(self) -> None:
+            self.shutdown_calls: list[int] = []
+            self.closed = False
+
+        def sendall(self, _payload: bytes) -> None:
+            raise TimeoutError("injected send timeout")
+
+        def shutdown(self, how: int) -> None:
+            self.shutdown_calls.append(how)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class AliveReader:
+        def is_alive(self) -> bool:
+            return True
+
+        def join(self, timeout: float) -> None:
+            assert timeout > 0
+
+    transport = JsonSocketPiperBridgeTransport("127.0.0.1", 8765)
+    failing_socket = FailingSocket()
+    with transport._connection_lock:
+        transport._socket = failing_socket
+        transport._reader = AliveReader()
+        transport._stop.clear()
+
+    with pytest.raises(ConnectionError, match="send failed"):
+        transport.send({"message_type": "hold"})
+
+    assert failing_socket.shutdown_calls == [socket.SHUT_RDWR]
+    assert failing_socket.closed
+    assert not transport.connected
+    assert isinstance(transport._reader_error, TimeoutError)
+    transport.close()
