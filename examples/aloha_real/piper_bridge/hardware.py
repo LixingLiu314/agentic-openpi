@@ -19,9 +19,9 @@ Neither :mod:`rospy` nor :mod:`piper_sdk` is imported at module import time.
 Production dependencies are loaded only when a backend is constructed, and
 tests can inject complete fakes.
 
-Each legacy puppet command topic must have exactly one consumer: the ordinary
-``piper_start_slave_node.py`` MoveJ node in position/velocity mode (0x00).
-Never run ``start_ms_piper.launch`` / MIT mode (0xAD) beside this bridge.
+Each puppet command topic must have exactly one consumer: this repository's
+``puppet_driver.py`` supervised MoveJ driver (0x00).  Never run a legacy slave
+or ``start_ms_piper.launch`` / MIT mode (0xAD) beside this bridge.
 """
 
 from __future__ import annotations
@@ -34,10 +34,12 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import field
+import json
 import math
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, Mapping, Optional, Protocol, Sequence, Tuple, runtime_checkable
+import uuid
 
 from .core import ACTION_DIM
 from .core import SIDE_ORDER
@@ -59,6 +61,8 @@ GRIPPER_COMMAND_FLOAT32_TOLERANCE_M = 2e-9
 GRIPPER_FEEDBACK_MAX_M = 0.12
 MILLI_DEGREES_PER_RADIAN = 180_000.0 / math.pi
 MICROMETRES_PER_METRE = 1_000_000.0
+PUPPET_HEALTH_SCHEMA = "tailrl_piper_puppet_health_v1"
+UINT32_MAX = 2**32 - 1
 
 # The validated robot script treats every value except NORMAL as unsafe.  In
 # particular, teaching record/execution values are not accepted as healthy.
@@ -102,12 +106,24 @@ class HardwareConfig:
     puppet_feedback_right: str = "/puppet/joint_right"
     puppet_command_left: str = "/master/joint_left"
     puppet_command_right: str = "/master/joint_right"
-    puppet_slave_node_prefix_left: str = "piper_slave_left"
-    puppet_slave_node_prefix_right: str = "piper_slave_right"
+    puppet_health_left: str = "/tailrl/puppet_health_left"
+    puppet_health_right: str = "/tailrl/puppet_health_right"
+    puppet_ack_left: str = "/tailrl/puppet_ack_left"
+    puppet_ack_right: str = "/tailrl/puppet_ack_right"
+    policy_applied: str = "/tailrl/policy_applied"
+    puppet_slave_node_prefix_left: str = "tailrl_puppet_left"
+    puppet_slave_node_prefix_right: str = "tailrl_puppet_right"
+    policy_publisher_node_prefix: str = "piper_real_env"
     speed_percent: int = 100
     servo_rate_hz: float = SERVO_RATE_HZ
     minimum_feedback_hz: float = 60.0
+    minimum_diagnostic_hz: float = 0.0
     feedback_timeout_seconds: float = 0.1
+    diagnostic_timeout_seconds: float = 1.0
+    puppet_health_timeout_seconds: float = 0.2
+    command_ack_timeout_seconds: float = 0.05
+    startup_pair_max_delta_rad: float = math.radians(10.0)
+    runtime_pair_max_delta_rad: float = math.radians(60.0)
     # A cached action chunk updates this target at 30 Hz, but every new VLA
     # inference creates an intentional gap.  Keep repeating the last validated
     # target during that gap; a 100 ms watchdog would fail closed at every
@@ -143,6 +159,11 @@ class HardwareConfig:
             self.puppet_feedback_right,
             self.puppet_command_left,
             self.puppet_command_right,
+            self.puppet_health_left,
+            self.puppet_health_right,
+            self.puppet_ack_left,
+            self.puppet_ack_right,
+            self.policy_applied,
         )
         if any(not isinstance(topic, str) or not topic.strip() for topic in topic_names):
             raise ValueError("all ROS topics must be non-empty strings")
@@ -152,6 +173,12 @@ class HardwareConfig:
             prefix = getattr(self, f"puppet_slave_node_prefix_{side}")
             if not isinstance(prefix, str) or not prefix.strip() or "/" in prefix:
                 raise ValueError(f"puppet_slave_node_prefix_{side} must be a non-empty ROS basename prefix")
+        if (
+            not isinstance(self.policy_publisher_node_prefix, str)
+            or not self.policy_publisher_node_prefix.strip()
+            or "/" in self.policy_publisher_node_prefix
+        ):
+            raise ValueError("policy_publisher_node_prefix must be a non-empty ROS basename prefix")
 
         if isinstance(self.speed_percent, bool) or not isinstance(self.speed_percent, int):
             raise ValueError("speed_percent must be an integer")
@@ -161,8 +188,13 @@ class HardwareConfig:
             raise ValueError("the Piper hardware contract requires exactly 100 Hz")
         if not math.isfinite(float(self.minimum_feedback_hz)) or self.minimum_feedback_hz < 60.0:
             raise ValueError("minimum_feedback_hz must be finite and at least 60")
+        if not math.isfinite(float(self.minimum_diagnostic_hz)) or self.minimum_diagnostic_hz < 0.0:
+            raise ValueError("minimum_diagnostic_hz must be finite and non-negative")
         for name in (
             "feedback_timeout_seconds",
+            "diagnostic_timeout_seconds",
+            "puppet_health_timeout_seconds",
+            "command_ack_timeout_seconds",
             "policy_timeout_seconds",
             "policy_pair_max_skew_seconds",
             "topic_graph_check_period_seconds",
@@ -170,6 +202,18 @@ class HardwareConfig:
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
+        if (
+            not math.isfinite(float(self.startup_pair_max_delta_rad))
+            or self.startup_pair_max_delta_rad <= 0
+            or self.startup_pair_max_delta_rad > math.pi
+        ):
+            raise ValueError("startup_pair_max_delta_rad must be finite and in (0, pi]")
+        if (
+            not math.isfinite(float(self.runtime_pair_max_delta_rad))
+            or self.runtime_pair_max_delta_rad <= 0
+            or self.runtime_pair_max_delta_rad > math.pi
+        ):
+            raise ValueError("runtime_pair_max_delta_rad must be finite and in (0, pi]")
         if not isinstance(self.ros_node_name, str) or not self.ros_node_name.strip():
             raise ValueError("ros_node_name must be a non-empty string")
         if not isinstance(self.init_ros_node, bool):
@@ -177,7 +221,7 @@ class HardwareConfig:
 
     def topic(self, family: str, side: str) -> str:
         _validate_side(side)
-        if family not in ("policy_target", "puppet_feedback", "puppet_command"):
+        if family not in ("policy_target", "puppet_feedback", "puppet_command", "puppet_health", "puppet_ack"):
             raise ValueError(f"unknown topic family {family!r}")
         return str(getattr(self, f"{family}_{side}"))
 
@@ -193,6 +237,9 @@ class MasterDiagnostics:
     gripper_enabled: bool
     gripper_faults: Tuple[str, ...]
     fault: str
+    source_timestamps: Mapping[str, float]
+    source_receipts: Mapping[str, float]
+    source_rates_hz: Mapping[str, float]
 
 
 @dataclass(frozen=True)
@@ -212,6 +259,8 @@ class HardwareSnapshot:
 
     policy_action: Optional[Tuple[float, ...]]
     policy_action_timestamp: Optional[float]
+    policy_source_sequence: Optional[int]
+    policy_source_session: Optional[str]
     master_feedback: Mapping[str, MasterFeedback]
     puppet_feedback: Mapping[str, PuppetFeedback]
     master_diagnostics: Mapping[str, MasterDiagnostics]
@@ -222,6 +271,8 @@ class HardwareBackendProtocol(Protocol):
     """Interface consumed by the standalone JSON/TCP service."""
 
     def refresh(self) -> HardwareSnapshot: ...
+
+    def preflight_puppets(self, timeout_seconds: float = 2.0) -> None: ...
 
     def initialize_policy_masters(self, timeout_seconds: float = 2.0) -> None: ...
 
@@ -240,6 +291,8 @@ class RosBindings:
 
     api: Any
     joint_state_type: Any
+    string_type: Any
+    uint64_type: Any
     topic_publishers: Callable[[], Mapping[str, Sequence[str]]]
     topic_subscribers: Callable[[], Mapping[str, Sequence[str]]]
 
@@ -257,6 +310,8 @@ def _load_ros_bindings() -> RosBindings:
         import rosgraph
         import rospy
         from sensor_msgs.msg import JointState
+        from std_msgs.msg import String
+        from std_msgs.msg import UInt64
     except ImportError as exc:  # pragma: no cover - exercised on the robot
         raise HardwareIOError("rospy, rosgraph, and sensor_msgs are required for Piper ROS I/O") from exc
 
@@ -271,6 +326,8 @@ def _load_ros_bindings() -> RosBindings:
     return RosBindings(
         api=rospy,
         joint_state_type=JointState,
+        string_type=String,
+        uint64_type=UInt64,
         topic_publishers=topic_publishers,
         topic_subscribers=topic_subscribers,
     )
@@ -348,6 +405,7 @@ class PiperMasterArm:
         self._local_receipt: Dict[str, float] = {}
         self._standby = False
         self._policy_control_initialized = False
+        self._control_writes_started = False
         self._closed = False
 
         factory = sdk_factory or _load_sdk_factory()
@@ -403,18 +461,25 @@ class PiperMasterArm:
                 teach_status = int(arm_status.teach_status)
                 arm_status_code = int(arm_status.arm_status)
                 err_code = int(arm_status.err_code)
-                rates = tuple(_wrapper_rate(wrapper) for wrapper in wrappers.values())
-                feedback_rate_hz = min(rates)
+                source_timestamps = {
+                    name: _finite_float(wrapper.time_stamp, f"{name} SDK timestamp")
+                    for name, wrapper in wrappers.items()
+                }
+                source_rates = {name: _wrapper_rate(wrapper) for name, wrapper in wrappers.items()}
+                feedback_rate_hz = min(source_rates[name] for name in ("joint", "gripper"))
                 diagnostics = _master_diagnostics(
                     arm_status_code,
                     err_code,
                     low_speed_wrapper,
                     gripper_state,
+                    source_timestamps=source_timestamps,
+                    source_receipts=dict(self._local_receipt),
+                    source_rates_hz=source_rates,
                 )
             except (AttributeError, TypeError, ValueError) as exc:
                 raise HardwareIOError(f"{self.side} master SDK feedback has an invalid schema: {exc}") from exc
 
-            local_timestamp = min(self._local_receipt[name] for name in wrappers)
+            local_timestamp = min(self._local_receipt[name] for name in ("joint", "gripper"))
             feedback = MasterFeedback(
                 joints_rad=joints,
                 gripper_m=gripper_m,
@@ -441,6 +506,7 @@ class PiperMasterArm:
 
     def _send_policy_joints(self, raw_joints: Sequence[int]) -> None:
         try:
+            self._control_writes_started = True
             self._sdk.MotionCtrl_2(0x01, 0x01, self._speed_percent, 0x00)
             self._sdk.JointCtrl(*raw_joints)
         except Exception as exc:
@@ -451,7 +517,9 @@ class PiperMasterArm:
         timeout_seconds: float,
         *,
         minimum_feedback_hz: float = 60.0,
+        minimum_diagnostic_hz: float = 0.0,
         feedback_timeout_seconds: float = 0.1,
+        diagnostic_timeout_seconds: float = 1.0,
         poll_interval_seconds: float = 0.02,
         sleep: Callable[[float], None] = time.sleep,
     ) -> MasterSample:
@@ -469,9 +537,13 @@ class PiperMasterArm:
         timeout = _positive_float(timeout_seconds, "initialization timeout")
         poll_interval = _positive_float(poll_interval_seconds, "initialization poll interval")
         minimum_rate = _finite_float(minimum_feedback_hz, "minimum feedback rate")
+        minimum_diagnostic_rate = _finite_float(minimum_diagnostic_hz, "minimum diagnostic rate")
         feedback_timeout = _positive_float(feedback_timeout_seconds, "feedback timeout")
+        diagnostic_timeout = _positive_float(diagnostic_timeout_seconds, "diagnostic timeout")
         if minimum_rate < 60.0:
             raise ValueError("minimum feedback rate must be at least 60 Hz")
+        if minimum_diagnostic_rate < 0.0:
+            raise ValueError("minimum diagnostic rate must be non-negative")
 
         with self._lock:
             self._ensure_open()
@@ -484,7 +556,9 @@ class PiperMasterArm:
                 poll_interval,
                 sleep,
                 minimum_rate=minimum_rate,
+                minimum_diagnostic_rate=minimum_diagnostic_rate,
                 feedback_timeout=feedback_timeout,
+                diagnostic_timeout=diagnostic_timeout,
             )
             # Revalidate the exact sample whose pose will be latched.  No SDK
             # control method may run before all of these checks pass.
@@ -492,40 +566,84 @@ class PiperMasterArm:
             self._validate_initialization_sample(
                 initial,
                 minimum_rate=minimum_rate,
+                minimum_diagnostic_rate=minimum_diagnostic_rate,
                 feedback_timeout=feedback_timeout,
+                diagnostic_timeout=diagnostic_timeout,
             )
+            if initial.feedback.ctrl_mode == 0x02 and initial.feedback.teach_status == 0x02:
+                initial = self._exit_ended_teach_latch(
+                    initial,
+                    deadline,
+                    poll_interval,
+                    sleep,
+                    minimum_rate=minimum_rate,
+                    minimum_diagnostic_rate=minimum_diagnostic_rate,
+                    feedback_timeout=feedback_timeout,
+                    diagnostic_timeout=diagnostic_timeout,
+                )
             enabled = initial.diagnostics.motor_enabled
 
             latched_joints = initial.feedback.joints_rad
             raw_latched_joints = radians_to_millidegrees(latched_joints)
-            initial_receipt = initial.feedback.timestamp
+            # Prime the controller with the measured target before enable.
+            # There is never an implicit zero/reset target in this sequence.
             self._send_policy_joints(raw_latched_joints)
-            if not all(enabled):
+            sample = initial
+            while not (all(enabled) and sample.feedback.ctrl_mode == 0x01):
                 try:
                     self._sdk.EnableArm(7)
                 except Exception as exc:
                     raise HardwareIOError(f"{self.side} master EnableArm(7) failed: {exc}") from exc
-                # Repeat exactly the latched target after the enable frame.
+                # The verified Piper sequence repeats EnableArm and the exact
+                # latched target approximately every 100 ms until all six
+                # motor enable bits are observed in a new diagnostic frame.
                 self._send_policy_joints(raw_latched_joints)
-
-            while True:
                 now = _clock_value(self._clock())
                 if now >= deadline:
                     raise HardwareIOError(f"{self.side} master policy initialization timed out")
-                sleep(min(poll_interval, deadline - now))
+                sleep(min(max(poll_interval, 0.1), deadline - now))
                 sample = self.read_feedback()
-                if sample is None or sample.feedback.timestamp <= initial_receipt:
+                if sample is None:
                     continue
                 self._validate_initialization_safety(sample, partial_state="became partially enabled")
                 self._validate_initialization_sample(
                     sample,
                     minimum_rate=minimum_rate,
+                    minimum_diagnostic_rate=minimum_diagnostic_rate,
                     feedback_timeout=feedback_timeout,
+                    diagnostic_timeout=diagnostic_timeout,
                 )
                 enabled = sample.diagnostics.motor_enabled
-                if all(enabled) and sample.feedback.ctrl_mode == 0x01:
-                    self._policy_control_initialized = True
-                    return sample
+
+            # Firmware may accept EnableArm while retaining the previous mode
+            # target.  Reassert MoveJ + the same measured pose at least three
+            # times and require fresh healthy feedback between writes before
+            # exposing the arm to normal POLICY commands.
+            latest = sample
+            for index in range(3):
+                self._send_policy_joints(raw_latched_joints)
+                if index == 2:
+                    break
+                now = _clock_value(self._clock())
+                if now >= deadline:
+                    raise HardwareIOError(f"{self.side} master post-enable stabilization timed out")
+                sleep(min(max(poll_interval, 0.1), deadline - now))
+                refreshed = self.read_feedback()
+                if refreshed is None:
+                    raise HardwareIOError(f"{self.side} master post-enable feedback is missing")
+                self._validate_initialization_safety(refreshed, partial_state="became partially enabled")
+                self._validate_initialization_sample(
+                    refreshed,
+                    minimum_rate=minimum_rate,
+                    minimum_diagnostic_rate=minimum_diagnostic_rate,
+                    feedback_timeout=feedback_timeout,
+                    diagnostic_timeout=diagnostic_timeout,
+                )
+                if not all(refreshed.diagnostics.motor_enabled) or refreshed.feedback.ctrl_mode != 0x01:
+                    raise HardwareIOError(f"{self.side} master lost enable/CAN mode during stabilization")
+                latest = refreshed
+            self._policy_control_initialized = True
+            return latest
 
     def _wait_for_ready_initialization_sample(
         self,
@@ -534,36 +652,39 @@ class PiperMasterArm:
         sleep: Callable[[float], None],
         *,
         minimum_rate: float,
+        minimum_diagnostic_rate: float,
         feedback_timeout: float,
+        diagnostic_timeout: float,
     ) -> MasterSample:
-        first_complete_receipt: Optional[float] = None
+        first_source_timestamps: Optional[Mapping[str, float]] = None
         last_wait_reason = "complete feedback was unavailable"
         while True:
             sample = self.read_feedback()
             if sample is not None:
                 self._validate_initialization_safety(sample, partial_state="is only partially enabled")
-                if first_complete_receipt is None:
+                if first_source_timestamps is None:
                     # The SDK may expose a complete but cached snapshot as soon
                     # as the port opens.  Observe one subsequent update from
                     # every source before trusting its pose or reported FPS.
-                    first_complete_receipt = sample.feedback.timestamp
+                    first_source_timestamps = dict(sample.diagnostics.source_timestamps)
                     last_wait_reason = "feedback did not update after the initial SDK snapshot"
-                elif sample.feedback.timestamp <= first_complete_receipt:
+                elif not all(
+                    sample.diagnostics.source_timestamps[name] > first_source_timestamps[name]
+                    for name in ("joint", "gripper", "status", "low_speed")
+                ):
                     last_wait_reason = "feedback did not update after the initial SDK snapshot"
                 else:
-                    now = _clock_value(self._clock())
-                    age = now - sample.feedback.timestamp
-                    if age < -1e-6:
-                        raise HardwareIOError(f"{self.side} master initialization feedback timestamp is in the future")
-                    if age > feedback_timeout:
-                        last_wait_reason = "updated feedback was stale"
-                    elif sample.feedback.feedback_rate_hz <= minimum_rate:
-                        last_wait_reason = (
-                            f"feedback rate did not become > {minimum_rate:.1f} Hz "
-                            f"(last {sample.feedback.feedback_rate_hz:.1f} Hz)"
+                    try:
+                        self._validate_initialization_sample(
+                            sample,
+                            minimum_rate=minimum_rate,
+                            minimum_diagnostic_rate=minimum_diagnostic_rate,
+                            feedback_timeout=feedback_timeout,
+                            diagnostic_timeout=diagnostic_timeout,
                         )
-                    else:
                         return sample
+                    except HardwareIOError as exc:
+                        last_wait_reason = str(exc)
             now = _clock_value(self._clock())
             if now >= deadline:
                 raise HardwareIOError(
@@ -577,6 +698,12 @@ class PiperMasterArm:
                 f"{self.side} master is still in active teach mode "
                 f"(ctrl_mode={sample.feedback.ctrl_mode}, teach_status=1); "
                 "press the physical gravity-compensation/teach button to exit teach mode before policy initialization"
+            )
+        mode_teach = (sample.feedback.ctrl_mode, sample.feedback.teach_status)
+        if mode_teach not in ((0x00, 0x00), (0x00, 0x02), (0x01, 0x00), (0x01, 0x02), (0x02, 0x02)):
+            raise HardwareIOError(
+                f"{self.side} master has unsupported ctrl/teach state "
+                f"({sample.feedback.ctrl_mode}, {sample.feedback.teach_status})"
             )
         if not sample.feedback.healthy or sample.feedback.fault:
             raise HardwareIOError(
@@ -594,20 +721,74 @@ class PiperMasterArm:
         sample: MasterSample,
         *,
         minimum_rate: float,
+        minimum_diagnostic_rate: float,
         feedback_timeout: float,
+        diagnostic_timeout: float,
     ) -> None:
         now = _clock_value(self._clock())
-        age = now - sample.feedback.timestamp
-        if age < -1e-6 or age > feedback_timeout:
-            raise HardwareIOError(f"{self.side} master initialization feedback is stale")
-        if sample.feedback.feedback_rate_hz <= minimum_rate:
-            raise HardwareIOError(f"{self.side} master initialization feedback rate is not > {minimum_rate:.1f} Hz")
+        for name in ("joint", "gripper", "status", "low_speed"):
+            timeout = feedback_timeout if name in ("joint", "gripper") else diagnostic_timeout
+            minimum = minimum_rate if name in ("joint", "gripper") else minimum_diagnostic_rate
+            age = now - sample.diagnostics.source_receipts[name]
+            if age < -1e-6 or age > timeout:
+                raise HardwareIOError(f"{self.side} master initialization {name} feedback is stale")
+            rate = sample.diagnostics.source_rates_hz[name]
+            if rate <= minimum:
+                raise HardwareIOError(
+                    f"{self.side} master initialization {name} feedback rate {rate:.1f} Hz is not > {minimum:.1f} Hz"
+                )
+
+    def _exit_ended_teach_latch(
+        self,
+        initial: MasterSample,
+        deadline: float,
+        poll_interval: float,
+        sleep: Callable[[float], None],
+        *,
+        minimum_rate: float,
+        minimum_diagnostic_rate: float,
+        feedback_timeout: float,
+        diagnostic_timeout: float,
+    ) -> MasterSample:
+        """Clear ended-teach using the sequence validated on this Piper rig."""
+
+        latest = initial
+        for _attempt in range(5):
+            try:
+                self._control_writes_started = True
+                self._sdk.MotionCtrl_1(0x00, 0x00, 0x02)
+                self._sdk.MotionCtrl_2(0x00, 0x01, self._speed_percent, 0x00)
+            except Exception as exc:
+                raise HardwareIOError(f"{self.side} master standby after ended teach failed: {exc}") from exc
+            now = _clock_value(self._clock())
+            if now >= deadline:
+                raise HardwareIOError(f"{self.side} master ended-teach latch did not settle in standby")
+            sleep(min(max(poll_interval, 0.1), deadline - now))
+            sample = self.read_feedback()
+            if sample is None:
+                continue
+            self._validate_initialization_safety(sample, partial_state="became partially enabled")
+            self._validate_initialization_sample(
+                sample,
+                minimum_rate=minimum_rate,
+                minimum_diagnostic_rate=minimum_diagnostic_rate,
+                feedback_timeout=feedback_timeout,
+                diagnostic_timeout=diagnostic_timeout,
+            )
+            latest = sample
+        if latest.feedback.teach_status == 0x01:
+            raise HardwareIOError(f"{self.side} master remains in active teach mode after standby sequence")
+        return latest
 
     def standby(self) -> None:
         """Enter standby once and block every later JointCtrl call."""
 
         with self._lock:
             if self._closed or self._standby:
+                return
+            if not self._control_writes_started:
+                self._standby = True
+                self._policy_control_initialized = False
                 return
             try:
                 self._sdk.MotionCtrl_2(0x00, 0x01, self._speed_percent, 0x00)
@@ -650,6 +831,8 @@ class _RosArmSample:
     receipt_timestamp: float
     header_timestamp: Optional[float]
     sequence: int
+    source_sequence: int
+    source_session: str
     feedback_rate_hz: float
 
 
@@ -657,7 +840,30 @@ class _RosArmSample:
 class _RosSnapshot:
     policy_action: Optional[Tuple[float, ...]]
     policy_action_timestamp: Optional[float]
+    policy_source_sequence: Optional[int]
+    policy_source_session: Optional[str]
     puppet_feedback: Mapping[str, PuppetFeedback]
+
+
+@dataclass(frozen=True)
+class _PuppetHealthSample:
+    receipt_timestamp: float
+    boot_id: str
+    command_session_id: str
+    healthy: bool
+    fault: str
+    ctrl_mode: int
+    motor_enabled: Tuple[bool, ...]
+    gripper_enabled: bool
+    source_rates_hz: Mapping[str, float]
+
+
+@dataclass(frozen=True)
+class _AckSample:
+    receipt_timestamp: float
+    driver_boot_id: str
+    command_session_id: str
+    sequence: int
 
 
 class _ReceiptRate:
@@ -678,7 +884,7 @@ class _ReceiptRate:
 
 
 class RosPuppetIO:
-    """ROS subscribers/publishers for policy targets and ordinary slave nodes."""
+    """ROS transport for policy targets and supervised puppet drivers."""
 
     def __init__(
         self,
@@ -695,9 +901,16 @@ class RosPuppetIO:
         self._closed = False
         self._fault = ""
         self._sequence = 0
+        self._bridge_session_id = uuid.uuid4().hex
+        self._command_session_id = f"tailrl_bridge_command:{self._bridge_session_id}"
+        self._command_sequence = 0
         self._policy_samples: Dict[str, _RosArmSample] = {}
-        self._consumed_policy_sequence: Dict[str, int] = dict.fromkeys(SIDE_ORDER, 0)
+        self._policy_source_session = ""
+        self._consumed_policy_source_sequence = 0
         self._puppet_samples: Dict[str, _RosArmSample] = {}
+        self._puppet_health: Dict[str, _PuppetHealthSample] = {}
+        self._ack_samples: Dict[str, _AckSample] = {}
+        self._ack_condition = threading.Condition(self._lock)
         self._feedback_rates: Dict[str, _ReceiptRate] = {side: _ReceiptRate() for side in SIDE_ORDER}
 
         if config.init_ros_node and not _ros_is_initialized(self._ros):
@@ -712,6 +925,11 @@ class RosPuppetIO:
                     self._joint_state_type,
                     queue_size=1,
                 )
+            self._policy_applied_publisher = self._ros.Publisher(
+                config.policy_applied,
+                self._bindings.string_type,
+                queue_size=10,
+            )
             for side in SIDE_ORDER:
                 self._subscribers.append(
                     self._ros.Subscriber(
@@ -719,6 +937,24 @@ class RosPuppetIO:
                         self._joint_state_type,
                         self._make_policy_callback(side),
                         queue_size=1,
+                        tcp_nodelay=True,
+                    )
+                )
+                self._subscribers.append(
+                    self._ros.Subscriber(
+                        config.topic("puppet_health", side),
+                        self._bindings.string_type,
+                        self._make_health_callback(side),
+                        queue_size=1,
+                        tcp_nodelay=True,
+                    )
+                )
+                self._subscribers.append(
+                    self._ros.Subscriber(
+                        config.topic("puppet_ack", side),
+                        self._bindings.string_type,
+                        self._make_ack_callback(side),
+                        queue_size=10,
                         tcp_nodelay=True,
                     )
                 )
@@ -740,12 +976,15 @@ class RosPuppetIO:
             self._ensure_healthy()
             policy_action = None
             policy_timestamp = None
+            policy_source_sequence = None
+            policy_source_session = None
             if all(side in self._policy_samples for side in SIDE_ORDER):
                 left = self._policy_samples["left"]
                 right = self._policy_samples["right"]
-                both_new = all(
-                    self._policy_samples[side].sequence > self._consumed_policy_sequence[side] for side in SIDE_ORDER
+                sources_match = (
+                    left.source_sequence == right.source_sequence and left.source_session == right.source_session
                 )
+                both_new = sources_match and left.source_sequence > self._consumed_policy_source_sequence
                 receipt_skew = abs(left.receipt_timestamp - right.receipt_timestamp)
                 headers_synchronised = _headers_synchronised(
                     left.header_timestamp,
@@ -755,8 +994,9 @@ class RosPuppetIO:
                 if both_new and receipt_skew <= self._config.policy_pair_max_skew_seconds and headers_synchronised:
                     policy_action = left.values + right.values
                     policy_timestamp = min(left.receipt_timestamp, right.receipt_timestamp)
-                    for side in SIDE_ORDER:
-                        self._consumed_policy_sequence[side] = self._policy_samples[side].sequence
+                    policy_source_sequence = left.source_sequence
+                    policy_source_session = left.source_session
+                    self._consumed_policy_source_sequence = left.source_sequence
 
             puppet_feedback = {}
             for side, sample in self._puppet_samples.items():
@@ -769,15 +1009,21 @@ class RosPuppetIO:
             return _RosSnapshot(
                 policy_action=policy_action,
                 policy_action_timestamp=policy_timestamp,
+                policy_source_sequence=policy_source_sequence,
+                policy_source_session=policy_source_session,
                 puppet_feedback=puppet_feedback,
             )
 
-    def publish_action(self, action: Sequence[float]) -> None:
-        """Publish both 7-D halves every call, including identical actions."""
+    def publish_action(self, action: Sequence[float]) -> int:
+        """Publish both halves under one unique bridge command sequence."""
 
         converted = validate_action14(action)
         with self._lock:
             self._ensure_healthy()
+            if self._command_sequence >= UINT32_MAX:
+                raise HardwareIOError("puppet command sequence exhausted; restart the bridge")
+            self._command_sequence += 1
+            sequence = self._command_sequence
             for side, values in (
                 ("left", converted[:7]),
                 ("right", converted[7:]),
@@ -786,11 +1032,112 @@ class RosPuppetIO:
                 message.name = [f"joint{index}" for index in range(7)]
                 message.position = list(values)
                 if hasattr(message, "header"):
+                    message.header.seq = sequence
                     message.header.stamp = self._ros.Time.now()
+                    message.header.frame_id = self._command_session_id
                 self._publishers[side].publish(message)
+            return sequence
 
-    def validate_topic_graph(self) -> None:
-        """Enforce exclusive bridge -> ordinary MoveJ slave topic ownership."""
+    def wait_for_command_acks(self, sequence: int) -> Mapping[str, _AckSample]:
+        """Wait until both supervised drivers ACK this exact SDK write."""
+
+        expected = _uint32_sequence(sequence, "puppet command sequence")
+        deadline = time.monotonic() + self._config.command_ack_timeout_seconds
+        with self._ack_condition:
+            while True:
+                self._ensure_healthy()
+                matched = {}
+                for side in SIDE_ORDER:
+                    sample = self._ack_samples.get(side)
+                    if sample is None:
+                        continue
+                    if sample.command_session_id != self._command_session_id:
+                        raise HardwareIOError(
+                            f"{side} puppet ACK belongs to command session {sample.command_session_id!r}, "
+                            f"expected {self._command_session_id!r}"
+                        )
+                    if sample.sequence > expected:
+                        raise HardwareIOError(
+                            f"{side} puppet ACK skipped expected sequence {expected} with {sample.sequence}"
+                        )
+                    if sample.sequence == expected:
+                        matched[side] = sample
+                if len(matched) == len(SIDE_ORDER):
+                    return matched
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    missing = ", ".join(side for side in SIDE_ORDER if side not in matched)
+                    raise HardwareIOError(
+                        f"puppet SDK-write ACK timeout for command sequence {expected}; missing {missing}"
+                    )
+                self._ack_condition.wait(timeout=remaining)
+
+    def publish_policy_applied(
+        self,
+        *,
+        policy_source_session: str,
+        policy_source_sequence: int,
+        puppet_command_sequence: int,
+        acknowledgements: Mapping[str, _AckSample],
+        active_master_sides: Sequence[str],
+    ) -> Mapping[str, Any]:
+        """Publish an end-to-end policy-source ACK after both SDK writes."""
+
+        payload = {
+            "schema_version": "tailrl_policy_applied_v1",
+            "policy_source_session": _policy_session_id(policy_source_session),
+            "policy_source_sequence": _uint32_sequence(policy_source_sequence, "policy source sequence"),
+            "bridge_session_id": self._bridge_session_id,
+            "puppet_command_session_id": self._command_session_id,
+            "puppet_command_sequence": _uint32_sequence(puppet_command_sequence, "puppet command sequence"),
+            "driver_boot_ids": {side: acknowledgements[side].driver_boot_id for side in SIDE_ORDER},
+            "driver_ack_receipt_monotonic": {side: acknowledgements[side].receipt_timestamp for side in SIDE_ORDER},
+            "active_master_sides": list(active_master_sides),
+            "master_jointctrl_returned": True,
+            "ack_semantics": (
+                "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+            ),
+        }
+        message = self._bindings.string_type()
+        message.data = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        self._policy_applied_publisher.publish(message)
+        return payload
+
+    def validate_puppet_health(self, side: str, now: float) -> None:
+        _validate_side(side)
+        with self._lock:
+            self._ensure_healthy()
+            sample = self._puppet_health.get(side)
+            if sample is None:
+                raise HardwareIOError(f"{side} supervised puppet health is missing")
+            age = now - sample.receipt_timestamp
+            if age < -1e-6 or age > self._config.puppet_health_timeout_seconds:
+                raise HardwareIOError(f"{side} supervised puppet health is stale ({age:.3f}s)")
+            if not sample.healthy or sample.fault:
+                raise HardwareIOError(f"{side} supervised puppet health reports fault: {sample.fault or 'unhealthy'}")
+            if sample.ctrl_mode != 0x01:
+                raise HardwareIOError(f"{side} supervised puppet ctrl_mode is not CAN mode 1")
+            if len(sample.motor_enabled) != JOINTS_PER_ARM or not all(sample.motor_enabled):
+                raise HardwareIOError(f"{side} supervised puppet does not report all six motors enabled")
+            if not sample.gripper_enabled:
+                raise HardwareIOError(f"{side} supervised puppet gripper is disabled")
+            for name in ("joint", "gripper"):
+                rate = sample.source_rates_hz.get(name, -1.0)
+                if rate <= self._config.minimum_feedback_hz:
+                    raise HardwareIOError(
+                        f"{side} supervised puppet {name} rate {rate:.1f} Hz is not > "
+                        f"{self._config.minimum_feedback_hz:.1f} Hz"
+                    )
+            for name in ("status", "low_speed"):
+                rate = sample.source_rates_hz.get(name, -1.0)
+                if rate <= self._config.minimum_diagnostic_hz:
+                    raise HardwareIOError(
+                        f"{side} supervised puppet {name} rate {rate:.1f} Hz is not > "
+                        f"{self._config.minimum_diagnostic_hz:.1f} Hz"
+                    )
+
+    def validate_topic_graph(self, *, require_policy_publishers: bool = True) -> None:
+        """Enforce one GUI, one bridge, and one supervised driver per side."""
 
         with self._lock:
             self._ensure_healthy()
@@ -801,46 +1148,77 @@ class RosPuppetIO:
             except Exception as exc:
                 raise HardwareIOError(f"failed to inspect ROS topic publishers: {exc}") from exc
 
+            policy_nodes = []
             for side in SIDE_ORDER:
                 command_topic = self._config.topic("puppet_command", side)
-                other_publishers = tuple(
-                    str(node) for node in publishers.get(command_topic, ()) if str(node) != self_node
-                )
-                if other_publishers:
+                command_publishers = tuple(str(node) for node in publishers.get(command_topic, ()))
+                if command_publishers != (self_node,):
                     raise HardwareIOError(
-                        "legacy puppet command topic {} has competing publishers: {}".format(
+                        "supervised puppet command topic {} must have exactly the bridge publisher {}; found {}".format(
                             command_topic,
-                            ", ".join(other_publishers),
+                            self_node,
+                            ", ".join(command_publishers) if command_publishers else "none",
                         )
                     )
                 command_subscribers = tuple(str(node) for node in subscribers.get(command_topic, ()))
                 if len(command_subscribers) != 1:
                     shown_nodes = ", ".join(command_subscribers) if command_subscribers else "none"
                     raise HardwareIOError(
-                        f"legacy puppet command topic {command_topic} must have exactly one ordinary "
-                        "piper_start_slave_node.py MoveJ position/velocity (0x00) subscriber; "
-                        f"do not run start_ms_piper.launch / MIT (0xAD); found {len(command_subscribers)}: {shown_nodes}"
+                        f"supervised puppet command topic {command_topic} must have exactly one repository "
+                        f"puppet_driver.py subscriber; found {len(command_subscribers)}: {shown_nodes}"
                     )
                 subscriber = command_subscribers[0]
                 subscriber_basename = subscriber.rsplit("/", 1)[-1]
-                expected_prefix = str(getattr(self._config, f"puppet_slave_node_prefix_{side}"))
-                if not subscriber_basename.startswith(expected_prefix):
+                expected_driver = str(getattr(self._config, f"puppet_slave_node_prefix_{side}"))
+                if subscriber_basename != expected_driver:
                     raise HardwareIOError(
-                        f"legacy puppet command topic {command_topic} subscriber {subscriber!r} does not match "
-                        f"ordinary slave node prefix {expected_prefix!r}; use piper_start_slave_node.py MoveJ "
-                        "position/velocity (0x00), not start_ms_piper.launch / MIT (0xAD)"
+                        f"supervised puppet command topic {command_topic} subscriber {subscriber!r} does not match "
+                        f"repository driver node {expected_driver!r}"
                     )
-                for family in ("policy_target", "puppet_feedback"):
-                    input_topic = self._config.topic(family, side)
-                    input_publishers = tuple(str(node) for node in publishers.get(input_topic, ()))
-                    if self_node in input_publishers:
-                        raise HardwareIOError(f"ROS publisher loop: bridge node publishes its own input {input_topic}")
+
+                for family in ("puppet_feedback", "puppet_health", "puppet_ack"):
+                    topic = self._config.topic(family, side)
+                    nodes = tuple(str(node) for node in publishers.get(topic, ()))
+                    if len(nodes) != 1 or nodes[0].rsplit("/", 1)[-1] != expected_driver:
+                        shown = ", ".join(nodes) if nodes else "none"
+                        raise HardwareIOError(
+                            f"{topic} must have exactly repository driver {expected_driver!r} as publisher; "
+                            f"found {shown}"
+                        )
+
+                if require_policy_publishers:
+                    policy_topic = self._config.topic("policy_target", side)
+                    nodes = tuple(str(node) for node in publishers.get(policy_topic, ()))
+                    if len(nodes) != 1:
+                        shown = ", ".join(nodes) if nodes else "none"
+                        raise HardwareIOError(
+                            f"policy target {policy_topic} must have exactly one GUI/env publisher; found {shown}"
+                        )
+                    basename = nodes[0].rsplit("/", 1)[-1]
+                    if not basename.startswith(self._config.policy_publisher_node_prefix):
+                        raise HardwareIOError(
+                            f"policy target {policy_topic} publisher {nodes[0]!r} does not match expected prefix "
+                            f"{self._config.policy_publisher_node_prefix!r}"
+                        )
+                    policy_nodes.append(nodes[0])
+
+            if require_policy_publishers and policy_nodes[0] != policy_nodes[1]:
+                raise HardwareIOError(
+                    f"left/right policy targets must come from the same GUI/env node; found {policy_nodes}"
+                )
+            applied_publishers = tuple(str(node) for node in publishers.get(self._config.policy_applied, ()))
+            if applied_publishers != (self_node,):
+                raise HardwareIOError(
+                    f"policy applied topic must have exactly bridge publisher {self_node}; "
+                    f"found {applied_publishers or ('none',)}"
+                )
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
-            for handle in tuple(self._subscribers) + tuple(self._publishers.values()):
+            handles = tuple(self._subscribers) + tuple(self._publishers.values()) + (self._policy_applied_publisher,)
+            for handle in handles:
                 with suppress(Exception):
                     handle.unregister()
             self._closed = True
@@ -851,13 +1229,29 @@ class RosPuppetIO:
                 values = _validate_arm_values(message.position, f"{side} policy target", command=True)
                 receipt = _clock_value(self._clock())
                 header_timestamp = _message_header_seconds(message)
+                source_sequence = _uint32_sequence(getattr(message.header, "seq", 0), "policy header.seq")
+                source_session = _policy_session_id(getattr(message.header, "frame_id", ""))
                 with self._lock:
+                    previous = self._policy_samples.get(side)
+                    if previous is not None:
+                        if source_session != previous.source_session:
+                            raise HardwareIOError("policy source session changed while the bridge was running")
+                        if source_sequence <= previous.source_sequence:
+                            raise HardwareIOError(
+                                f"{side} policy source sequence must strictly increase "
+                                f"({source_sequence} <= {previous.source_sequence})"
+                            )
+                    if self._policy_source_session and source_session != self._policy_source_session:
+                        raise HardwareIOError("left/right policy source sessions disagree")
+                    self._policy_source_session = source_session
                     self._sequence += 1
                     self._policy_samples[side] = _RosArmSample(
                         values=values,
                         receipt_timestamp=receipt,
                         header_timestamp=header_timestamp,
                         sequence=self._sequence,
+                        source_sequence=source_sequence,
+                        source_session=source_session,
                         feedback_rate_hz=0.0,
                     )
             except Exception as exc:
@@ -880,11 +1274,58 @@ class RosPuppetIO:
                         receipt_timestamp=receipt,
                         header_timestamp=header_timestamp,
                         sequence=self._sequence,
+                        source_sequence=0,
+                        source_session="",
                         feedback_rate_hz=rate,
                     )
             except Exception as exc:
                 with self._lock:
                     self._fault = f"invalid {side} puppet feedback: {exc}"
+
+        return callback
+
+    def _make_health_callback(self, side: str) -> Callable[[Any], None]:
+        def callback(message: Any) -> None:
+            try:
+                payload = json.loads(message.data)
+                sample = _parse_puppet_health(payload, side=side, receipt=_clock_value(self._clock()))
+                with self._lock:
+                    previous = self._puppet_health.get(side)
+                    if previous is not None and sample.boot_id != previous.boot_id:
+                        raise HardwareIOError(f"{side} puppet driver boot ID changed while bridge was running")
+                    self._puppet_health[side] = sample
+            except Exception as exc:
+                with self._lock:
+                    self._fault = f"invalid {side} supervised puppet health: {exc}"
+                    self._ack_condition.notify_all()
+
+        return callback
+
+    def _make_ack_callback(self, side: str) -> Callable[[Any], None]:
+        def callback(message: Any) -> None:
+            try:
+                payload = json.loads(message.data)
+                sample = _parse_puppet_ack(payload, receipt=_clock_value(self._clock()))
+                with self._ack_condition:
+                    health = self._puppet_health.get(side)
+                    if health is None or sample.driver_boot_id != health.boot_id:
+                        raise HardwareIOError(f"{side} puppet ACK driver boot ID does not match health")
+                    previous = self._ack_samples.get(side)
+                    if previous is not None:
+                        if sample.command_session_id != previous.command_session_id:
+                            raise HardwareIOError(f"{side} puppet ACK command session changed")
+                        if sample.sequence <= previous.sequence:
+                            raise HardwareIOError(f"{side} puppet ACK sequence is duplicate or out of order")
+                    if sample.command_session_id != self._command_session_id:
+                        raise HardwareIOError(f"{side} puppet ACK belongs to an unknown bridge session")
+                    if sample.sequence > self._command_sequence:
+                        raise HardwareIOError(f"{side} puppet ACK sequence was never published by this bridge")
+                    self._ack_samples[side] = sample
+                    self._ack_condition.notify_all()
+            except Exception as exc:
+                with self._ack_condition:
+                    self._fault = f"invalid {side} supervised puppet ACK: {exc}"
+                    self._ack_condition.notify_all()
 
         return callback
 
@@ -916,6 +1357,13 @@ class HardwareBackend:
         self._standby_sides = set()
         self._policy_initialized_sides = set()
         self._latest_policy_timestamp: Optional[float] = None
+        self._latest_policy_source_sequence: Optional[int] = None
+        self._latest_policy_source_session: Optional[str] = None
+        self._latest_policy_action: Optional[Tuple[float, ...]] = None
+        self._last_policy_applied: Optional[Tuple[str, int]] = None
+        self._last_policy_applied_metadata: Optional[Mapping[str, Any]] = None
+        self._last_apply_metadata: Optional[Mapping[str, Any]] = None
+        self._startup_pair_gate_passed = False
         self._latest_master: Dict[str, MasterFeedback] = {}
         self._latest_puppet: Dict[str, PuppetFeedback] = {}
         self._latest_diagnostics: Dict[str, MasterDiagnostics] = {}
@@ -943,6 +1391,16 @@ class HardwareBackend:
         with self._lock:
             return self._last_fault
 
+    @property
+    def last_policy_applied_metadata(self) -> Optional[Mapping[str, Any]]:
+        with self._lock:
+            return None if self._last_policy_applied_metadata is None else dict(self._last_policy_applied_metadata)
+
+    @property
+    def last_apply_metadata(self) -> Optional[Mapping[str, Any]]:
+        with self._lock:
+            return None if self._last_apply_metadata is None else dict(self._last_apply_metadata)
+
     def refresh(self) -> HardwareSnapshot:
         """Poll master SDK caches and snapshot callback-owned ROS inputs."""
 
@@ -952,6 +1410,9 @@ class HardwareBackend:
                 ros_snapshot = self._ros.snapshot()
                 if ros_snapshot.policy_action is not None:
                     self._latest_policy_timestamp = ros_snapshot.policy_action_timestamp
+                    self._latest_policy_source_sequence = ros_snapshot.policy_source_sequence
+                    self._latest_policy_source_session = ros_snapshot.policy_source_session
+                    self._latest_policy_action = ros_snapshot.policy_action
                 self._latest_puppet.update(ros_snapshot.puppet_feedback)
 
                 for side, master in self._masters.items():
@@ -968,10 +1429,52 @@ class HardwareBackend:
             return HardwareSnapshot(
                 policy_action=ros_snapshot.policy_action,
                 policy_action_timestamp=ros_snapshot.policy_action_timestamp,
+                policy_source_sequence=ros_snapshot.policy_source_sequence,
+                policy_source_session=ros_snapshot.policy_source_session,
                 master_feedback=dict(self._latest_master),
                 puppet_feedback=dict(self._latest_puppet),
                 master_diagnostics=dict(self._latest_diagnostics),
             )
+
+    def preflight_puppets(
+        self,
+        timeout_seconds: float = 2.0,
+        *,
+        poll_interval_seconds: float = 0.02,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Read-only gate before the first master control write.
+
+        This verifies both supervised driver owners, true-CAN feedback rate,
+        and fresh health without requiring the policy GUI to have started.
+        A failure transitions the backend fail-closed, but an as-yet untouched
+        master is only disconnected: no standby/MotionCtrl frame is emitted.
+        """
+
+        timeout = _positive_float(timeout_seconds, "puppet preflight timeout")
+        interval = _positive_float(poll_interval_seconds, "puppet preflight poll interval")
+        deadline = _clock_value(self._clock()) + timeout
+        last_reason = "supervised puppet feedback is incomplete"
+        while True:
+            try:
+                with self._lock:
+                    self._ensure_operational()
+                    self._ros.validate_topic_graph(require_policy_publishers=False)
+                    ros_snapshot = self._ros.snapshot()
+                    self._latest_puppet.update(ros_snapshot.puppet_feedback)
+                    now = _clock_value(self._clock())
+                    for side in SIDE_ORDER:
+                        self._validate_feedback(side, "puppet", self._latest_puppet.get(side), now)
+                        self._ros.validate_puppet_health(side, now)
+                    return
+            except HardwareIOError as exc:
+                last_reason = str(exc)
+            now = _clock_value(self._clock())
+            if now >= deadline:
+                reason = f"supervised puppet preflight timed out: {last_reason}"
+                self.fail_closed(reason)
+                raise HardwareIOError(reason)
+            sleep(min(interval, deadline - now))
 
     def initialize_policy_masters(
         self,
@@ -989,7 +1492,9 @@ class HardwareBackend:
                     sample = self._masters[side].initialize_policy_control(
                         timeout_seconds,
                         minimum_feedback_hz=self.config.minimum_feedback_hz,
+                        minimum_diagnostic_hz=self.config.minimum_diagnostic_hz,
                         feedback_timeout_seconds=self.config.feedback_timeout_seconds,
+                        diagnostic_timeout_seconds=self.config.diagnostic_timeout_seconds,
                         poll_interval_seconds=poll_interval_seconds,
                         sleep=sleep,
                     )
@@ -1042,7 +1547,13 @@ class HardwareBackend:
 
             for side in self.config.active_sides:
                 self._validate_feedback(side, "master", self._latest_master.get(side), current_time)
+                self._validate_master_diagnostics(side, current_time)
+            # POLICY always drives both physical puppets even when only one
+            # master side participates in HUMAN takeover.  Both puppets must
+            # therefore remain fresh and healthy for every output source.
+            for side in SIDE_ORDER:
                 self._validate_feedback(side, "puppet", self._latest_puppet.get(side), current_time)
+                self._ros.validate_puppet_health(side, current_time)
             if require_policy_target:
                 if self._latest_policy_timestamp is None:
                     raise HardwareIOError("synchronised left/right policy target is missing")
@@ -1092,10 +1603,28 @@ class HardwareBackend:
                             raise HardwareIOError(
                                 f"{side} policy master must remain ctrl_mode=1 with all six joints enabled"
                             )
+                    if self._latest_policy_action != action:
+                        raise HardwareIOError("policy servo intent does not match the latest sequenced ROS source")
+                    if self._latest_policy_source_sequence is None or self._latest_policy_source_session is None:
+                        raise HardwareIOError("policy servo intent is missing its source session/sequence")
+                    if not self._startup_pair_gate_passed:
+                        self._validate_pair_separation(
+                            self.config.startup_pair_max_delta_rad,
+                            phase="startup",
+                        )
+                        self._startup_pair_gate_passed = True
+                    # SDK return ACKs do not prove physical motion.  Check the
+                    # newest actual master/puppet feedback on every POLICY
+                    # cycle so a blocked or unpowered arm cannot diverge
+                    # indefinitely before a future human takeover.
+                    self._validate_pair_separation(
+                        self.config.runtime_pair_max_delta_rad,
+                        phase="runtime",
+                    )
 
-                # The ordinary MoveJ slave nodes consume these two legacy
-                # topics.  This backend is their sole publisher.
-                self._ros.publish_action(action)
+                # The repository-owned supervised drivers consume both
+                # topics.  One bridge session/sequence is shared by the pair.
+                puppet_command_sequence = self._ros.publish_action(action)
 
                 # In HUMAN/alignment/hold the masters are feedback devices.
                 # Only POLICY sends their six arm joints, and never GripperCtrl.
@@ -1103,6 +1632,38 @@ class HardwareBackend:
                     for side in self.config.active_sides:
                         offset = 0 if side == "left" else 7
                         self._masters[side].command_policy_joints(action[offset : offset + 6])
+
+                acknowledgements = self._ros.wait_for_command_acks(puppet_command_sequence)
+                self._last_apply_metadata = {
+                    "source": intent.source,
+                    "bridge_command_sequence": puppet_command_sequence,
+                    "driver_boot_ids": {side: acknowledgements[side].driver_boot_id for side in SIDE_ORDER},
+                    "driver_ack_receipt_monotonic": {
+                        side: acknowledgements[side].receipt_timestamp for side in SIDE_ORDER
+                    },
+                    "active_master_sides": list(self.config.active_sides) if intent.source == "policy" else [],
+                    "master_jointctrl_returned": intent.source == "policy",
+                    "ack_semantics": (
+                        "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+                        if intent.source == "policy"
+                        else "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+                    ),
+                }
+                if intent.source == "policy":
+                    policy_identity = (
+                        self._latest_policy_source_session,
+                        self._latest_policy_source_sequence,
+                    )
+                    if self._last_policy_applied != policy_identity:
+                        metadata = self._ros.publish_policy_applied(
+                            policy_source_session=self._latest_policy_source_session,
+                            policy_source_sequence=self._latest_policy_source_sequence,
+                            puppet_command_sequence=puppet_command_sequence,
+                            acknowledgements=acknowledgements,
+                            active_master_sides=self.config.active_sides,
+                        )
+                        self._last_policy_applied = policy_identity
+                        self._last_policy_applied_metadata = metadata
         except Exception as exc:
             self.fail_closed(f"servo apply failed: {exc}")
             if isinstance(exc, HardwareIOError):
@@ -1121,7 +1682,7 @@ class HardwareBackend:
                 try:
                     master.standby()
                     self._standby_sides.add(side)
-                except Exception as exc:  # noqa: PERF203 - every arm must be attempted
+                except Exception as exc:
                     self._last_fault += f"; {side} standby error: {exc}"
 
     def close(self) -> None:
@@ -1157,6 +1718,39 @@ class HardwareBackend:
                 f"{side} {kind} feedback rate {feedback.feedback_rate_hz:.1f} Hz is not > {self.config.minimum_feedback_hz:.1f} Hz"
             )
 
+    def _validate_master_diagnostics(self, side: str, now: float) -> None:
+        diagnostics = self._latest_diagnostics.get(side)
+        if diagnostics is None:
+            raise HardwareIOError(f"{side} master diagnostics are missing")
+        for name in ("status", "low_speed"):
+            receipt = diagnostics.source_receipts.get(name)
+            rate = diagnostics.source_rates_hz.get(name)
+            if receipt is None or rate is None:
+                raise HardwareIOError(f"{side} master {name} diagnostics are incomplete")
+            age = now - receipt
+            if age < -1e-6 or age > self.config.diagnostic_timeout_seconds:
+                raise HardwareIOError(f"{side} master {name} diagnostics are stale ({age:.3f}s)")
+            if rate <= self.config.minimum_diagnostic_hz:
+                raise HardwareIOError(
+                    f"{side} master {name} rate {rate:.1f} Hz is not > {self.config.minimum_diagnostic_hz:.1f} Hz"
+                )
+
+    def _validate_pair_separation(self, limit: float, *, phase: str) -> None:
+        """Reject POLICY before writes when actual active pairs diverge."""
+
+        for side in self.config.active_sides:
+            master = self._latest_master.get(side)
+            puppet = self._latest_puppet.get(side)
+            if master is None or puppet is None:
+                raise HardwareIOError(f"{side} {phase} pair feedback is missing")
+            deltas = tuple(abs(master.joints_rad[index] - puppet.joints_rad[index]) for index in range(6))
+            if any(delta > limit for delta in deltas):
+                degrees = tuple(math.degrees(delta) for delta in deltas)
+                raise HardwareIOError(
+                    f"{side} master/puppet {phase} separation exceeds {math.degrees(limit):.1f} deg/joint: "
+                    + ", ".join(f"J{index + 1}={value:.1f}deg" for index, value in enumerate(degrees))
+                )
+
     def _ensure_operational(self) -> None:
         if self._closed:
             raise HardwareIOError("hardware backend is closed")
@@ -1169,6 +1763,10 @@ def _master_diagnostics(
     err_code: int,
     low_speed_wrapper: Any,
     gripper_state: Any,
+    *,
+    source_timestamps: Mapping[str, float],
+    source_receipts: Mapping[str, float],
+    source_rates_hz: Mapping[str, float],
 ) -> MasterDiagnostics:
     motor_enabled = []
     motor_faults = []
@@ -1199,6 +1797,9 @@ def _master_diagnostics(
         gripper_enabled=gripper_enabled,
         gripper_faults=gripper_faults,
         fault="; ".join(fault_parts),
+        source_timestamps=dict(source_timestamps),
+        source_receipts=dict(source_receipts),
+        source_rates_hz=dict(source_rates_hz),
     )
 
 
@@ -1291,6 +1892,140 @@ def _headers_synchronised(
     if left is None or right is None:
         return True
     return abs(left - right) <= maximum_skew
+
+
+def _uint32_sequence(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= UINT32_MAX:
+        raise HardwareIOError(f"{name} must be an integer in [1, 2^32-1]")
+    return value
+
+
+def _policy_session_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise HardwareIOError("policy header.frame_id must carry a source session")
+    session = value.strip()
+    prefix = "tailrl_policy_source:"
+    if not session.startswith(prefix) or len(session) <= len(prefix) or len(session) > 160:
+        raise HardwareIOError("policy header.frame_id must use tailrl_policy_source:<session>")
+    if any(
+        character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:_-." for character in session
+    ):
+        raise HardwareIOError("policy source session contains unsafe characters")
+    return session
+
+
+def _parse_puppet_health(payload: Any, *, side: str, receipt: float) -> _PuppetHealthSample:
+    if not isinstance(payload, Mapping):
+        raise HardwareIOError("health payload must be a JSON object")
+    required = {
+        "schema_version",
+        "boot_id",
+        "side",
+        "state",
+        "healthy",
+        "fault",
+        "watchdog_holding",
+        "source_timestamps",
+        "source_rates_hz",
+        "ctrl_mode",
+        "teach_status",
+        "arm_status",
+        "err_code",
+        "motor_enabled",
+        "motor_can_ids",
+        "motor_faults",
+        "gripper_enabled",
+        "gripper_faults",
+        "last_command_sequence",
+        "last_applied_sequence",
+        "command_session_id",
+        "ack_semantics",
+    }
+    if set(payload) != required:
+        raise HardwareIOError("health payload schema keys do not match")
+    if payload.get("schema_version") != PUPPET_HEALTH_SCHEMA or payload.get("side") != side:
+        raise HardwareIOError("health schema or side mismatch")
+    boot_id = payload.get("boot_id")
+    if (
+        not isinstance(boot_id, str)
+        or len(boot_id) != 32
+        or any(character not in "0123456789abcdef" for character in boot_id)
+    ):
+        raise HardwareIOError("health boot_id must be 32 lowercase hex characters")
+    healthy = payload.get("healthy")
+    fault = payload.get("fault")
+    if not isinstance(healthy, bool) or not isinstance(fault, str):
+        raise HardwareIOError("health healthy/fault fields are invalid")
+    ctrl_mode = payload.get("ctrl_mode")
+    if isinstance(ctrl_mode, bool) or not isinstance(ctrl_mode, int):
+        raise HardwareIOError("health ctrl_mode must be an integer")
+    motor_enabled_raw = payload.get("motor_enabled")
+    if (
+        not isinstance(motor_enabled_raw, list)
+        or len(motor_enabled_raw) != JOINTS_PER_ARM
+        or any(not isinstance(value, bool) for value in motor_enabled_raw)
+    ):
+        raise HardwareIOError("health motor_enabled must contain six booleans")
+    gripper_enabled = payload.get("gripper_enabled")
+    if not isinstance(gripper_enabled, bool):
+        raise HardwareIOError("health gripper_enabled must be bool")
+    rates_raw = payload.get("source_rates_hz")
+    if not isinstance(rates_raw, Mapping) or set(rates_raw) != {"joint", "gripper", "status", "low_speed"}:
+        raise HardwareIOError("health source_rates_hz schema mismatch")
+    rates = {name: _nonnegative_rate(value, f"health {name} rate") for name, value in rates_raw.items()}
+    command_session_id = payload.get("command_session_id")
+    if not isinstance(command_session_id, str):
+        raise HardwareIOError("health command_session_id must be a string")
+    return _PuppetHealthSample(
+        receipt_timestamp=receipt,
+        boot_id=boot_id,
+        command_session_id=command_session_id,
+        healthy=healthy,
+        fault=fault,
+        ctrl_mode=ctrl_mode,
+        motor_enabled=tuple(motor_enabled_raw),
+        gripper_enabled=gripper_enabled,
+        source_rates_hz=rates,
+    )
+
+
+def _parse_puppet_ack(payload: Any, *, receipt: float) -> _AckSample:
+    if not isinstance(payload, Mapping):
+        raise HardwareIOError("ACK payload must be a JSON object")
+    required = {
+        "schema_version",
+        "driver_boot_id",
+        "command_session_id",
+        "sequence",
+        "ack_semantics",
+    }
+    if set(payload) != required or payload.get("schema_version") != "tailrl_piper_puppet_ack_v1":
+        raise HardwareIOError("ACK payload schema mismatch")
+    if payload.get("ack_semantics") != "piper_sdk_write_returned_without_exception_not_physical_settle":
+        raise HardwareIOError("ACK semantics mismatch")
+    boot_id = payload.get("driver_boot_id")
+    if (
+        not isinstance(boot_id, str)
+        or len(boot_id) != 32
+        or any(character not in "0123456789abcdef" for character in boot_id)
+    ):
+        raise HardwareIOError("ACK driver_boot_id is invalid")
+    session = payload.get("command_session_id")
+    if not isinstance(session, str) or not session.startswith("tailrl_bridge_command:"):
+        raise HardwareIOError("ACK command_session_id is invalid")
+    return _AckSample(
+        receipt_timestamp=receipt,
+        driver_boot_id=boot_id,
+        command_session_id=session,
+        sequence=_uint32_sequence(payload.get("sequence"), "ACK sequence"),
+    )
+
+
+def _nonnegative_rate(value: Any, name: str) -> float:
+    converted = _finite_float(value, name)
+    if converted < 0:
+        raise HardwareIOError(f"{name} must be non-negative")
+    return converted
 
 
 def _ros_is_initialized(ros: Any) -> bool:

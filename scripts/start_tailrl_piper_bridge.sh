@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Start the standalone TailRL Piper bridge from any checkout location.
 #
-# Source ROS Noetic and the ordinary Piper slave workspace before invoking
+# Source ROS Noetic and the supervised Piper driver workspace before invoking
 # this script.  PIPER_BRIDGE_PYTHON may point at the Python 3.8 interpreter
 # containing piper_sdk; otherwise python3 from the active environment is used.
 # Without --execute the node only validates and prints its configuration.
 #
-# The /master/joint_* topics must each have exactly one ordinary
-# piper_start_slave_node.py MoveJ position/velocity (0x00) subscriber.  Never
+# The /master/joint_* topics must each have exactly one repository-owned
+# tailrl_puppet_* MoveJ position/velocity (0x00) subscriber.  Never
 # run start_ms_piper.launch / MIT mode (0xAD) with this bridge.
 
 set -euo pipefail
@@ -25,6 +25,9 @@ check_conflicting_processes() {
         [[ "${pid}" == "$$" ]] && continue
         reason=""
         case "${args}" in
+            *"-m examples.aloha_real.piper_bridge.node"*"--execute"* | *piper_bridge/node.py*"--execute"*)
+                reason="another standalone TailRL bridge may own the immutable master role"
+                ;;
             *piper_tailrl_right_pair_takeover_test.py*)
                 reason="interactive takeover test owns master and puppet CAN"
                 ;;

@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
@@ -66,6 +67,20 @@ if [[ "${1:-}" == "-c" ]]; then
   [[ "${FAKE_PYTHON_IMPORTS_OK:-1}" == "1" ]]
   exit
 fi
+if [[ "${1:-}" == *"hold_tailrl_piper_stack_lock.py" ]]; then
+  if [[ "${FAKE_STACK_LOCK_BUSY:-0}" == "1" ]]; then
+    printf "LOCK_BUSY test owner already holds stack lock\n"
+    exit 4
+  fi
+  printf "LOCKED\n"
+  cat >/dev/null
+  exit 0
+fi
+if [[ "${1:-}" == *"puppet_driver.py" ]]; then
+  printf "DRIVER %s\\n" "$*" >>"${FAKE_MUTATION_MARKER}"
+  sleep "${FAKE_DRIVER_SLEEP:-0.05}"
+  exit "${FAKE_DRIVER_STATUS:-0}"
+fi
 cat <<'EOF'
 master_left\tcan7\t0038002A5631511920313857
 master_right\tcan2\t0022002F5443571620393433
@@ -73,14 +88,6 @@ puppet_left\tcan10\t001A00245631511920313857
 puppet_right\tcan5\t002200325443571620393433
 EOF
 """,
-    )
-    _make_executable(
-        fake_bin / "rospack",
-        '#!/usr/bin/env bash\nprintf "%s\\n" "${FAKE_PIPER_PACKAGE}"\n',
-    )
-    _make_executable(
-        fake_bin / "roslaunch",
-        '#!/usr/bin/env bash\nprintf "ROSLAUNCH %s\\n" "$*" >>"${FAKE_MUTATION_MARKER}"\n',
     )
     _make_executable(fake_bin / "ps", "#!/usr/bin/env bash\nexit 0\n")
 
@@ -160,40 +167,16 @@ def test_cli_formats_are_machine_readable_and_explicitly_read_only(monkeypatch, 
     assert '"interface": "can3"' in output
 
 
-def test_launch_is_exactly_two_parameterized_ordinary_slave_nodes():
+def test_legacy_launch_file_is_inert_and_points_to_transactional_launcher():
     repo_root = Path(__file__).resolve().parents[1]
     launch_path = repo_root / "examples/aloha_real/piper_bridge/launch/tailrl_puppet_slaves.launch"
     root = ET.parse(launch_path).getroot()
 
-    assert [arg.attrib["name"] for arg in root.findall("arg")] == [
-        "piper_python",
-        "puppet_left_can",
-        "puppet_right_can",
-    ]
-    nodes = {node.attrib["name"]: node for node in root.findall("node")}
-    assert set(nodes) == {"piper_slave_left", "piper_slave_right"}
-
-    for side in ("left", "right"):
-        node = nodes[f"piper_slave_{side}"]
-        assert node.attrib == {
-            "name": f"piper_slave_{side}",
-            "pkg": "piper",
-            "type": "piper_start_slave_node.py",
-            "launch-prefix": "$(arg piper_python)",
-            "output": "screen",
-            "required": "true",
-        }
-        params = {param.attrib["name"]: param.attrib for param in node.findall("param")}
-        assert params["can_port"]["value"] == f"$(arg puppet_{side}_can)"
-        assert params["mode"] == {"name": "mode", "value": "1", "type": "int"}
-        assert params["auto_enable"] == {"name": "auto_enable", "value": "true", "type": "bool"}
-        remaps = {remap.attrib["from"]: remap.attrib["to"] for remap in node.findall("remap")}
-        assert remaps["/puppet/joint_states"] == f"/puppet/joint_{side}"
-        assert remaps["/master/joint_states"] == f"/master/joint_{side}"
-
+    assert root.tag == "launch"
+    assert root.findall("node") == []
     launch_text = launch_path.read_text()
-    assert "piper_start_ms_node.py" not in launch_text
-    assert "piper_tailrl_readonly_node.py" not in launch_text
+    assert "start_tailrl_puppet_stack.sh [execute flag]" in launch_text
+    assert "Intentionally inert" in launch_text
 
 
 def test_launcher_is_portable_dry_run_by_default_and_has_one_mutating_boundary():
@@ -210,7 +193,13 @@ def test_launcher_is_portable_dry_run_by_default_and_has_one_mutating_boundary()
     assert "start_tailrl_four_arm_readonly.launch" in contents
     assert "start_slave_aloha.launch" in contents
     assert "piper_tailrl_readonly_node.py" in contents
-    assert "piper_start_slave_node.py" in contents
+    assert "piper_bridge/puppet_driver.py" in contents
+    assert "trap cleanup_all EXIT" in contents
+    assert "hold_tailrl_piper_stack_lock.py" in contents
+    assert "O_NOFOLLOW" in contents
+    assert 'wait -n "${child_pids[@]}"' in contents
+    assert "--health-topic" in contents
+    assert "--ack-topic" in contents
     assert "if ! ${execute}; then" in contents
 
     result = subprocess.run(
@@ -263,11 +252,11 @@ def test_launcher_rejects_python_without_sdk_before_can_mutation(tmp_path):
     )
 
     assert result.returncode == 2
-    assert "must import both piper_sdk and rospy" in result.stderr
+    assert "must import piper_sdk, rospy, sensor_msgs, and std_msgs" in result.stderr
     assert not marker.exists()
 
 
-def test_execute_passes_exact_validated_python_to_roslaunch(tmp_path):
+def test_execute_starts_two_repo_drivers_with_exact_python_and_can_names(tmp_path):
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "scripts/start_tailrl_puppet_stack.sh"
     environment, fake_bin, marker = _fake_deployment_environment(tmp_path)
@@ -281,13 +270,78 @@ def test_execute_passes_exact_validated_python_to_roslaunch(tmp_path):
         env=environment,
     )
 
-    assert result.returncode == 0, result.stderr
+    # Both fake required drivers exit immediately with status 0.  A production
+    # required child doing so is an error and transactionally stops its peer.
+    assert result.returncode == 5, result.stderr
     marker_lines = marker.read_text().splitlines()
     assert marker_lines[0] == "CAN CONFIG RAN"
-    assert marker_lines[1].startswith("ROSLAUNCH ")
-    assert f"piper_python:={fake_bin / 'fake-python'}" in marker_lines[1]
-    assert "puppet_left_can:=can10" in marker_lines[1]
-    assert "puppet_right_can:=can5" in marker_lines[1]
+    driver_lines = marker_lines[1:]
+    assert len(driver_lines) == 2
+    left_line = next(line for line in driver_lines if "--side left" in line)
+    right_line = next(line for line in driver_lines if "--side right" in line)
+    assert str(fake_bin / "fake-python") == environment["PATH"].split(":", 1)[0] + "/fake-python"
+    assert "--can-name can10" in left_line
+    assert "--node-name tailrl_puppet_left" in left_line
+    assert "--can-name can5" in right_line
+    assert "--node-name tailrl_puppet_right" in right_line
+    assert "--health-topic /tailrl/puppet_health_left" in left_line
+    assert "--ack-topic /tailrl/puppet_ack_right" in right_line
+
+
+def test_execute_stack_lock_failure_causes_zero_can_mutation_and_zero_driver_start(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts/start_tailrl_puppet_stack.sh"
+    environment, _fake_bin, marker = _fake_deployment_environment(tmp_path)
+    environment["FAKE_STACK_LOCK_BUSY"] = "1"
+
+    result = subprocess.run(
+        ["bash", str(script), "--execute"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=environment,
+    )
+
+    assert result.returncode == 2
+    assert "whole-stack role lock refused startup" in result.stderr
+    assert not marker.exists()
+
+
+def test_whole_stack_lock_is_nonblocking_and_released_with_holder(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    helper = repo_root / "scripts/hold_tailrl_piper_stack_lock.py"
+    lock_path = tmp_path / "stack.lock"
+    first = subprocess.Popen(
+        [sys.executable, str(helper), "--lock-path", str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert first.stdout.readline().strip() == "LOCKED"
+    second = subprocess.run(
+        [sys.executable, str(helper), "--lock-path", str(lock_path)],
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert second.returncode == 4
+    assert second.stdout.startswith("LOCK_BUSY")
+    first.stdin.close()
+    assert first.wait(timeout=5) == 0
+
+    third = subprocess.run(
+        [sys.executable, str(helper), "--lock-path", str(lock_path)],
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert third.returncode == 0
+    assert third.stdout.startswith("LOCKED")
 
 
 def test_launcher_rejects_mit_or_duplicate_stack_before_mapping_or_mutation(tmp_path):

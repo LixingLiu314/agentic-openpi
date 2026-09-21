@@ -16,7 +16,7 @@ class _FakeImage:
 
 class _FakeJointState:
     def __init__(self, position=None, velocity=None) -> None:
-        self.header = SimpleNamespace(stamp=None)
+        self.header = SimpleNamespace(stamp=None, seq=0, frame_id="")
         self.name = []
         self.position = [] if position is None else list(position)
         self.velocity = [] if velocity is None else list(velocity)
@@ -38,12 +38,20 @@ class _FakeHandle:
 
 
 class _FakePublisher(_FakeHandle):
-    def __init__(self) -> None:
+    def __init__(self, ros, topic: str) -> None:
         super().__init__()
+        self.ros = ros
+        self.topic = topic
         self.messages = []
 
     def publish(self, message: _FakeJointState) -> None:
         self.messages.append(message)
+        self.ros.maybe_publish_ack(self.topic, message)
+
+
+class _FakeString:
+    def __init__(self, data: str = "") -> None:
+        self.data = data
 
 
 class _FakeRos:
@@ -57,9 +65,12 @@ class _FakeRos:
         def is_initialized() -> bool:
             return True
 
-    def __init__(self) -> None:
+    def __init__(self, *, auto_ack: bool = True) -> None:
         self.core = self._Core()
         self.publishers: dict[str, _FakePublisher] = {}
+        self.subscribers = {}
+        self.auto_ack = auto_ack
+        self.ack_active_master_sides = ["right"]
         left = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.04]
         right = [-0.7, 0.8, -0.9, 1.0, -1.1, 1.2, 0.07]
         self.messages = {
@@ -76,14 +87,37 @@ class _FakeRos:
     def Subscriber(self, topic, message_type, callback, **kwargs):  # noqa: N802
         del message_type, kwargs
         handle = _FakeHandle()
-        callback(self.messages[topic])
+        self.subscribers[topic] = callback
+        if topic in self.messages:
+            callback(self.messages[topic])
         return handle
 
     def Publisher(self, topic, message_type, **kwargs):  # noqa: N802
         del message_type, kwargs
-        publisher = _FakePublisher()
+        publisher = _FakePublisher(self, topic)
         self.publishers[topic] = publisher
         return publisher
+
+    def maybe_publish_ack(self, topic, message) -> None:
+        callback = self.subscribers.get("/tailrl/policy_applied")
+        if not self.auto_ack or callback is None or not topic.endswith("right"):
+            return
+        payload = {
+            "schema_version": "tailrl_policy_applied_v1",
+            "policy_source_session": message.header.frame_id,
+            "policy_source_sequence": message.header.seq,
+            "bridge_session_id": "b" * 32,
+            "puppet_command_session_id": "tailrl_bridge_command:" + "b" * 32,
+            "puppet_command_sequence": message.header.seq + 100,
+            "driver_boot_ids": {"left": "d" * 32, "right": "e" * 32},
+            "driver_ack_receipt_monotonic": {"left": 30.1, "right": 30.2},
+            "active_master_sides": list(self.ack_active_master_sides),
+            "master_jointctrl_returned": True,
+            "ack_semantics": (
+                "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+            ),
+        }
+        callback(_FakeString(piper_real_env.json.dumps(payload)))
 
     def is_shutdown(self) -> bool:
         return False
@@ -95,13 +129,14 @@ class _FakeRos:
         del args
 
 
-def _make_env(*, dry_run: bool = False, monotonic=None, **kwargs):
-    ros = _FakeRos()
+def _make_env(*, dry_run: bool = False, monotonic=None, auto_ack: bool = True, **kwargs):
+    ros = _FakeRos(auto_ack=auto_ack)
     bindings = piper_real_env._RosBindings(  # noqa: SLF001 - explicit pure-CPU dependency injection
         api=ros,
         bridge_factory=_FakeBridge,
         image_type=_FakeImage,
         joint_state_type=_FakeJointState,
+        string_type=_FakeString,
     )
     environment = piper_real_env.PiperRealEnv(
         init_node=False,
@@ -180,7 +215,113 @@ def test_step_publishes_exact_left_first_seven_dimensional_commands() -> None:
     assert left_messages[0].name == [f"joint{i}" for i in range(7)]
     assert right_messages[0].name == [f"joint{i}" for i in range(7)]
     assert left_messages[0].header.stamp == 123.0
+    assert left_messages[0].header.seq == right_messages[0].header.seq == 1
+    assert left_messages[0].header.frame_id == right_messages[0].header.frame_id
+    assert left_messages[0].header.frame_id.startswith("tailrl_bridge_command:direct_env_")
     assert timestep.step_type == piper_real_env.dm_env.StepType.MID
+
+
+def test_bridge_step_waits_for_exact_applied_ack_and_exposes_local_receipt_metadata() -> None:
+    ticks = iter([10.0, 10.01, 10.02, 10.03, 10.04, 20.0, 20.1, 20.2])
+    environment, ros = _make_env(
+        monotonic=lambda: next(ticks),
+        cmd_left_topic="/tailrl/policy_target_left",
+        cmd_right_topic="/tailrl/policy_target_right",
+        require_policy_applied_ack=True,
+    )
+
+    timestep = environment.step(_valid_action())
+
+    left = ros.publishers["/tailrl/policy_target_left"].messages[-1]
+    right = ros.publishers["/tailrl/policy_target_right"].messages[-1]
+    assert left.header.seq == right.header.seq == 1
+    assert left.header.frame_id == right.header.frame_id
+    assert left.header.frame_id.startswith("tailrl_policy_source:")
+    metadata = environment.last_command_ack_metadata
+    assert metadata is not None
+    assert metadata["source_session"] == left.header.frame_id
+    assert metadata["source_sequence"] == 1
+    assert metadata["publish_monotonic_seconds"] == pytest.approx(20.0)
+    assert metadata["ack_receipt_monotonic_seconds"] == pytest.approx(20.1)
+    assert metadata["bridge"]["driver_boot_ids"] == {"left": "d" * 32, "right": "e" * 32}
+    assert timestep.step_type == piper_real_env.dm_env.StepType.MID
+
+
+def test_publish_policy_seed_returns_exact_token_without_waiting_for_apply() -> None:
+    environment, ros = _make_env(
+        auto_ack=False,
+        cmd_left_topic="/tailrl/policy_target_left",
+        cmd_right_topic="/tailrl/policy_target_right",
+        require_policy_applied_ack=True,
+    )
+
+    token = environment.publish_policy_seed(_valid_action())
+
+    assert token is not None
+    assert token.sequence == 1
+    assert token.source_session.startswith("tailrl_policy_source:")
+    assert ros.publishers["/tailrl/policy_target_left"].messages[-1].header.seq == token.sequence
+    assert ros.publishers["/tailrl/policy_target_right"].messages[-1].header.frame_id == token.source_session
+    assert environment.last_command_ack_metadata is None
+
+
+def test_missing_combined_applied_ack_times_out_fail_closed() -> None:
+    environment, _ros = _make_env(
+        auto_ack=False,
+        cmd_left_topic="/tailrl/policy_target_left",
+        cmd_right_topic="/tailrl/policy_target_right",
+        require_policy_applied_ack=True,
+        policy_apply_timeout_seconds=0.01,
+    )
+
+    with pytest.raises(RuntimeError, match="timed out waiting for exact dual-puppet"):
+        environment.step(_valid_action())
+
+
+def test_wrong_or_duplicate_applied_ack_latches_fault() -> None:
+    environment, ros = _make_env(
+        cmd_left_topic="/tailrl/policy_target_left",
+        cmd_right_topic="/tailrl/policy_target_right",
+        require_policy_applied_ack=True,
+    )
+    environment.step(_valid_action())
+    prior = environment.last_command_ack_metadata
+    right = ros.publishers["/tailrl/policy_target_right"].messages[-1]
+    ros.maybe_publish_ack("/tailrl/policy_target_right", right)
+
+    with pytest.raises(RuntimeError, match="must increase"):
+        environment.step(_valid_action())
+    assert environment.last_command_ack_metadata == prior
+
+
+def test_policy_ack_rejects_wrong_deployment_master_sides() -> None:
+    environment, ros = _make_env(
+        cmd_left_topic="/tailrl/policy_target_left",
+        cmd_right_topic="/tailrl/policy_target_right",
+        require_policy_applied_ack=True,
+        expected_active_master_sides=("right",),
+    )
+    ros.ack_active_master_sides = ["left"]
+
+    with pytest.raises(RuntimeError, match="active-master write evidence"):
+        environment.step(_valid_action())
+
+
+def test_delayed_ack_from_old_environment_session_cannot_satisfy_current_step() -> None:
+    environment, ros = _make_env(
+        cmd_left_topic="/tailrl/policy_target_left",
+        cmd_right_topic="/tailrl/policy_target_right",
+        require_policy_applied_ack=True,
+    )
+    stale = _FakeJointState()
+    stale.header.seq = 1
+    stale.header.frame_id = "tailrl_policy_source:old_process"
+    ros.maybe_publish_ack("/tailrl/policy_target_right", stale)
+
+    environment.step(_valid_action())
+
+    assert environment.last_command_ack_metadata["source_session"] != stale.header.frame_id
+    assert environment.last_command_ack_metadata["source_sequence"] == 1
 
 
 def test_float32_point_one_is_canonicalized_before_ros_publish() -> None:

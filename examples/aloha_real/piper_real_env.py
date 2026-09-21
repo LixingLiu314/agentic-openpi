@@ -28,13 +28,15 @@ returns absolute actions in this same robot-facing space.
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass
+import json
 import math
 import threading
 import time
 from typing import Any, ClassVar
+import uuid
 
 import dm_env
 import numpy as np
@@ -82,6 +84,9 @@ MAX_ABS_JOINT_RAD = 2.0 * math.pi
 
 CAPTURE_TIMING_SCHEMA_VERSION = "piper_capture_timing_v1"
 CAPTURE_BUNDLE_SEMANTICS = "latest_sample_bundle_not_hardware_synchronized"
+POLICY_APPLIED_SCHEMA_VERSION = "tailrl_policy_applied_v1"
+POLICY_SOURCE_PREFIX = "tailrl_policy_source:"
+DIRECT_COMMAND_PREFIX = "tailrl_bridge_command:direct_env_"
 _CAPTURE_SOURCE_NAMES = (
     "cam_high",
     "cam_left_wrist",
@@ -99,6 +104,36 @@ class _RosBindings:
     bridge_factory: Callable[[], Any]
     image_type: type
     joint_state_type: type
+    string_type: type
+
+
+@dataclass(frozen=True)
+class PolicyCommandToken:
+    """Identity of one paired left/right policy publication."""
+
+    source_session: str
+    sequence: int
+    publish_monotonic_seconds: float
+
+
+@dataclass(frozen=True)
+class PolicyAppliedReceipt:
+    """Receipt of exact active-master plus dual-puppet SDK-write evidence."""
+
+    token: PolicyCommandToken
+    ack_receipt_monotonic_seconds: float
+    bridge_payload: Mapping[str, Any]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "piper_env_command_ack_v1",
+            "source_session": self.token.source_session,
+            "source_sequence": self.token.sequence,
+            "publish_monotonic_seconds": self.token.publish_monotonic_seconds,
+            "ack_receipt_monotonic_seconds": self.ack_receipt_monotonic_seconds,
+            "ack_semantics": self.bridge_payload.get("ack_semantics", ""),
+            "bridge": dict(self.bridge_payload),
+        }
 
 
 def _load_ros_bindings() -> _RosBindings:
@@ -107,6 +142,7 @@ def _load_ros_bindings() -> _RosBindings:
         import rospy
         from sensor_msgs.msg import Image
         from sensor_msgs.msg import JointState
+        from std_msgs.msg import String
     except ModuleNotFoundError as exc:  # pragma: no cover - exercised on the robot host
         raise RuntimeError(
             "PiperRealEnv requires ROS Noetic Python packages. Source the ROS and Piper workspaces, "
@@ -117,6 +153,7 @@ def _load_ros_bindings() -> _RosBindings:
         bridge_factory=CvBridge,
         image_type=Image,
         joint_state_type=JointState,
+        string_type=String,
     )
 
 
@@ -257,6 +294,10 @@ class PiperRealEnv:
         joint_right_topic: str = "/puppet/joint_right",
         cmd_left_topic: str = "/master/joint_left",
         cmd_right_topic: str = "/master/joint_right",
+        policy_applied_topic: str = "/tailrl/policy_applied",
+        require_policy_applied_ack: bool = False,
+        policy_apply_timeout_seconds: float = 0.25,
+        expected_active_master_sides: tuple[str, ...] = ("right",),
         gripper_open: float = DEFAULT_GRIPPER_OPEN,
         gripper_close: float = DEFAULT_GRIPPER_CLOSE,
         reset_move_time: float = 2.0,
@@ -274,15 +315,46 @@ class PiperRealEnv:
             raise ValueError("reset_move_time must be finite and non-negative")
         if not math.isfinite(topic_wait_timeout) or topic_wait_timeout < 0:
             raise ValueError("topic_wait_timeout must be finite and non-negative")
+        if not math.isfinite(policy_apply_timeout_seconds) or policy_apply_timeout_seconds <= 0:
+            raise ValueError("policy_apply_timeout_seconds must be finite and positive")
+        if not isinstance(policy_applied_topic, str) or not policy_applied_topic.startswith("/"):
+            raise ValueError("policy_applied_topic must be an absolute ROS topic")
+        expected_sides = tuple(expected_active_master_sides)
+        if (
+            not expected_sides
+            or len(expected_sides) != len(set(expected_sides))
+            or any(side not in ("left", "right") for side in expected_sides)
+        ):
+            raise ValueError("expected_active_master_sides must contain unique left/right sides")
+        expected_sides = tuple(side for side in ("left", "right") if side in expected_sides)
         self._reset_move_time = float(reset_move_time)
         self._dry_run = bool(dry_run)
+        self._require_policy_applied_ack = bool(require_policy_applied_ack)
+        self._policy_apply_timeout_seconds = float(policy_apply_timeout_seconds)
+        self._expected_active_master_sides = expected_sides
 
         bindings = _load_ros_bindings() if _ros_bindings is None else _ros_bindings
         self._ros = bindings.api
         self._joint_state_type = bindings.joint_state_type
         self._bridge = bindings.bridge_factory()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._command_condition = threading.Condition(self._lock)
         self._monotonic = _monotonic
+        session_uuid = uuid.uuid4().hex
+        self._command_frame_id = (
+            f"{POLICY_SOURCE_PREFIX}{session_uuid}"
+            if self._require_policy_applied_ack
+            else f"{DIRECT_COMMAND_PREFIX}{session_uuid}"
+        )
+        self._policy_sequence = 0
+        self._last_published_sequence = 0
+        self._last_applied_sequence = 0
+        self._last_applied_puppet_command_sequence = 0
+        self._bridge_session_id = ""
+        self._driver_boot_ids: dict[str, str] = {}
+        self._policy_ack_fault = ""
+        self._policy_applied_receipts: dict[int, tuple[dict[str, Any], float]] = {}
+        self._last_command_receipt: PolicyAppliedReceipt | None = None
 
         self._img_high: np.ndarray | None = None
         self._img_left: np.ndarray | None = None
@@ -321,6 +393,16 @@ class PiperRealEnv:
                 joint_right_topic, bindings.joint_state_type, self._cb_jsr, queue_size=1, tcp_nodelay=True
             ),
         ]
+        if self._require_policy_applied_ack:
+            self._subscribers.append(
+                self._ros.Subscriber(
+                    policy_applied_topic,
+                    bindings.string_type,
+                    self._cb_policy_applied,
+                    queue_size=10,
+                    tcp_nodelay=True,
+                )
+            )
 
         self._pub_left = self._ros.Publisher(cmd_left_topic, bindings.joint_state_type, queue_size=10)
         self._pub_right = self._ros.Publisher(cmd_right_topic, bindings.joint_state_type, queue_size=10)
@@ -375,6 +457,114 @@ class PiperRealEnv:
         with self._lock:
             self._js_right = msg
             self._source_timing["puppet_right_js"] = (receipt, header)
+
+    def _cb_policy_applied(self, msg: Any) -> None:
+        """Accept only this environment session's strict, monotonic ACKs."""
+
+        try:
+            raw = json.loads(msg.data)
+            if not isinstance(raw, dict):
+                raise ValueError("policy-applied payload must be a JSON object")
+            required = {
+                "schema_version",
+                "policy_source_session",
+                "policy_source_sequence",
+                "bridge_session_id",
+                "puppet_command_session_id",
+                "puppet_command_sequence",
+                "driver_boot_ids",
+                "driver_ack_receipt_monotonic",
+                "active_master_sides",
+                "master_jointctrl_returned",
+                "ack_semantics",
+            }
+            if set(raw) != required or raw.get("schema_version") != POLICY_APPLIED_SCHEMA_VERSION:
+                raise ValueError("policy-applied payload schema mismatch")
+            session = raw.get("policy_source_session")
+            if session != self._command_frame_id:
+                # A delayed ACK from a prior environment process can never
+                # satisfy a current wait.  Ignore it without poisoning this
+                # unique source session.
+                return
+            sequence = raw.get("policy_source_sequence")
+            if isinstance(sequence, bool) or not isinstance(sequence, int) or not 1 <= sequence <= 2**32 - 1:
+                raise ValueError("policy-applied source sequence is invalid")
+            if raw.get("ack_semantics") != (
+                "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+            ):
+                raise ValueError("policy-applied ACK semantics mismatch")
+            active_master_sides = raw.get("active_master_sides")
+            if (
+                not isinstance(active_master_sides, list)
+                or tuple(active_master_sides) != self._expected_active_master_sides
+                or raw.get("master_jointctrl_returned") is not True
+            ):
+                raise ValueError("policy-applied active-master write evidence is invalid")
+            command_sequence = raw.get("puppet_command_sequence")
+            if (
+                isinstance(command_sequence, bool)
+                or not isinstance(command_sequence, int)
+                or not 1 <= command_sequence <= 2**32 - 1
+            ):
+                raise ValueError("policy-applied puppet command sequence is invalid")
+            bridge_session_id = raw.get("bridge_session_id")
+            if (
+                not isinstance(bridge_session_id, str)
+                or len(bridge_session_id) != 32
+                or any(character not in "0123456789abcdef" for character in bridge_session_id)
+            ):
+                raise ValueError("policy-applied bridge session ID is invalid")
+            if raw.get("puppet_command_session_id") != f"tailrl_bridge_command:{bridge_session_id}":
+                raise ValueError("policy-applied puppet command session does not match bridge session")
+            boot_ids = raw.get("driver_boot_ids")
+            receipts = raw.get("driver_ack_receipt_monotonic")
+            if not isinstance(boot_ids, dict) or set(boot_ids) != {"left", "right"}:
+                raise ValueError("policy-applied driver_boot_ids must contain left and right")
+            if not all(
+                isinstance(value, str)
+                and len(value) == 32
+                and all(character in "0123456789abcdef" for character in value)
+                for value in boot_ids.values()
+            ):
+                raise ValueError("policy-applied driver boot ID is invalid")
+            if not isinstance(receipts, dict) or set(receipts) != {"left", "right"}:
+                raise ValueError("policy-applied driver receipts must contain left and right")
+            if not all(
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+                and float(value) >= 0
+                for value in receipts.values()
+            ):
+                raise ValueError("policy-applied driver receipt is invalid")
+            receipt = float(self._monotonic())
+            if not math.isfinite(receipt):
+                raise ValueError("monotonic clock returned a non-finite ACK receipt")
+            with self._command_condition:
+                if sequence > self._last_published_sequence:
+                    raise ValueError(
+                        f"policy-applied sequence {sequence} was never published (latest {self._last_published_sequence})"
+                    )
+                if sequence <= self._last_applied_sequence:
+                    raise ValueError(
+                        f"policy-applied sequence must increase ({sequence} <= {self._last_applied_sequence})"
+                    )
+                if command_sequence <= self._last_applied_puppet_command_sequence:
+                    raise ValueError("policy-applied puppet command sequence is stale or out of order")
+                if self._bridge_session_id and bridge_session_id != self._bridge_session_id:
+                    raise ValueError("policy-applied bridge session changed while environment was running")
+                if self._driver_boot_ids and boot_ids != self._driver_boot_ids:
+                    raise ValueError("policy-applied puppet driver boot ID changed")
+                self._last_applied_sequence = sequence
+                self._last_applied_puppet_command_sequence = command_sequence
+                self._bridge_session_id = bridge_session_id
+                self._driver_boot_ids = dict(boot_ids)
+                self._policy_applied_receipts[sequence] = (dict(raw), receipt)
+                self._command_condition.notify_all()
+        except Exception as exc:
+            with self._command_condition:
+                self._policy_ack_fault = f"invalid policy-applied ACK: {exc}"
+                self._command_condition.notify_all()
 
     # ------------------------------------------------------------------ #
     # Internal helpers
@@ -493,19 +683,89 @@ class PiperRealEnv:
         "joint6",
     ]
 
-    def _publish_cmd(self, left_cmd: np.ndarray, right_cmd: np.ndarray) -> None:
-        """Publish two validated ``[J1..J6 rad, gripper m]`` commands."""
+    def _publish_cmd(
+        self,
+        left_cmd: np.ndarray,
+        right_cmd: np.ndarray,
+        *,
+        wait_for_apply: bool = True,
+    ) -> PolicyCommandToken | None:
+        """Publish one paired command and optionally wait for its exact ACK.
+
+        The ACK proves only that both supervised puppet drivers returned from
+        their SDK write calls.  Physical convergence must still be determined
+        from fresh feedback.  ``dry_run`` performs neither publication nor
+        waiting and returns ``None``.
+        """
         left = _validate_side_command(left_cmd, name="left command")
         right = _validate_side_command(right_cmd, name="right command")
         if self._dry_run:
             self._ros.logdebug("[PiperRealEnv] dry_run: suppressed command publish.")
-            return
+            return None
+        with self._command_condition:
+            if self._policy_ack_fault:
+                raise RuntimeError(self._policy_ack_fault)
+            if self._policy_sequence >= 2**32 - 1:
+                raise RuntimeError("policy source sequence exhausted; restart the environment for a new session")
+            self._policy_sequence += 1
+            sequence = self._policy_sequence
+            published = float(self._monotonic())
+            if not math.isfinite(published):
+                raise RuntimeError("monotonic clock returned a non-finite command publish timestamp")
+            token = PolicyCommandToken(self._command_frame_id, sequence, published)
+            self._last_published_sequence = sequence
         for pub, cmd in ((self._pub_left, left), (self._pub_right, right)):
             msg = self._joint_state_type()
+            msg.header.seq = sequence
             msg.header.stamp = self._ros.Time.now()
+            msg.header.frame_id = self._command_frame_id
             msg.name = self._JOINT_NAMES
             msg.position = cmd.tolist()
             pub.publish(msg)
+
+        if not self._require_policy_applied_ack or not wait_for_apply:
+            return token
+        deadline = time.monotonic() + self._policy_apply_timeout_seconds
+        with self._command_condition:
+            while True:
+                if self._policy_ack_fault:
+                    raise RuntimeError(self._policy_ack_fault)
+                applied = self._policy_applied_receipts.pop(sequence, None)
+                if applied is not None:
+                    payload, receipt_monotonic = applied
+                    receipt = PolicyAppliedReceipt(token, receipt_monotonic, payload)
+                    self._last_command_receipt = receipt
+                    return token
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "timed out waiting for exact dual-puppet SDK-write ACK for "
+                        f"{self._command_frame_id} sequence {sequence}"
+                    )
+                self._command_condition.wait(timeout=remaining)
+
+    def publish_policy_seed(self, action: np.ndarray) -> PolicyCommandToken | None:
+        """Publish a paused-policy seed without waiting for bridge application.
+
+        The returned session/sequence token must be supplied to the bridge
+        resume protocol.  Resume is successful only after that exact seed is
+        applied and acknowledged there; this method itself is not execution
+        evidence.
+        """
+
+        command = validate_action14(action)
+        return self._publish_cmd(
+            command[:SIDE_COMMAND_DIM],
+            command[SIDE_COMMAND_DIM:],
+            wait_for_apply=False,
+        )
+
+    @property
+    def last_command_ack_metadata(self) -> dict[str, Any] | None:
+        """Return a copy of the latest normal step/reset ACK metadata."""
+
+        with self._lock:
+            return None if self._last_command_receipt is None else self._last_command_receipt.as_dict()
 
     @staticmethod
     def _build_state14(pos_l: list, pos_r: list) -> np.ndarray:

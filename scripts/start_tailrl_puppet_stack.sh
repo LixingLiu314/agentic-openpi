@@ -1,38 +1,38 @@
 #!/usr/bin/env bash
-# Validate or start the ordinary Piper puppet drivers used by TailRL.
-#
-# Default invocation is read-only.  Robot/CAN changes require --execute.
-# PIPER_ROS_WORKSPACE must name the Piper ROS catkin workspace; no checkout
-# path is compiled into this script.
+# Validate or transactionally start the repository-owned supervised Piper
+# puppet drivers.  Default invocation is read-only; --execute is the sole CAN
+# mutation/robot-control boundary.
 
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd -- "${script_dir}/.." && pwd -P)"
-launch_file="${repo_root}/examples/aloha_real/piper_bridge/launch/tailrl_puppet_slaves.launch"
+driver_file="${repo_root}/examples/aloha_real/piper_bridge/puppet_driver.py"
 resolver="${repo_root}/scripts/resolve_tailrl_piper_can.py"
+stack_lock_helper="${repo_root}/scripts/hold_tailrl_piper_stack_lock.py"
 
 usage() {
   cat <<'EOF'
 Usage:
   PIPER_DEPLOY_PYTHON=/path/to/ros-python \
     PIPER_ROS_WORKSPACE=/path/to/Piper_ros_tailrl-ros-noetic \
-    bash scripts/start_tailrl_puppet_stack.sh
-
-  PIPER_DEPLOY_PYTHON=/path/to/ros-python \
-    PIPER_ROS_WORKSPACE=/path/to/Piper_ros_tailrl-ros-noetic \
-    bash scripts/start_tailrl_puppet_stack.sh --execute
+    bash scripts/start_tailrl_puppet_stack.sh [--execute]
 
 Without --execute this performs read-only dependency, process-topology, ROS
-overlay, launch, and immutable USB-serial mapping checks.  With --execute it
-also invokes can_config_tailrl_four_arm.sh --apply --up, then starts only the
-two ordinary piper_start_slave_node.py MoveJ (0x00) puppet nodes.
+overlay, driver, and immutable USB-serial mapping checks.  With --execute it
+first invokes can_config_tailrl_four_arm.sh --apply --up, then starts exactly
+two repository-owned supervised MoveJ position/velocity (MIT=0x00) drivers.
+
+Each driver waits for genuinely advancing SDK feedback, latches the measured
+joint pose and gripper opening, and only then enables.  It never uses an
+implicit zero target.  Command loss enters a measured-pose hold; hardware
+fault, stale CAN feedback, or partial enable stops all further SDK writes.
 
 Forbidden concurrently: start_ms_piper.launch / piper_start_ms_node.py,
 start_tailrl_four_arm_readonly.launch / piper_tailrl_readonly_node.py, the
-legacy start_slave_aloha.launch, or any existing piper_start_slave_node.py.
-The standalone TailRL bridge owns master CAN; this launcher starts no master
-reader or master ROS node.
+legacy start_slave_aloha.launch, piper_start_slave_node.py, or another
+puppet_driver.py.  The standalone TailRL bridge owns master CAN; this launcher
+starts no master reader or master ROS node.
 EOF
 }
 
@@ -67,8 +67,9 @@ piper_setup="${piper_ros_workspace}/devel/setup.bash"
 ros_setup="${ROS_NOETIC_SETUP:-/opt/ros/noetic/setup.bash}"
 resolver_python="${PIPER_DEPLOY_PYTHON:-python3}"
 
-[[ -f "${launch_file}" ]] || die "repository launch file is missing: ${launch_file}"
+[[ -f "${driver_file}" ]] || die "repository puppet driver is missing: ${driver_file}"
 [[ -f "${resolver}" ]] || die "CAN mapping helper is missing: ${resolver}"
+[[ -f "${stack_lock_helper}" ]] || die "stack lock helper is missing: ${stack_lock_helper}"
 [[ -f "${can_config}" ]] || die "CAN configuration helper is missing: ${can_config}"
 [[ -f "${ros_setup}" ]] || die "ROS Noetic setup is missing: ${ros_setup}"
 [[ -f "${piper_setup}" ]] || die "Piper workspace is not built (missing ${piper_setup})"
@@ -82,26 +83,11 @@ source "${ros_setup}"
 # shellcheck disable=SC1090
 source "${piper_setup}"
 
-for command_name in rospack roslaunch; do
-  command -v "${command_name}" >/dev/null 2>&1 || die "required ROS command not found after sourcing overlay: ${command_name}"
-done
-
-# piper_start_slave_node.py uses an env-python shebang in the upstream ROS
-# workspace.  Do not let roslaunch accidentally select /usr/bin/python3,
-# which may have rospy but not piper_sdk.  Validate one explicit interpreter
-# before any CAN mutation and pass it into the repository launch as an exact
-# launch-prefix below.
-"${deploy_python}" -c 'import piper_sdk, rospy' >/dev/null 2>&1 \
-  || die "PIPER_DEPLOY_PYTHON must import both piper_sdk and rospy: ${deploy_python}"
-
-piper_package="$(rospack find piper 2>/dev/null)" || die "ROS package 'piper' is not visible in the selected overlay"
-piper_package="$(cd -- "${piper_package}" && pwd -P)"
-case "${piper_package}/" in
-  "${piper_ros_workspace}/"*) ;;
-  *) die "ROS package 'piper' resolved outside PIPER_ROS_WORKSPACE: ${piper_package}" ;;
-esac
-[[ -f "${piper_package}/scripts/piper_start_slave_node.py" ]] \
-  || die "ordinary slave node is missing from selected Piper package"
+# Validate the exact interpreter before any CAN mutation.  The repository
+# driver imports these lazily, but all are required once --execute is crossed.
+"${deploy_python}" -c 'import piper_sdk, rospy; from sensor_msgs.msg import JointState; from std_msgs.msg import String, UInt64' \
+  >/dev/null 2>&1 \
+  || die "PIPER_DEPLOY_PYTHON must import piper_sdk, rospy, sensor_msgs, and std_msgs: ${deploy_python}"
 
 check_conflicting_processes() {
   local pid args reason
@@ -121,7 +107,10 @@ check_conflicting_processes() {
         reason="legacy slave launch (hard-coded can_left/can_right)"
         ;;
       *piper_start_slave_node.py*)
-        reason="existing ordinary slave node (duplicate puppet CAN/topic ownership)"
+        reason="legacy slave node (cached feedback and no watchdog)"
+        ;;
+      *piper_bridge/puppet_driver.py*)
+        reason="existing supervised puppet driver (duplicate CAN/topic ownership)"
         ;;
     esac
     if [[ -n "${reason}" ]]; then
@@ -143,7 +132,7 @@ puppet_right_can=""
 
 load_can_mapping() {
   local mapping_output role interface serial expected_serial
-  mapping_output="$("${resolver_python}" "${resolver}" --format tsv)" \
+  mapping_output="$("${deploy_python}" "${resolver}" --format tsv)" \
     || die "immutable USB-serial CAN mapping check failed"
 
   master_left_can=""
@@ -186,16 +175,16 @@ check_conflicting_processes || exit 4
 load_can_mapping
 
 cat <<EOF
-TailRL puppet stack configuration:
+TailRL supervised puppet stack configuration:
   repository:          ${repo_root}
   Piper ROS workspace: ${piper_ros_workspace}
   Piper deploy Python: ${deploy_python}
-  launch:              ${launch_file}
+  driver:              ${driver_file}
   master_left:         ${master_left_can} (owned directly by TailRL bridge; no ROS node started)
   master_right:        ${master_right_can} (owned directly by TailRL bridge; no ROS node started)
   puppet_left:         ${puppet_left_can} -> /puppet/joint_left, command /master/joint_left
   puppet_right:        ${puppet_right_can} -> /puppet/joint_right, command /master/joint_right
-  slave implementation: ordinary piper_start_slave_node.py, mode=1, auto_enable=true, MoveJ 0x00
+  implementation:      supervised MoveJ, MIT=0x00, real-CAN freshness, watchdog, SDK-write ACK
 EOF
 
 if ! ${execute}; then
@@ -203,17 +192,107 @@ if ! ${execute}; then
   exit 0
 fi
 
-# This is the sole mutating boundary in this launcher.  The checked Piper
-# workspace helper resolves all four adapters by the same immutable serials.
+child_pids=()
+stack_lock_pid=""
+stack_lock_input_fd=""
+stack_lock_output_fd=""
+
+terminate_children() {
+  local pid attempt
+  for pid in "${child_pids[@]:-}"; do
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      kill -TERM "${pid}" 2>/dev/null || true
+    fi
+  done
+  # Give the Python signal handler time to write one fresh measured-pose hold
+  # and disconnect.  SIGKILL is only the bounded last resort.
+  for pid in "${child_pids[@]:-}"; do
+    [[ -n "${pid}" ]] || continue
+    for ((attempt = 0; attempt < 100; attempt++)); do
+      kill -0 "${pid}" 2>/dev/null || break
+      sleep 0.02
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+      kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    wait "${pid}" 2>/dev/null || true
+  done
+}
+
+cleanup_all() {
+  trap - EXIT INT TERM HUP
+  terminate_children
+  if [[ -n "${stack_lock_input_fd}" ]]; then
+    exec {stack_lock_input_fd}>&-
+  fi
+  if [[ -n "${stack_lock_output_fd}" ]]; then
+    exec {stack_lock_output_fd}<&-
+  fi
+  if [[ -n "${stack_lock_pid}" ]]; then
+    if kill -0 "${stack_lock_pid}" 2>/dev/null; then
+      kill -TERM "${stack_lock_pid}" 2>/dev/null || true
+    fi
+    wait "${stack_lock_pid}" 2>/dev/null || true
+  fi
+}
+trap cleanup_all EXIT
+trap 'exit 130' INT TERM HUP
+
+# Acquire one whole-stack flock before CAN configuration or either child can
+# open a puppet SDK.  Per-side driver locks remain a second line of defence.
+# The helper uses O_NOFOLLOW and retains the FD until this launcher's stdin
+# pipe closes, avoiding shell-redirection symlink races in /tmp.
+stack_lock_path="/tmp/openpi-tailrl-piper-puppet-stack-001A00245631511920313857-002200325443571620393433.lock"
+coproc STACK_LOCK_PROCESS {
+  "${deploy_python}" "${stack_lock_helper}" --lock-path "${stack_lock_path}"
+}
+stack_lock_pid="${STACK_LOCK_PROCESS_PID}"
+stack_lock_output_fd="${STACK_LOCK_PROCESS[0]}"
+stack_lock_input_fd="${STACK_LOCK_PROCESS[1]}"
+stack_lock_status=""
+if ! IFS= read -r stack_lock_status <&"${stack_lock_output_fd}"; then
+  wait "${stack_lock_pid}" 2>/dev/null || true
+  die "whole-stack role lock helper exited before acquiring the lock"
+fi
+if [[ "${stack_lock_status}" != "LOCKED" ]]; then
+  die "whole-stack role lock refused startup: ${stack_lock_status}"
+fi
+
+# This is the sole host/CAN mutation in the launcher.  The checked helper uses
+# the same immutable USB serial contract as the read-only resolver above.
 bash "${can_config}" --apply --up
 
-# Re-read sysfs after configuration and pass the actual current puppet names
-# into the repository-owned launch file.
 load_can_mapping
 check_conflicting_processes || exit 4
 
-echo "Starting ordinary TailRL puppet drivers; master CAN remains bridge-owned."
-exec roslaunch "${launch_file}" \
-  piper_python:="${deploy_python}" \
-  puppet_left_can:="${puppet_left_can}" \
-  puppet_right_can:="${puppet_right_can}"
+start_driver() {
+  local side="$1"
+  local can_name="$2"
+  "${deploy_python}" "${driver_file}" \
+    --execute \
+    --side "${side}" \
+    --can-name "${can_name}" \
+    --node-name "tailrl_puppet_${side}" \
+    --command-topic "/master/joint_${side}" \
+    --feedback-topic "/puppet/joint_${side}" \
+    --health-topic "/tailrl/puppet_health_${side}" \
+    --ack-topic "/tailrl/puppet_ack_${side}" \
+    --speed-percent 100 &
+  child_pids+=("$!")
+}
+
+echo "Starting two supervised TailRL puppet drivers; master CAN remains bridge-owned."
+start_driver left "${puppet_left_can}"
+start_driver right "${puppet_right_can}"
+
+# The stack is one transaction: either child exiting tears down its peer.  The
+# drivers' own close path stops writes and disconnects CAN without DisableArm.
+set +e
+wait -n "${child_pids[@]}"
+child_status=$?
+set -e
+if ((child_status == 0)); then
+  echo "TailRL puppet stack: a required puppet driver exited unexpectedly" >&2
+  exit 5
+fi
+exit "${child_status}"

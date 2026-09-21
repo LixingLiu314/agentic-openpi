@@ -5,15 +5,15 @@ from the openpi evaluation process.  Parsing and validating the configuration
 is intentionally safe: no ROS object, CAN connection, or publisher is created
 unless ``--execute`` is present.
 
-The puppet command topics are exclusively for the ordinary
-``piper_start_slave_node.py`` MoveJ position/velocity driver (0x00).  Never run
-the MIT-mode ``start_ms_piper.launch`` (0xAD) alongside this bridge.
+The puppet command topics are exclusively for this repository's supervised
+``puppet_driver.py`` MoveJ position/velocity driver (0x00).  Never run the
+legacy slave or MIT-mode ``start_ms_piper.launch`` (0xAD) alongside this bridge.
 """
 
 from __future__ import annotations
 
 # This process must run in the robot's Python 3.8 environment.
-# ruff: noqa: UP006, UP007, UP035
+# ruff: noqa: UP006, UP007, UP035, UP038
 import argparse
 import contextlib
 from dataclasses import dataclass
@@ -22,8 +22,8 @@ import json
 import math
 import os
 import signal
+import stat
 import sys
-import tempfile
 from types import FrameType
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
@@ -39,9 +39,9 @@ from .service import ServiceConfig
 from .service import SocketConfig
 
 ORDINARY_SLAVE_TOPOLOGY = (
-    "Each /master/joint_* command topic must have exactly one ordinary "
-    "piper_start_slave_node.py MoveJ position/velocity (0x00) subscriber. "
-    "Do not run start_ms_piper.launch / MIT mode (0xAD)."
+    "Each /master/joint_* command topic must have exactly one repository-owned "
+    "tailrl_puppet_* supervised MoveJ position/velocity (0x00) subscriber. "
+    "Do not run a legacy slave or start_ms_piper.launch / MIT mode (0xAD)."
 )
 
 _MASTER_SERIAL_BY_SIDE = {
@@ -82,6 +82,16 @@ class NodeConfig:
         )
         if bridge_topics != hardware_topics:
             raise ValueError("bridge and hardware topic contracts must match")
+        expected_puppet_nodes = {
+            "left": "tailrl_puppet_left",
+            "right": "tailrl_puppet_right",
+        }
+        for side, expected in expected_puppet_nodes.items():
+            actual = getattr(self.hardware, f"puppet_slave_node_prefix_{side}")
+            if actual != expected:
+                raise ValueError(
+                    f"{side} puppet node prefix must be {expected!r}; legacy or renamed drivers are not allowed"
+                )
         timeout = self.master_init_timeout_seconds
         if (
             isinstance(timeout, bool)
@@ -154,7 +164,10 @@ class _MasterRoleLocks:
     """Own non-blocking process locks before any master CAN is opened."""
 
     def __init__(self, active_sides: Sequence[str]) -> None:
-        lock_root = os.environ.get("PIPER_BRIDGE_LOCK_DIR", tempfile.gettempdir())
+        # This path is part of the immutable physical-role identity.  Do not
+        # accept an environment-selected directory: two processes could pick
+        # different roots (and ports) and both open the same master CAN.
+        lock_root = "/tmp"
         if not os.path.isdir(lock_root):
             raise RuntimeError(f"Piper bridge lock directory does not exist: {lock_root}")
         self._handles: list[Any] = []
@@ -166,6 +179,10 @@ class _MasterRoleLocks:
                 if hasattr(os, "O_NOFOLLOW"):
                     flags |= os.O_NOFOLLOW
                 descriptor = os.open(path, flags, 0o600)
+                metadata = os.fstat(descriptor)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022:
+                    os.close(descriptor)
+                    raise RuntimeError(f"unsafe immutable master role lock file: {path}")
                 handle = os.fdopen(descriptor, "r+")
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -340,11 +357,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--puppet-slave-node-prefix-left",
-        default=_env("PIPER_PUPPET_SLAVE_NODE_PREFIX_LEFT", "piper_slave_left"),
+        default=_env("PIPER_PUPPET_SLAVE_NODE_PREFIX_LEFT", "tailrl_puppet_left"),
     )
     parser.add_argument(
         "--puppet-slave-node-prefix-right",
-        default=_env("PIPER_PUPPET_SLAVE_NODE_PREFIX_RIGHT", "piper_slave_right"),
+        default=_env("PIPER_PUPPET_SLAVE_NODE_PREFIX_RIGHT", "tailrl_puppet_right"),
     )
     return parser
 
@@ -435,6 +452,11 @@ def run_node(config: NodeConfig, dependencies: Optional[RuntimeDependencies] = N
         # Construction is deliberately below the --execute gate.  It opens
         # ROS and only the active masters' CAN interfaces.
         hardware = deps.hardware_factory(config.hardware)
+        # No master control frame is permitted until both repository-owned
+        # puppet drivers have unique topic ownership plus fresh, healthy
+        # real-CAN feedback.  This preflight deliberately does not require the
+        # policy GUI publisher to exist yet.
+        hardware.preflight_puppets(config.service.hardware_ready_timeout_seconds)
         # Explicit initialization latches each master's current six joints,
         # enters normal MoveJ policy mode, and never commands its gripper.
         hardware.initialize_policy_masters(config.master_init_timeout_seconds)

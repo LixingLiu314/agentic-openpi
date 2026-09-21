@@ -31,9 +31,15 @@ class _Relay:
 
 
 class _Hardware:
-    def __init__(self, events, *, init_error=None):
+    def __init__(self, events, *, init_error=None, preflight_error=None):
         self.events = events
         self.init_error = init_error
+        self.preflight_error = preflight_error
+
+    def preflight_puppets(self, timeout_seconds=2.0):
+        self.events.append(("hardware.preflight", timeout_seconds))
+        if self.preflight_error is not None:
+            raise self.preflight_error
 
     def initialize_policy_masters(self, timeout_seconds=2.0):
         self.events.append(("hardware.initialize", timeout_seconds))
@@ -87,8 +93,17 @@ class _RoleLocks:
         self.events.append("locks.close")
 
 
-def _dependencies(events, *, init_error=None, run_error=None, run_hook=None, relay=None, client_close_error=None):
-    hardware = _Hardware(events, init_error=init_error)
+def _dependencies(
+    events,
+    *,
+    init_error=None,
+    preflight_error=None,
+    run_error=None,
+    run_hook=None,
+    relay=None,
+    client_close_error=None,
+):
+    hardware = _Hardware(events, init_error=init_error, preflight_error=preflight_error)
     client = _Client(events, close_error=client_close_error)
     relay = _Relay(events) if relay is None else relay
 
@@ -132,6 +147,8 @@ def test_default_is_validation_only_right_side_and_policy_return_disabled(capsys
     assert config.hardware.active_sides == ("right",)
     assert config.hardware.master_can_names == {"right": "can_master_right"}
     assert config.hardware.policy_timeout_seconds == pytest.approx(5.0)
+    assert config.hardware.puppet_slave_node_prefix_left == "tailrl_puppet_left"
+    assert config.hardware.puppet_slave_node_prefix_right == "tailrl_puppet_right"
     assert config.bridge.allow_policy_return is False
 
     assert node.main([]) == 0
@@ -171,6 +188,8 @@ def test_non_local_socket_and_bad_active_sides_are_rejected():
         node.parse_config(["--active-sides", "front"])
     with pytest.raises(ValueError, match="finite and positive"):
         node.parse_config(["--master-init-timeout-seconds", "nan"])
+    with pytest.raises(ValueError, match="legacy or renamed drivers are not allowed"):
+        node.parse_config(["--puppet-slave-node-prefix-right", "piper_slave_right"])
 
 
 def test_validation_mode_never_constructs_hardware_or_accepts_client():
@@ -229,6 +248,8 @@ def test_mapping_failure_precedes_role_lock_socket_and_hardware():
 
 
 def test_master_role_lock_rejects_duplicate_process_before_hardware(monkeypatch, tmp_path):
+    # A malicious/stale environment override cannot split the physical-role
+    # lock namespace; production always uses the immutable /tmp path.
     monkeypatch.setenv("PIPER_BRIDGE_LOCK_DIR", str(tmp_path))
     first = node._MasterRoleLocks(("right",))
     try:
@@ -240,6 +261,7 @@ def test_master_role_lock_rejects_duplicate_process_before_hardware(monkeypatch,
     # Releasing the first process lock permits a later clean restart.
     restarted = node._MasterRoleLocks(("right",))
     restarted.close()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_role_lock_failure_opens_neither_socket_nor_hardware():
@@ -277,19 +299,31 @@ def test_execute_locks_and_accepts_before_opening_hardware():
 
     assert node.run_node(config, _dependencies(events)) == 0
 
-    assert events[:10] == [
+    assert events[:11] == [
         "signals.install",
         ("mapping.verify", {"right": "can_master_right"}),
         ("locks.acquire", ("right",)),
         ("client.accept", "127.0.0.1", 8765),
         ("hardware.construct", ("right",)),
+        ("hardware.preflight", 5.0),
         ("hardware.initialize", 3.5),
         ("core.construct", ("right",)),
         ("service.construct", 5.0),
         "signals.attach",
         "service.run",
     ]
-    assert events[10:] == ["signals.restore", "service.close", "locks.close"]
+    assert events[11:] == ["signals.restore", "service.close", "locks.close"]
+
+
+def test_puppet_preflight_failure_prevents_master_initialization() -> None:
+    events = []
+    config = node.parse_config(["--execute"])
+
+    with pytest.raises(RuntimeError, match="puppet missing"):
+        node.run_node(config, _dependencies(events, preflight_error=RuntimeError("puppet missing")))
+
+    assert ("hardware.preflight", 5.0) in events
+    assert not any(isinstance(event, tuple) and event[0] == "hardware.initialize" for event in events)
 
 
 def test_initialization_failure_is_failed_closed_and_closed():
