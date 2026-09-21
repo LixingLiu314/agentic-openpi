@@ -190,6 +190,24 @@ class _MasterRoleLocks:
                 handle.close()
 
 
+def _verify_master_can_mapping(config: HardwareConfig) -> None:
+    """Re-resolve immutable USB identities before any lock, socket, or CAN open."""
+
+    # Import lazily so validation-only mode remains usable without touching
+    # sysfs/udev and the robot process keeps its Python 3.8 compatibility.
+    from scripts.resolve_tailrl_piper_can import discover_mapping
+
+    mapping = discover_mapping()
+    for side in config.active_sides:
+        expected = mapping[f"master_{side}"]
+        configured = config.master_can_names[side]
+        if configured != expected:
+            raise RuntimeError(
+                f"master {side} CAN identity mismatch: configured {configured!r}, "
+                f"immutable USB serial currently resolves to {expected!r}"
+            )
+
+
 @dataclass(frozen=True)
 class RuntimeDependencies:
     """Injectable production constructors used by CPU-only node tests."""
@@ -200,6 +218,7 @@ class RuntimeDependencies:
     service_factory: Callable[..., BridgeService] = BridgeService
     signal_relay_factory: Callable[[], _SignalRelay] = _SignalRelay
     master_role_lock_factory: Callable[[Sequence[str]], Any] = _MasterRoleLocks
+    verify_master_can_mapping: Callable[[HardwareConfig], None] = _verify_master_can_mapping
 
 
 def _env(name: str, fallback: str) -> str:
@@ -404,6 +423,10 @@ def run_node(config: NodeConfig, dependencies: Optional[RuntimeDependencies] = N
     role_locks: Optional[Any] = None
     try:
         relay.install()
+        # The shell launcher resolves immutable USB serials, but the process
+        # repeats that read-only check so direct module invocation cannot map
+        # a master role to a puppet or stale kernel CAN name.
+        deps.verify_master_can_mapping(config.hardware)
         # Lock immutable master roles and bind/accept the singleton socket
         # before constructing HardwareBackend. A duplicate process therefore
         # fails with zero CAN opens and zero robot writes.

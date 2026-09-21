@@ -110,6 +110,9 @@ def _dependencies(events, *, init_error=None, run_error=None, run_hook=None, rel
         events.append(("service.construct", config.hardware_ready_timeout_seconds))
         return _Service(events, run_error=run_error, run_hook=run_hook)
 
+    def verify_master_can_mapping(config):
+        events.append(("mapping.verify", dict(config.master_can_names)))
+
     return node.RuntimeDependencies(
         hardware_factory=hardware_factory,
         accept_client=accept_client,
@@ -117,6 +120,7 @@ def _dependencies(events, *, init_error=None, run_error=None, run_hook=None, rel
         service_factory=service_factory,
         signal_relay_factory=lambda: relay,
         master_role_lock_factory=lambda sides: _RoleLocks(events, sides),
+        verify_master_can_mapping=verify_master_can_mapping,
     )
 
 
@@ -177,6 +181,53 @@ def test_validation_mode_never_constructs_hardware_or_accepts_client():
     assert events == []
 
 
+def test_process_level_mapping_check_rejects_stale_or_wrong_master_interface(monkeypatch):
+    import scripts.resolve_tailrl_piper_can as resolver
+
+    monkeypatch.setattr(
+        resolver,
+        "discover_mapping",
+        lambda: {
+            "master_left": "can10",
+            "master_right": "can11",
+            "puppet_left": "can12",
+            "puppet_right": "can13",
+        },
+    )
+    config = node.parse_config(["--execute", "--master-right-can", "can13"])
+
+    with pytest.raises(RuntimeError, match="CAN identity mismatch"):
+        node._verify_master_can_mapping(config.hardware)
+
+
+def test_mapping_failure_precedes_role_lock_socket_and_hardware():
+    events = []
+    dependencies = _dependencies(events)
+
+    def mapping_failure(config):
+        events.append(("mapping.verify", dict(config.master_can_names)))
+        raise RuntimeError("immutable mapping mismatch")
+
+    dependencies = node.RuntimeDependencies(
+        hardware_factory=dependencies.hardware_factory,
+        accept_client=dependencies.accept_client,
+        core_factory=dependencies.core_factory,
+        service_factory=dependencies.service_factory,
+        signal_relay_factory=dependencies.signal_relay_factory,
+        master_role_lock_factory=dependencies.master_role_lock_factory,
+        verify_master_can_mapping=mapping_failure,
+    )
+
+    with pytest.raises(RuntimeError, match="immutable mapping mismatch"):
+        node.run_node(node.parse_config(["--execute"]), dependencies)
+
+    assert events == [
+        "signals.install",
+        ("mapping.verify", {"right": "can_master_right"}),
+        "signals.restore",
+    ]
+
+
 def test_master_role_lock_rejects_duplicate_process_before_hardware(monkeypatch, tmp_path):
     monkeypatch.setenv("PIPER_BRIDGE_LOCK_DIR", str(tmp_path))
     first = node._MasterRoleLocks(("right",))
@@ -206,12 +257,18 @@ def test_role_lock_failure_opens_neither_socket_nor_hardware():
         service_factory=dependencies.service_factory,
         signal_relay_factory=dependencies.signal_relay_factory,
         master_role_lock_factory=lock_failure,
+        verify_master_can_mapping=dependencies.verify_master_can_mapping,
     )
 
     with pytest.raises(RuntimeError, match="already owned"):
         node.run_node(node.parse_config(["--execute"]), dependencies)
 
-    assert events == ["signals.install", ("locks.acquire", ("right",)), "signals.restore"]
+    assert events == [
+        "signals.install",
+        ("mapping.verify", {"right": "can_master_right"}),
+        ("locks.acquire", ("right",)),
+        "signals.restore",
+    ]
 
 
 def test_execute_locks_and_accepts_before_opening_hardware():
@@ -220,8 +277,9 @@ def test_execute_locks_and_accepts_before_opening_hardware():
 
     assert node.run_node(config, _dependencies(events)) == 0
 
-    assert events[:9] == [
+    assert events[:10] == [
         "signals.install",
+        ("mapping.verify", {"right": "can_master_right"}),
         ("locks.acquire", ("right",)),
         ("client.accept", "127.0.0.1", 8765),
         ("hardware.construct", ("right",)),
@@ -231,7 +289,7 @@ def test_execute_locks_and_accepts_before_opening_hardware():
         "signals.attach",
         "service.run",
     ]
-    assert events[9:] == ["signals.restore", "service.close", "locks.close"]
+    assert events[10:] == ["signals.restore", "service.close", "locks.close"]
 
 
 def test_initialization_failure_is_failed_closed_and_closed():
@@ -273,6 +331,7 @@ def test_client_close_failure_cannot_skip_hardware_close_before_service():
         service_factory=dependencies.service_factory,
         signal_relay_factory=dependencies.signal_relay_factory,
         master_role_lock_factory=dependencies.master_role_lock_factory,
+        verify_master_can_mapping=dependencies.verify_master_can_mapping,
     )
 
     with pytest.raises(RuntimeError, match="core failed"):
