@@ -251,6 +251,7 @@ class PiperBridgeControllerAdapter:
         self._ready_confirmation: ControllerConfirmation | None = None
         self._operator_confirm_sent_for_request: int | None = None
         self._connected = False
+        self._hold_sent = False
 
     @property
     def executes_human_commands(self) -> bool:
@@ -270,6 +271,7 @@ class PiperBridgeControllerAdapter:
                 status = self._validated_status(require_fresh=True)
                 if status is not None and status.payload.get("phase") == "policy":
                     self._connected = True
+                    self._hold_sent = False
                     return
             self._sleep(0.01)
         self._transport.close()
@@ -340,6 +342,8 @@ class PiperBridgeControllerAdapter:
 
     def request_state_change(self, request: StateChangeRequest) -> None:
         with self._lock:
+            if self._hold_sent:
+                raise ControllerUnavailableError("Piper bridge is in a fail-closed hold")
             if not self.available:
                 raise ControllerUnavailableError(self.status)
             if self._pending_request is not None:
@@ -408,6 +412,8 @@ class PiperBridgeControllerAdapter:
 
     def read_human_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
         del observation
+        if self._hold_sent:
+            raise ControllerUnavailableError("Piper bridge is in a fail-closed hold")
         status = self._validated_status(require_fresh=True)
         if status is None or status.payload.get("phase") != "human":
             phase = None if status is None else status.payload.get("phase")
@@ -446,6 +452,35 @@ class PiperBridgeControllerAdapter:
             conversion=conversion,
         )
 
+    def hold(self, reason: str) -> None:
+        """Stop servo ownership fail-closed; restarting the bridge is required.
+
+        The first production integration deliberately makes pause/end/reset in
+        HUMAN irreversible for the current bridge process. HUMAN -> POLICY has
+        not yet passed a physical round-trip validation, so silently resuming
+        either source would be unsafe.
+        """
+
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Piper bridge hold reason must be non-empty")
+        with self._lock:
+            if self._hold_sent:
+                return
+            if not self._transport.connected:
+                raise ControllerUnavailableError("Piper bridge is not connected")
+            self._transport.send(
+                {
+                    "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+                    "message_type": "hold",
+                    "reason": reason.strip(),
+                    "active_sides": list(self._config.active_sides),
+                }
+            )
+            self._hold_sent = True
+            self._pending_request = None
+            self._ready_confirmation = None
+            self._operator_confirm_sent_for_request = None
+
     def _request_payload(self, message_type: str, request: StateChangeRequest) -> dict[str, Any]:
         return {
             "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
@@ -469,6 +504,7 @@ class PiperBridgeControllerAdapter:
         self._transport.close()
         with self._lock:
             self._connected = False
+            self._hold_sent = False
             self._pending_request = None
             self._ready_confirmation = None
             self._operator_confirm_sent_for_request = None

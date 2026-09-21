@@ -254,3 +254,26 @@ def test_close_sends_fail_safe_client_close():
 
     assert transport.sent[-1]["message_type"] == "client_close"
     assert not transport.connected
+
+
+def test_hold_is_fail_closed_idempotent_and_blocks_later_commands():
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+
+    adapter.hold("episode ended in HUMAN")
+    adapter.hold("duplicate")
+
+    holds = [message for message in transport.sent if message["message_type"] == "hold"]
+    assert holds == [
+        {
+            "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+            "message_type": "hold",
+            "reason": "episode ended in HUMAN",
+            "active_sides": ["right"],
+        }
+    ]
+    with pytest.raises(ControllerUnavailableError, match="fail-closed hold"):
+        adapter.request_state_change(_request(ControlState.HUMAN))
+    with pytest.raises(ControllerUnavailableError, match="fail-closed hold"):
+        adapter.read_human_command({})
