@@ -45,27 +45,27 @@ _POLICY_PRESETS = {
     "basic": {
         "label": "basic - aloha_wipe baseline",
         "config": "pi05_aloha_wipe_baseline",
-        "dir": "/home/agilex/workspace/xiahongyu/agentic-openpi/checkpoints/wipe/pi05_aloha_wipe_baseline/{step}",
+        "dir": str(_REPO_ROOT / "checkpoints" / "wipe" / "pi05_aloha_wipe_baseline" / "{step}"),
     },
     "traj": {
         "label": "traj - aloha_wipe trajectory cot",
         "config": "pi05_aloha_wipe_traj",
-        "dir": "/home/agilex/workspace/xiahongyu/agentic-openpi/checkpoints/wipe/pi05_aloha_wipe_traj/{step}",
+        "dir": str(_REPO_ROOT / "checkpoints" / "wipe" / "pi05_aloha_wipe_traj" / "{step}"),
     },
     "subtask": {
         "label": "subtask - aloha_wipe labels",
         "config": "pi05_aloha_wipe_subtask",
-        "dir": "/home/agilex/workspace/xiahongyu/agentic-openpi/checkpoints/wipe/pi05_aloha_wipe_subtask/{step}",
+        "dir": str(_REPO_ROOT / "checkpoints" / "wipe" / "pi05_aloha_wipe_subtask" / "{step}"),
     },
     "triple_cot": {
         "label": "triple-cot - aloha_wipe all cot",
         "config": "pi05_aloha_wipe_all_cot",
-        "dir": "/home/agilex/workspace/xiahongyu/agentic-openpi/checkpoints/wipe/pi05_aloha_wipe_all_cot/{step}",
+        "dir": str(_REPO_ROOT / "checkpoints" / "wipe" / "pi05_aloha_wipe_all_cot" / "{step}"),
     },
     "subgoal": {
         "label": "subgoal - aloha_wipe base camera",
         "config": "pi05_aloha_wipe_subgoal",
-        "dir": "/home/agilex/workspace/xiahongyu/agentic-openpi/checkpoints/wipe/pi05_aloha_wipe_subgoal/{step}",
+        "dir": str(_REPO_ROOT / "checkpoints" / "wipe" / "pi05_aloha_wipe_subgoal" / "{step}"),
     },
 }
 
