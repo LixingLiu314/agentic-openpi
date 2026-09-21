@@ -1,0 +1,413 @@
+"""Portable entry point for the standalone TailRL Piper bridge.
+
+Run this module in the ROS Noetic / Piper SDK Python environment, separately
+from the openpi evaluation process.  Parsing and validating the configuration
+is intentionally safe: no ROS object, CAN connection, or publisher is created
+unless ``--execute`` is present.
+
+The puppet command topics are exclusively for the ordinary
+``piper_start_slave_node.py`` MoveJ position/velocity driver (0x00).  Never run
+the MIT-mode ``start_ms_piper.launch`` (0xAD) alongside this bridge.
+"""
+
+from __future__ import annotations
+
+# This process must run in the robot's Python 3.8 environment.
+# ruff: noqa: UP006, UP007, UP035
+import argparse
+import contextlib
+from dataclasses import dataclass
+import json
+import math
+import os
+import signal
+import sys
+from types import FrameType
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+
+from .core import BridgeConfig
+from .core import BridgeCore
+from .hardware import HardwareBackend
+from .hardware import HardwareBackendProtocol
+from .hardware import HardwareConfig
+from .service import BridgeService
+from .service import ClientTransport
+from .service import JsonLineSocketTransport
+from .service import ServiceConfig
+from .service import SocketConfig
+
+ORDINARY_SLAVE_TOPOLOGY = (
+    "Each /master/joint_* command topic must have exactly one ordinary "
+    "piper_start_slave_node.py MoveJ position/velocity (0x00) subscriber. "
+    "Do not run start_ms_piper.launch / MIT mode (0xAD)."
+)
+
+
+@dataclass(frozen=True)
+class NodeConfig:
+    """Fully validated, hardware-independent node configuration."""
+
+    execute: bool
+    bridge: BridgeConfig
+    hardware: HardwareConfig
+    socket: SocketConfig
+    service: ServiceConfig
+    master_init_timeout_seconds: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.execute, bool):
+            raise ValueError("execute must be bool")
+        if self.bridge.allow_policy_return:
+            raise ValueError("HUMAN-to-POLICY return is not validated and must remain disabled")
+        if self.bridge.active_sides != self.hardware.active_sides:
+            raise ValueError("bridge and hardware active_sides must match")
+        bridge_topics = (
+            self.bridge.policy_target_left,
+            self.bridge.policy_target_right,
+            self.bridge.puppet_command_left,
+            self.bridge.puppet_command_right,
+        )
+        hardware_topics = (
+            self.hardware.policy_target_left,
+            self.hardware.policy_target_right,
+            self.hardware.puppet_command_left,
+            self.hardware.puppet_command_right,
+        )
+        if bridge_topics != hardware_topics:
+            raise ValueError("bridge and hardware topic contracts must match")
+        timeout = self.master_init_timeout_seconds
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("master_init_timeout_seconds must be finite and positive")
+
+    def summary(self) -> Dict[str, Any]:
+        """Return a JSON-safe summary without touching ROS or CAN."""
+
+        return {
+            "execute": self.execute,
+            "active_sides": list(self.bridge.active_sides),
+            "master_can_names": {side: self.hardware.master_can_names[side] for side in self.hardware.active_sides},
+            "host": self.socket.host,
+            "port": self.socket.port,
+            "servo_rate_hz": self.bridge.servo_rate_hz,
+            "speed_percent": self.hardware.speed_percent,
+            "allow_policy_return": self.bridge.allow_policy_return,
+            "topics": {
+                "policy_target_left": self.bridge.policy_target_left,
+                "policy_target_right": self.bridge.policy_target_right,
+                "puppet_feedback_left": self.hardware.puppet_feedback_left,
+                "puppet_feedback_right": self.hardware.puppet_feedback_right,
+                "puppet_command_left": self.bridge.puppet_command_left,
+                "puppet_command_right": self.bridge.puppet_command_right,
+            },
+        }
+
+
+class _StopSignalError(RuntimeError):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"received signal {signum} before service startup")
+        self.signum = int(signum)
+
+
+class _SignalRelay:
+    """Translate SIGINT/SIGTERM into a service stop and safe cleanup."""
+
+    def __init__(self, signal_module: Any = signal) -> None:
+        self._signal = signal_module
+        self._service: Optional[Any] = None
+        self._previous: Dict[int, Any] = {}
+        self.received_signal: Optional[int] = None
+
+    def install(self) -> None:
+        for signum in (self._signal.SIGINT, self._signal.SIGTERM):
+            self._previous[signum] = self._signal.signal(signum, self._handle)
+
+    def attach(self, service: Any) -> None:
+        self._service = service
+
+    def restore(self) -> None:
+        for signum, previous in self._previous.items():
+            self._signal.signal(signum, previous)
+        self._previous.clear()
+
+    def _handle(self, signum: int, _frame: Optional[FrameType]) -> None:
+        self.received_signal = int(signum)
+        if self._service is None:
+            # Raising from a Python signal handler interrupts blocking accept()
+            # so the outer finally block can fail closed and disconnect CAN.
+            raise _StopSignalError(signum)
+        self._service.request_stop()
+
+
+@dataclass(frozen=True)
+class RuntimeDependencies:
+    """Injectable production constructors used by CPU-only node tests."""
+
+    hardware_factory: Callable[[HardwareConfig], HardwareBackendProtocol] = HardwareBackend
+    accept_client: Callable[[SocketConfig], ClientTransport] = JsonLineSocketTransport.accept_one
+    core_factory: Callable[[BridgeConfig], BridgeCore] = BridgeCore
+    service_factory: Callable[..., BridgeService] = BridgeService
+    signal_relay_factory: Callable[[], _SignalRelay] = _SignalRelay
+
+
+def _env(name: str, fallback: str) -> str:
+    return os.environ.get(name, fallback)
+
+
+def _active_sides(value: str) -> Tuple[str, ...]:
+    sides = tuple(part.strip().lower() for part in value.split(",") if part.strip())
+    if not sides or len(sides) != len(set(sides)) or not set(sides).issubset({"left", "right"}):
+        raise argparse.ArgumentTypeError("active sides must be 'right', 'left', or 'left,right'")
+    return tuple(side for side in ("left", "right") if side in sides)
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    """Build the CLI without importing ROS or opening a Piper interface."""
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Validate or run the 100 Hz standalone TailRL Piper bridge. "
+            "Without --execute this command only validates and prints configuration."
+        ),
+        epilog=ORDINARY_SLAVE_TOPOLOGY,
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Explicitly allow ROS publishers, master CAN connections, and robot commands.",
+    )
+    parser.add_argument(
+        "--active-sides",
+        type=_active_sides,
+        default=_env("PIPER_BRIDGE_ACTIVE_SIDES", "right"),
+        metavar="SIDES",
+        help="Comma-separated intervention sides (default: right only).",
+    )
+    parser.add_argument(
+        "--master-left-can",
+        default=_env("PIPER_MASTER_LEFT_CAN", "can_master_left"),
+        help="Left master CAN interface; env PIPER_MASTER_LEFT_CAN.",
+    )
+    parser.add_argument(
+        "--master-right-can",
+        default=_env("PIPER_MASTER_RIGHT_CAN", "can_master_right"),
+        help="Right master CAN interface; env PIPER_MASTER_RIGHT_CAN.",
+    )
+    parser.add_argument("--host", default=_env("PIPER_BRIDGE_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=_env("PIPER_BRIDGE_PORT", "8765"))
+    parser.add_argument(
+        "--accept-timeout-seconds",
+        type=float,
+        default=_env("PIPER_BRIDGE_ACCEPT_TIMEOUT_SECONDS", "30"),
+    )
+    parser.add_argument(
+        "--master-init-timeout-seconds",
+        type=float,
+        default=_env("PIPER_MASTER_INIT_TIMEOUT_SECONDS", "2"),
+    )
+    parser.add_argument(
+        "--hardware-ready-timeout-seconds",
+        type=float,
+        default=_env("PIPER_HARDWARE_READY_TIMEOUT_SECONDS", "5"),
+    )
+    parser.add_argument(
+        "--feedback-timeout-seconds",
+        type=float,
+        default=_env("PIPER_FEEDBACK_TIMEOUT_SECONDS", "0.1"),
+    )
+    parser.add_argument(
+        "--policy-timeout-seconds",
+        type=float,
+        default=_env("PIPER_POLICY_TIMEOUT_SECONDS", "0.1"),
+    )
+    parser.add_argument(
+        "--policy-pair-max-skew-seconds",
+        type=float,
+        default=_env("PIPER_POLICY_PAIR_MAX_SKEW_SECONDS", "0.03"),
+    )
+    parser.add_argument(
+        "--topic-graph-check-period-seconds",
+        type=float,
+        default=_env("PIPER_TOPIC_GRAPH_CHECK_PERIOD_SECONDS", "1"),
+    )
+    parser.add_argument(
+        "--minimum-feedback-hz",
+        type=float,
+        default=_env("PIPER_MINIMUM_FEEDBACK_HZ", "60"),
+        help="Observed feedback must be strictly faster than this threshold.",
+    )
+    parser.add_argument(
+        "--speed-percent",
+        type=int,
+        default=_env("PIPER_SPEED_PERCENT", "100"),
+        help="Piper MoveJ speed percentage in [1, 100].",
+    )
+    parser.add_argument(
+        "--policy-target-left",
+        default=_env("PIPER_POLICY_TARGET_LEFT", "/tailrl/policy_target_left"),
+    )
+    parser.add_argument(
+        "--policy-target-right",
+        default=_env("PIPER_POLICY_TARGET_RIGHT", "/tailrl/policy_target_right"),
+    )
+    parser.add_argument(
+        "--puppet-feedback-left",
+        default=_env("PIPER_PUPPET_FEEDBACK_LEFT", "/puppet/joint_left"),
+    )
+    parser.add_argument(
+        "--puppet-feedback-right",
+        default=_env("PIPER_PUPPET_FEEDBACK_RIGHT", "/puppet/joint_right"),
+    )
+    parser.add_argument(
+        "--puppet-command-left",
+        default=_env("PIPER_PUPPET_COMMAND_LEFT", "/master/joint_left"),
+    )
+    parser.add_argument(
+        "--puppet-command-right",
+        default=_env("PIPER_PUPPET_COMMAND_RIGHT", "/master/joint_right"),
+    )
+    parser.add_argument(
+        "--puppet-slave-node-prefix-left",
+        default=_env("PIPER_PUPPET_SLAVE_NODE_PREFIX_LEFT", "piper_slave_left"),
+    )
+    parser.add_argument(
+        "--puppet-slave-node-prefix-right",
+        default=_env("PIPER_PUPPET_SLAVE_NODE_PREFIX_RIGHT", "piper_slave_right"),
+    )
+    return parser
+
+
+def config_from_args(args: argparse.Namespace) -> NodeConfig:
+    """Map parsed CLI values to shared bridge/hardware contracts."""
+
+    active_sides = args.active_sides
+    if isinstance(active_sides, str):
+        active_sides = _active_sides(active_sides)
+    master_names = {
+        "left": str(args.master_left_can),
+        "right": str(args.master_right_can),
+    }
+    common_topics = {
+        "policy_target_left": str(args.policy_target_left),
+        "policy_target_right": str(args.policy_target_right),
+        "puppet_command_left": str(args.puppet_command_left),
+        "puppet_command_right": str(args.puppet_command_right),
+    }
+    bridge = BridgeConfig(
+        active_sides=active_sides,
+        servo_rate_hz=100.0,
+        minimum_feedback_hz=args.minimum_feedback_hz,
+        feedback_timeout_seconds=args.feedback_timeout_seconds,
+        allow_policy_return=False,
+        **common_topics,
+    )
+    hardware = HardwareConfig(
+        active_sides=active_sides,
+        master_can_names={side: master_names[side] for side in active_sides},
+        puppet_feedback_left=str(args.puppet_feedback_left),
+        puppet_feedback_right=str(args.puppet_feedback_right),
+        puppet_slave_node_prefix_left=str(args.puppet_slave_node_prefix_left),
+        puppet_slave_node_prefix_right=str(args.puppet_slave_node_prefix_right),
+        speed_percent=args.speed_percent,
+        servo_rate_hz=100.0,
+        minimum_feedback_hz=args.minimum_feedback_hz,
+        feedback_timeout_seconds=args.feedback_timeout_seconds,
+        policy_timeout_seconds=args.policy_timeout_seconds,
+        policy_pair_max_skew_seconds=args.policy_pair_max_skew_seconds,
+        topic_graph_check_period_seconds=args.topic_graph_check_period_seconds,
+        **common_topics,
+    )
+    return NodeConfig(
+        execute=bool(args.execute),
+        bridge=bridge,
+        hardware=hardware,
+        socket=SocketConfig(
+            host=str(args.host),
+            port=args.port,
+            accept_timeout_seconds=args.accept_timeout_seconds,
+        ),
+        service=ServiceConfig(
+            minimum_loop_rate_hz=args.minimum_feedback_hz,
+            hardware_ready_timeout_seconds=args.hardware_ready_timeout_seconds,
+        ),
+        master_init_timeout_seconds=args.master_init_timeout_seconds,
+    )
+
+
+def parse_config(argv: Optional[Sequence[str]] = None) -> NodeConfig:
+    return config_from_args(build_argument_parser().parse_args(argv))
+
+
+def run_node(config: NodeConfig, dependencies: Optional[RuntimeDependencies] = None) -> int:
+    """Run one bridge client session and fail closed on every exit path."""
+
+    if not config.execute:
+        return 0
+    deps = RuntimeDependencies() if dependencies is None else dependencies
+    relay = deps.signal_relay_factory()
+    hardware: Optional[HardwareBackendProtocol] = None
+    client: Optional[ClientTransport] = None
+    service: Optional[BridgeService] = None
+    try:
+        relay.install()
+        # Construction is deliberately below the --execute gate.  It opens
+        # ROS and only the active masters' CAN interfaces.
+        hardware = deps.hardware_factory(config.hardware)
+        # Explicit initialization latches each master's current six joints,
+        # enters normal MoveJ policy mode, and never commands its gripper.
+        hardware.initialize_policy_masters(config.master_init_timeout_seconds)
+        client = deps.accept_client(config.socket)
+        core = deps.core_factory(config.bridge)
+        service = deps.service_factory(core, hardware, client, config=config.service)
+        relay.attach(service)
+        service.run()
+        if relay.received_signal is not None:
+            return 128 + relay.received_signal
+        return 0
+    except _StopSignalError as exc:
+        return 128 + exc.signum
+    except KeyboardInterrupt:
+        return 130
+    except Exception:
+        if hardware is not None:
+            with contextlib.suppress(Exception):
+                hardware.fail_closed("standalone Piper bridge aborted")
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            relay.restore()
+        if service is not None:
+            service.close()
+        else:
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    client.close()
+            if hardware is not None:
+                try:
+                    hardware.fail_closed("standalone Piper bridge stopped before service startup")
+                finally:
+                    hardware.close()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entry point; configuration-only mode is the default."""
+
+    try:
+        config = parse_config(argv)
+        print(json.dumps(config.summary(), sort_keys=True))
+        print(ORDINARY_SLAVE_TOPOLOGY)
+        if not config.execute:
+            print("Configuration validated only; no ROS, CAN, or robot endpoint was opened.")
+            return 0
+        return run_node(config)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Piper bridge failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised by the shell launcher
+    raise SystemExit(main())

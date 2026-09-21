@@ -1,0 +1,275 @@
+"""CPU-only tests for the standalone Piper bridge entry point."""
+
+# ruff: noqa: PLR2004, SLF001
+
+from pathlib import Path
+import signal
+from types import SimpleNamespace
+
+import pytest
+
+from examples.aloha_real.piper_bridge import node
+
+
+class _Relay:
+    def __init__(self, events):
+        self.events = events
+        self.received_signal = None
+        self.service = None
+
+    def install(self):
+        self.events.append("signals.install")
+
+    def attach(self, service):
+        self.events.append("signals.attach")
+        self.service = service
+
+    def restore(self):
+        self.events.append("signals.restore")
+
+
+class _Hardware:
+    def __init__(self, events, *, init_error=None):
+        self.events = events
+        self.init_error = init_error
+
+    def initialize_policy_masters(self, timeout_seconds=2.0):
+        self.events.append(("hardware.initialize", timeout_seconds))
+        if self.init_error is not None:
+            raise self.init_error
+
+    def fail_closed(self, reason=""):
+        self.events.append(("hardware.fail_closed", reason))
+
+    def close(self):
+        self.events.append("hardware.close")
+
+
+class _Client:
+    def __init__(self, events, *, close_error=None):
+        self.events = events
+        self.close_error = close_error
+
+    def close(self):
+        self.events.append("client.close")
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class _Service:
+    def __init__(self, events, *, run_error=None, run_hook=None):
+        self.events = events
+        self.run_error = run_error
+        self.run_hook = run_hook
+
+    def run(self):
+        self.events.append("service.run")
+        if self.run_hook is not None:
+            self.run_hook(self)
+        if self.run_error is not None:
+            raise self.run_error
+
+    def request_stop(self):
+        self.events.append("service.request_stop")
+
+    def close(self):
+        self.events.append("service.close")
+
+
+def _dependencies(events, *, init_error=None, run_error=None, run_hook=None, relay=None, client_close_error=None):
+    hardware = _Hardware(events, init_error=init_error)
+    client = _Client(events, close_error=client_close_error)
+    relay = _Relay(events) if relay is None else relay
+
+    def hardware_factory(config):
+        events.append(("hardware.construct", config.active_sides))
+        return hardware
+
+    def accept_client(config):
+        events.append(("client.accept", config.host, config.port))
+        return client
+
+    def core_factory(config):
+        events.append(("core.construct", config.active_sides))
+        return SimpleNamespace(config=config)
+
+    def service_factory(core, actual_hardware, actual_client, *, config):
+        assert actual_hardware is hardware
+        assert actual_client is client
+        events.append(("service.construct", config.hardware_ready_timeout_seconds))
+        return _Service(events, run_error=run_error, run_hook=run_hook)
+
+    return node.RuntimeDependencies(
+        hardware_factory=hardware_factory,
+        accept_client=accept_client,
+        core_factory=core_factory,
+        service_factory=service_factory,
+        signal_relay_factory=lambda: relay,
+    )
+
+
+def test_default_is_validation_only_right_side_and_policy_return_disabled(capsys):
+    config = node.parse_config([])
+
+    assert config.execute is False
+    assert config.bridge.active_sides == ("right",)
+    assert config.hardware.active_sides == ("right",)
+    assert config.hardware.master_can_names == {"right": "can_master_right"}
+    assert config.bridge.allow_policy_return is False
+
+    assert node.main([]) == 0
+    output = capsys.readouterr().out
+    assert "Configuration validated only" in output
+    assert "MoveJ position/velocity (0x00)" in output
+
+
+def test_environment_and_cli_values_build_matching_contracts(monkeypatch):
+    monkeypatch.setenv("PIPER_BRIDGE_ACTIVE_SIDES", "left,right")
+    monkeypatch.setenv("PIPER_MASTER_LEFT_CAN", "can42")
+    monkeypatch.setenv("PIPER_MASTER_RIGHT_CAN", "can43")
+    monkeypatch.setenv("PIPER_BRIDGE_PORT", "9876")
+    config = node.parse_config(
+        [
+            "--policy-target-right",
+            "/policy/right",
+            "--puppet-command-right",
+            "/command/right",
+            "--speed-percent",
+            "80",
+        ]
+    )
+
+    assert config.bridge.active_sides == ("left", "right")
+    assert config.hardware.master_can_names == {"left": "can42", "right": "can43"}
+    assert config.socket.port == 9876
+    assert config.hardware.speed_percent == 80
+    assert config.bridge.policy_target_right == "/policy/right"
+    assert config.hardware.puppet_command_right == "/command/right"
+
+
+def test_non_local_socket_and_bad_active_sides_are_rejected():
+    with pytest.raises(ValueError, match="localhost"):
+        node.parse_config(["--host", "0.0.0.0"])
+    with pytest.raises(SystemExit):
+        node.parse_config(["--active-sides", "front"])
+    with pytest.raises(ValueError, match="finite and positive"):
+        node.parse_config(["--master-init-timeout-seconds", "nan"])
+
+
+def test_validation_mode_never_constructs_hardware_or_accepts_client():
+    events = []
+    config = node.parse_config([])
+
+    assert node.run_node(config, _dependencies(events)) == 0
+    assert events == []
+
+
+def test_execute_orders_initialization_before_accept_and_service():
+    events = []
+    config = node.parse_config(["--execute", "--master-init-timeout-seconds", "3.5"])
+
+    assert node.run_node(config, _dependencies(events)) == 0
+
+    assert events[:7] == [
+        "signals.install",
+        ("hardware.construct", ("right",)),
+        ("hardware.initialize", 3.5),
+        ("client.accept", "127.0.0.1", 8765),
+        ("core.construct", ("right",)),
+        ("service.construct", 5.0),
+        "signals.attach",
+    ]
+    assert events[7:] == ["service.run", "signals.restore", "service.close"]
+
+
+def test_initialization_failure_is_failed_closed_and_closed():
+    events = []
+    config = node.parse_config(["--execute"])
+
+    with pytest.raises(RuntimeError, match="initialization failed"):
+        node.run_node(config, _dependencies(events, init_error=RuntimeError("initialization failed")))
+
+    assert not any(event[0] == "client.accept" for event in events if isinstance(event, tuple))
+    assert any(isinstance(event, tuple) and event[0] == "hardware.fail_closed" for event in events)
+    assert events[-1] == "hardware.close"
+
+
+def test_service_exception_is_failed_closed_and_service_closed():
+    events = []
+    config = node.parse_config(["--execute"])
+
+    with pytest.raises(RuntimeError, match="cycle failed"):
+        node.run_node(config, _dependencies(events, run_error=RuntimeError("cycle failed")))
+
+    assert any(isinstance(event, tuple) and event[0] == "hardware.fail_closed" for event in events)
+    assert events[-2:] == ["signals.restore", "service.close"]
+
+
+def test_client_close_failure_cannot_skip_hardware_close_before_service():
+    events = []
+    config = node.parse_config(["--execute"])
+
+    def fail_during_core(_config):
+        raise RuntimeError("core failed")
+
+    dependencies = _dependencies(events, client_close_error=RuntimeError("close failed"))
+    dependencies = node.RuntimeDependencies(
+        hardware_factory=dependencies.hardware_factory,
+        accept_client=dependencies.accept_client,
+        core_factory=fail_during_core,
+        service_factory=dependencies.service_factory,
+        signal_relay_factory=dependencies.signal_relay_factory,
+    )
+
+    with pytest.raises(RuntimeError, match="core failed"):
+        node.run_node(config, dependencies)
+
+    assert "client.close" in events
+    assert events[-1] == "hardware.close"
+
+
+def test_signal_relay_requests_service_stop_after_attachment():
+    events = []
+    relay = node._SignalRelay(signal_module=SimpleNamespace(SIGINT=2, SIGTERM=15))
+    service = _Service(events)
+    relay.attach(service)
+
+    relay._handle(15, None)
+
+    assert relay.received_signal == 15
+    assert events == ["service.request_stop"]
+
+
+def test_signal_before_service_interrupts_blocking_startup():
+    relay = node._SignalRelay(signal_module=SimpleNamespace(SIGINT=2, SIGTERM=15))
+
+    with pytest.raises(node._StopSignalError) as error:
+        relay._handle(2, None)
+
+    assert error.value.signum == 2
+
+
+def test_running_signal_returns_signal_exit_code_and_closes():
+    events = []
+    relay = _Relay(events)
+
+    def run_hook(service):
+        relay.received_signal = signal.SIGTERM
+        service.request_stop()
+
+    config = node.parse_config(["--execute"])
+    result = node.run_node(config, _dependencies(events, run_hook=run_hook, relay=relay))
+
+    assert result == 128 + signal.SIGTERM
+    assert "service.request_stop" in events
+    assert events[-2:] == ["signals.restore", "service.close"]
+
+
+def test_launcher_is_checkout_relative_and_has_no_robot_home_path():
+    launcher = Path(__file__).parents[3] / "scripts" / "start_tailrl_piper_bridge.sh"
+    text = launcher.read_text(encoding="utf-8")
+
+    assert "BASH_SOURCE[0]" in text
+    assert "PIPER_BRIDGE_PYTHON" in text
+    assert "/home/" not in text
+    assert "start_ms_piper.launch" in text
