@@ -8,12 +8,14 @@
     Master CAN is deliberately absent: the standalone TailRL bridge owns the
     master adapters directly through piper_sdk.
   -->
+  <arg name="piper_python" />
   <arg name="puppet_left_can" />
   <arg name="puppet_right_can" />
 
   <node name="piper_slave_left"
         pkg="piper"
         type="piper_start_slave_node.py"
+        launch-prefix="$(arg piper_python)"
         output="screen"
         required="true">
     <param name="can_port" value="$(arg puppet_left_can)" />
@@ -30,6 +32,7 @@
   <node name="piper_slave_right"
         pkg="piper"
         type="piper_start_slave_node.py"
+        launch-prefix="$(arg piper_python)"
         output="screen"
         required="true">
     <param name="can_port" value="$(arg puppet_right_can)" />

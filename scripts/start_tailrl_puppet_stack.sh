@@ -15,10 +15,12 @@ resolver="${repo_root}/scripts/resolve_tailrl_piper_can.py"
 usage() {
   cat <<'EOF'
 Usage:
-  PIPER_ROS_WORKSPACE=/path/to/Piper_ros_tailrl-ros-noetic \
+  PIPER_DEPLOY_PYTHON=/path/to/ros-python \
+    PIPER_ROS_WORKSPACE=/path/to/Piper_ros_tailrl-ros-noetic \
     bash scripts/start_tailrl_puppet_stack.sh
 
-  PIPER_ROS_WORKSPACE=/path/to/Piper_ros_tailrl-ros-noetic \
+  PIPER_DEPLOY_PYTHON=/path/to/ros-python \
+    PIPER_ROS_WORKSPACE=/path/to/Piper_ros_tailrl-ros-noetic \
     bash scripts/start_tailrl_puppet_stack.sh --execute
 
 Without --execute this performs read-only dependency, process-topology, ROS
@@ -70,7 +72,9 @@ resolver_python="${PIPER_DEPLOY_PYTHON:-python3}"
 [[ -f "${can_config}" ]] || die "CAN configuration helper is missing: ${can_config}"
 [[ -f "${ros_setup}" ]] || die "ROS Noetic setup is missing: ${ros_setup}"
 [[ -f "${piper_setup}" ]] || die "Piper workspace is not built (missing ${piper_setup})"
-command -v "${resolver_python}" >/dev/null 2>&1 || die "Python interpreter not found: ${resolver_python}"
+deploy_python="$(command -v "${resolver_python}")" || die "Python interpreter not found: ${resolver_python}"
+[[ "${deploy_python}" != *[[:space:]]* ]] \
+  || die "PIPER_DEPLOY_PYTHON path cannot contain whitespace: ${deploy_python}"
 command -v ps >/dev/null 2>&1 || die "required command not found: ps"
 
 # shellcheck disable=SC1090
@@ -81,6 +85,14 @@ source "${piper_setup}"
 for command_name in rospack roslaunch; do
   command -v "${command_name}" >/dev/null 2>&1 || die "required ROS command not found after sourcing overlay: ${command_name}"
 done
+
+# piper_start_slave_node.py uses an env-python shebang in the upstream ROS
+# workspace.  Do not let roslaunch accidentally select /usr/bin/python3,
+# which may have rospy but not piper_sdk.  Validate one explicit interpreter
+# before any CAN mutation and pass it into the repository launch as an exact
+# launch-prefix below.
+"${deploy_python}" -c 'import piper_sdk, rospy' >/dev/null 2>&1 \
+  || die "PIPER_DEPLOY_PYTHON must import both piper_sdk and rospy: ${deploy_python}"
 
 piper_package="$(rospack find piper 2>/dev/null)" || die "ROS package 'piper' is not visible in the selected overlay"
 piper_package="$(cd -- "${piper_package}" && pwd -P)"
@@ -177,6 +189,7 @@ cat <<EOF
 TailRL puppet stack configuration:
   repository:          ${repo_root}
   Piper ROS workspace: ${piper_ros_workspace}
+  Piper deploy Python: ${deploy_python}
   launch:              ${launch_file}
   master_left:         ${master_left_can} (owned directly by TailRL bridge; no ROS node started)
   master_right:        ${master_right_can} (owned directly by TailRL bridge; no ROS node started)
@@ -201,5 +214,6 @@ check_conflicting_processes || exit 4
 
 echo "Starting ordinary TailRL puppet drivers; master CAN remains bridge-owned."
 exec roslaunch "${launch_file}" \
+  piper_python:="${deploy_python}" \
   puppet_left_can:="${puppet_left_can}" \
   puppet_right_can:="${puppet_right_can}"

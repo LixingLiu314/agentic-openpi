@@ -62,6 +62,10 @@ def _fake_deployment_environment(tmp_path: Path):
     _make_executable(
         fake_bin / "fake-python",
         """#!/usr/bin/env bash
+if [[ "${1:-}" == "-c" ]]; then
+  [[ "${FAKE_PYTHON_IMPORTS_OK:-1}" == "1" ]]
+  exit
+fi
 cat <<'EOF'
 master_left\tcan7\t0038002A5631511920313857
 master_right\tcan2\t0022002F5443571620393433
@@ -76,7 +80,7 @@ EOF
     )
     _make_executable(
         fake_bin / "roslaunch",
-        '#!/usr/bin/env bash\nprintf "ROSLAUNCH RAN\\n" >>"${FAKE_MUTATION_MARKER}"\n',
+        '#!/usr/bin/env bash\nprintf "ROSLAUNCH %s\\n" "$*" >>"${FAKE_MUTATION_MARKER}"\n',
     )
     _make_executable(fake_bin / "ps", "#!/usr/bin/env bash\nexit 0\n")
 
@@ -161,7 +165,11 @@ def test_launch_is_exactly_two_parameterized_ordinary_slave_nodes():
     launch_path = repo_root / "examples/aloha_real/piper_bridge/launch/tailrl_puppet_slaves.launch"
     root = ET.parse(launch_path).getroot()
 
-    assert [arg.attrib["name"] for arg in root.findall("arg")] == ["puppet_left_can", "puppet_right_can"]
+    assert [arg.attrib["name"] for arg in root.findall("arg")] == [
+        "piper_python",
+        "puppet_left_can",
+        "puppet_right_can",
+    ]
     nodes = {node.attrib["name"]: node for node in root.findall("node")}
     assert set(nodes) == {"piper_slave_left", "piper_slave_right"}
 
@@ -171,6 +179,7 @@ def test_launch_is_exactly_two_parameterized_ordinary_slave_nodes():
             "name": f"piper_slave_{side}",
             "pkg": "piper",
             "type": "piper_start_slave_node.py",
+            "launch-prefix": "$(arg piper_python)",
             "output": "screen",
             "required": "true",
         }
@@ -236,6 +245,49 @@ def test_launcher_default_path_validates_without_can_or_ros_mutation(tmp_path):
     assert "puppet_right:        can5" in result.stdout
     assert "no ROS node started" in result.stdout
     assert not marker.exists()
+
+
+def test_launcher_rejects_python_without_sdk_before_can_mutation(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts/start_tailrl_puppet_stack.sh"
+    environment, _fake_bin, marker = _fake_deployment_environment(tmp_path)
+    environment["FAKE_PYTHON_IMPORTS_OK"] = "0"
+
+    result = subprocess.run(
+        ["bash", str(script), "--execute"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=environment,
+    )
+
+    assert result.returncode == 2
+    assert "must import both piper_sdk and rospy" in result.stderr
+    assert not marker.exists()
+
+
+def test_execute_passes_exact_validated_python_to_roslaunch(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts/start_tailrl_puppet_stack.sh"
+    environment, fake_bin, marker = _fake_deployment_environment(tmp_path)
+
+    result = subprocess.run(
+        ["bash", str(script), "--execute"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=environment,
+    )
+
+    assert result.returncode == 0, result.stderr
+    marker_lines = marker.read_text().splitlines()
+    assert marker_lines[0] == "CAN CONFIG RAN"
+    assert marker_lines[1].startswith("ROSLAUNCH ")
+    assert f"piper_python:={fake_bin / 'fake-python'}" in marker_lines[1]
+    assert "puppet_left_can:=can10" in marker_lines[1]
+    assert "puppet_right_can:=can5" in marker_lines[1]
 
 
 def test_launcher_rejects_mit_or_duplicate_stack_before_mapping_or_mutation(tmp_path):
