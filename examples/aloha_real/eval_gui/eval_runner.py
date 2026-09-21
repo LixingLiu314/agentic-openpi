@@ -36,6 +36,7 @@ from openpi_client import websocket_client_policy as _ws
 from openpi.training.tailrl import collection as _collection
 from openpi.training.tailrl import observation_codec as _observation_codec
 from openpi.training.tailrl import schema as _tailrl_schema
+from openpi.training.tailrl.intervention import ControlState as _ControlState
 from openpi.training.tailrl.intervention import EndReason as _EndReason
 from openpi.training.tailrl.reward import StagedProgress as _StagedProgress
 from openpi.training.tailrl.schema import ControlSource as _ControlSource
@@ -966,6 +967,7 @@ class EvalRunner:
         self._latest_model_frame_index: Optional[int] = None
         self._tailrl_boundary_preview_ref: Optional[dict[str, Any]] = None
         self._tailrl_boundary_preview_image: Optional[np.ndarray] = None
+        self._tailrl_pending_takeover_boundary_ref: Optional[dict[str, Any]] = None
 
     # ------------------------------------------------------------------ #
     def connect(self) -> dict:
@@ -1114,6 +1116,7 @@ class EvalRunner:
         self._manual_control_evt.clear()
         self._replan_evt.clear()
         self._tailrl_transition_hold_evt.clear()
+        self._tailrl_pending_takeover_boundary_ref = None
         self._runtime.clear()
         with self._artifact_lock:
             self._latest_model_payload = None
@@ -1129,11 +1132,23 @@ class EvalRunner:
     def request_tailrl_takeover(self) -> None:
         session = self._require_tailrl_session()
         # Freeze physical commands before asking the asynchronous hardware
-        # adapter to release the master arms.  The old policy chunk is
-        # invalidated by the session as part of the accepted request.
+        # adapter to release the master arms.  The exact autonomous boundary
+        # must be persisted before the operator can enter teach mode or the
+        # bridge can align the puppet to the master; capturing it at the later
+        # hardware acknowledgement would record an already-assisted scene.
         self._tailrl_transition_hold_evt.set()
+
+        def _freeze_before_hardware_request() -> dict[str, Any]:
+            reference = self._tailrl_pending_takeover_boundary_ref
+            if reference is None:
+                reference = self._capture_autonomous_boundary_observation()
+                self._tailrl_pending_takeover_boundary_ref = dict(reference)
+            return dict(reference)
+
         try:
-            request = session.request_takeover()
+            request = session.request_takeover(
+                boundary_observation_provider=_freeze_before_hardware_request,
+            )
         except Exception as e:  # noqa: BLE001
             self._tailrl_transition_hold_evt.clear()
             self._on_event("error", {"msg": f"TailRL takeover request rejected: {e}"})
@@ -1261,20 +1276,32 @@ class EvalRunner:
         session = self._tailrl_session
         if session is None:
             return False
+
+        def _boundary_observation_provider() -> dict[str, Any]:
+            reference = self._tailrl_pending_takeover_boundary_ref
+            if reference is not None:
+                return dict(reference)
+            return self._capture_autonomous_boundary_observation()
+
         try:
             confirmation = session.poll_controller(
-                boundary_observation_provider=self._capture_autonomous_boundary_observation,
+                boundary_observation_provider=_boundary_observation_provider,
             )
         except Exception as e:  # noqa: BLE001
             logger.exception("TailRL controller acknowledgement failed")
             session.record_collection_failure(str(e), stage="autonomous_boundary_capture")
             if self._broker is not None:
                 self._broker.cancel_pending()
-            self._tailrl_transition_hold_evt.clear()
+            # The bridge can already be in standby/ready, or a commit write
+            # may have failed after the durable boundary was sealed. Never
+            # resume the old source after an acknowledgement-path failure.
+            self._tailrl_transition_hold_evt.set()
             self._running.clear()
             self._on_event("error", {"msg": f"TailRL controller acknowledgement failed: {e}"})
             return True
         if confirmation is not None:
+            if confirmation.target_state is _ControlState.HUMAN:
+                self._tailrl_pending_takeover_boundary_ref = None
             self._tailrl_transition_hold_evt.clear()
             self._emit_tailrl_status(
                 f"Controller confirmed {confirmation.target_state.value} at command boundary "
@@ -1324,6 +1351,7 @@ class EvalRunner:
                         reset_confirmed=payload["reset_confirmed"],
                         confirmed_by=payload["confirmed_by"],
                     )
+                    self._tailrl_pending_takeover_boundary_ref = None
                     self._step_count = 0
                     self._running.set()
                     self._emit_tailrl_status(f"Attempt {attempt} started from confirmed reset config.")
@@ -1344,7 +1372,9 @@ class EvalRunner:
         reference = None
         if session.snapshot().autonomous_boundary_observation_ref is None:
             reference = self._capture_autonomous_boundary_observation()
-        return session.end_attempt(reason, boundary_observation_ref=reference)
+        attempt = session.end_attempt(reason, boundary_observation_ref=reference)
+        self._tailrl_pending_takeover_boundary_ref = None
+        return attempt
 
     def _close_env(self) -> None:
         env = self._env
@@ -1832,6 +1862,7 @@ class EvalRunner:
                                 self._tailrl_session.cancel_active_policy_decision(reason="physical_reset")
                             self._broker.reset()
                         if self._tailrl_session is not None:
+                            self._tailrl_pending_takeover_boundary_ref = None
                             self._tailrl_transition_hold_evt.clear()
                             self._running.clear()
                             self._emit_tailrl_status(

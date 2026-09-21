@@ -431,6 +431,7 @@ class TailRLCollectionSession:
         self._policy_decisions: dict[str, _PolicyDecisionState] = {}
         self._active_decision_id: str | None = None
         self._control_generation_by_request: dict[int, int] = {}
+        self._boundary_observation_by_request: dict[int, dict[str, Any]] = {}
         self._closed = False
         self._logger.start()
         self._emit(
@@ -665,8 +666,26 @@ class TailRLCollectionSession:
             )
             return attempt
 
-    def request_takeover(self, *, timestamp: float | None = None) -> StateChangeRequest:
-        return self._request_control(ControlState.HUMAN, timestamp=timestamp, reason="operator_takeover")
+    def request_takeover(
+        self,
+        *,
+        timestamp: float | None = None,
+        boundary_observation_provider: Callable[[], Mapping[str, Any]] | None = None,
+    ) -> StateChangeRequest:
+        """Request HUMAN control after freezing the autonomous scene.
+
+        When supplied, ``boundary_observation_provider`` is called after the
+        local state transition has been validated but before the hardware
+        adapter receives the request. This prevents teach entry or puppet
+        alignment from contaminating the autonomous boundary image.
+        """
+
+        return self._request_control(
+            ControlState.HUMAN,
+            timestamp=timestamp,
+            reason="operator_takeover",
+            boundary_observation_provider=boundary_observation_provider,
+        )
 
     def request_policy_return(self, *, timestamp: float | None = None) -> StateChangeRequest:
         return self._request_control(ControlState.POLICY, timestamp=timestamp, reason="operator_policy_return")
@@ -677,6 +696,7 @@ class TailRLCollectionSession:
         *,
         timestamp: float | None,
         reason: str,
+        boundary_observation_provider: Callable[[], Mapping[str, Any]] | None = None,
     ) -> StateChangeRequest:
         when = self._clock() if timestamp is None else timestamp
         with self._lock:
@@ -688,6 +708,16 @@ class TailRLCollectionSession:
                 raise RuntimeError(
                     f"current control state toggles to {request.target_state.value}, not requested {target.value}"
                 )
+            boundary_observation_ref = None
+            if target is ControlState.HUMAN and boundary_observation_provider is not None:
+                try:
+                    boundary_observation_ref = self._validate_boundary_observation_ref(
+                        boundary_observation_provider(),
+                        expected_inference_index=request.requested_command_seq,
+                    )
+                except Exception:
+                    self._machine.cancel_state_change()
+                    raise
             try:
                 self._controller.request_state_change(request)
             except Exception as exc:
@@ -707,10 +737,13 @@ class TailRLCollectionSession:
             self._close_active_policy_decision(reason=f"control_requested:{request.target_state.value}")
             generation = self._broker.cancel_pending()
             self._control_generation_by_request[request.request_id] = generation
+            if boundary_observation_ref is not None:
+                self._boundary_observation_by_request[request.request_id] = boundary_observation_ref
             self._emit(
                 "control_requested",
                 request=request,
                 broker_generation=generation,
+                autonomous_boundary_observation_ref=boundary_observation_ref,
                 monotonic_timestamp=when,
                 wall_timestamp=self._wall_clock(),
             )
@@ -746,20 +779,26 @@ class TailRLCollectionSession:
                     f"controller confirmed request {confirmation.request_id}, "
                     f"but pending request is {pending.request_id}"
                 )
-            boundary_observation_ref = None
+            boundary_observation_ref = self._boundary_observation_by_request.get(confirmation.request_id)
             if (
                 confirmation.target_state is ControlState.HUMAN
                 and pending.attempt_number not in self._autonomous_boundary_by_attempt
             ):
-                if boundary_observation_provider is None:
+                if boundary_observation_ref is None and boundary_observation_provider is None:
                     raise ValueError(
                         "the first effective HUMAN transition requires an exact autonomous "
                         "boundary observation provider"
                     )
-                boundary_observation_ref = self._validate_boundary_observation_ref(
-                    boundary_observation_provider(),
-                    expected_inference_index=confirmation.effective_command_seq,
-                )
+                if boundary_observation_ref is None:
+                    boundary_observation_ref = self._validate_boundary_observation_ref(
+                        boundary_observation_provider(),
+                        expected_inference_index=confirmation.effective_command_seq,
+                    )
+                else:
+                    boundary_observation_ref = self._validate_boundary_observation_ref(
+                        boundary_observation_ref,
+                        expected_inference_index=confirmation.effective_command_seq,
+                    )
             # The request boundary already invalidated the old chunk.  On
             # return to POLICY, InterventionStateMachine additionally enforces
             # a post-boundary observation before a new inference is installed.
@@ -786,6 +825,7 @@ class TailRLCollectionSession:
             )
             self._controller.confirmation_applied(confirmation)
             self._control_generation_by_request.pop(confirmation.request_id, None)
+            self._boundary_observation_by_request.pop(confirmation.request_id, None)
             return confirmation
 
     def _validate_boundary_observation_ref(

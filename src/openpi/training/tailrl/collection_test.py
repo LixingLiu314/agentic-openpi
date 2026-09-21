@@ -288,6 +288,39 @@ def test_first_human_ack_requires_boundary_observation_before_becoming_effective
     assert controller.poll_confirmation() is None
 
 
+def test_takeover_boundary_is_frozen_before_hardware_request_and_reused_at_ack(tmp_path):
+    clock = _Clock()
+    controller = MockControllerAdapter(clock=clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    captures = 0
+
+    def capture_before_request():
+        nonlocal captures
+        captures += 1
+        assert controller.pending_requests == ()
+        return _observation_ref(boundary=True)
+
+    request = session.request_takeover(
+        timestamp=clock.advance(),
+        boundary_observation_provider=capture_before_request,
+    )
+
+    assert captures == 1
+    assert controller.pending_requests == (request,)
+    controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=request.requested_command_seq,
+    )
+    applied = session.poll_controller()
+
+    assert applied is not None
+    assert captures == 1
+    assert session.snapshot().autonomous_boundary_observation_ref == _observation_ref(boundary=True)
+    requested = next(record for record in _records(tmp_path) if record["record_type"] == "control_requested")
+    assert requested["autonomous_boundary_observation_ref"] == _observation_ref(boundary=True)
+
+
 def test_mock_controller_rejects_committing_a_different_confirmation():
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)

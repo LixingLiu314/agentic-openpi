@@ -180,19 +180,28 @@ def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_pa
     runner._running.set()
     runner._broker = None
     runner._on_event = lambda kind, payload: events.append((kind, payload))
-    runner._capture_autonomous_boundary_observation = (
-        lambda: LosslessObservationStore(tmp_path / "transition-boundary")
-        .write(
-            {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
-            kind="autonomous_boundary_round-1/episode-0000",
-            inference_index=0,
-            identity=session.current_identity.log_context(),
+    boundary_capture_count = 0
+
+    def capture_boundary():
+        nonlocal boundary_capture_count
+        boundary_capture_count += 1
+        return (
+            LosslessObservationStore(tmp_path / "transition-boundary")
+            .write(
+                {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
+                kind="autonomous_boundary_round-1/episode-0000",
+                inference_index=0,
+                identity=session.current_identity.log_context(),
+            )
+            .to_dict()
         )
-        .to_dict()
-    )
+
+    runner._capture_autonomous_boundary_observation = capture_boundary
+    runner._tailrl_pending_takeover_boundary_ref = None
 
     runner.request_tailrl_takeover()
 
+    assert boundary_capture_count == 1
     assert runner._tailrl_transition_hold_evt.is_set()
     assert session.snapshot().state.value == "transition"
     assert session.state_machine.next_command_id == 0
@@ -202,6 +211,8 @@ def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_pa
         effective_command_seq=session.state_machine.next_command_id,
     )
     assert runner._poll_tailrl_controller()
+    assert boundary_capture_count == 1
+    assert runner._tailrl_pending_takeover_boundary_ref is None
     assert not runner._tailrl_transition_hold_evt.is_set()
     assert session.snapshot().state.value == "human"
     assert any(kind == "tailrl_status" for kind, _ in events)
