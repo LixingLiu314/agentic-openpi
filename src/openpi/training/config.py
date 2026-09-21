@@ -981,10 +981,10 @@ _CONFIGS = [
             use_delta_joint_actions=True,
             adapt_to_pi=True,
             base_config=DataConfig(
-                local_root=(
-                    "/media/raid/workspace/surongpeng/ws_lixing/openpi-RL/"
-                    "Datasets/building_block-2_lerobot"
-                ),
+                # The launchers change into the checkout root before loading
+                # data, so this remains valid when the repository is copied to
+                # the AgileX computer.
+                local_root="./Datasets/building_block-2_lerobot",
                 prompt_from_task=True,
             ),
             repack_transforms=_transforms.Group(
@@ -1015,7 +1015,9 @@ _CONFIGS = [
             decay_steps=2_500,
             decay_lr=2.5e-6,
         ),
-        policy_metadata={"reset_pose": [0, -1.5, 1.5, 0, 0, 0]},
+        # The 50 building-block demonstrations start at the Piper zero pose;
+        # do not reuse the legacy banana-task reset posture above.
+        policy_metadata={"reset_pose": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
     ),
     # Eggplant+potato baseline (ignores subtask key in dataset).
     # Symlink: ln -sfn <project_root>/Datasets/eggplant_potato_gripper_binary $HF_HOME/lerobot/lixing/aloha_eggplant_potato
