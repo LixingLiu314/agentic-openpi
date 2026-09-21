@@ -76,6 +76,16 @@ DEFAULT_GRIPPER_CLOSE: float = PIPER_GRIPPER_MIN_M
 # are almost certainly degrees, corrupt data, or a transform-space action.
 MAX_ABS_JOINT_RAD = 2.0 * math.pi
 
+CAPTURE_TIMING_SCHEMA_VERSION = "piper_capture_timing_v1"
+CAPTURE_BUNDLE_SEMANTICS = "latest_sample_bundle_not_hardware_synchronized"
+_CAPTURE_SOURCE_NAMES = (
+    "cam_high",
+    "cam_left_wrist",
+    "cam_right_wrist",
+    "puppet_left_js",
+    "puppet_right_js",
+)
+
 
 @dataclass(frozen=True)
 class _RosBindings:
@@ -162,6 +172,32 @@ def _validate_side_feedback(value: Any, *, name: str) -> np.ndarray:
     return side.astype(np.float32)
 
 
+def _header_stamp_seconds(message: Any) -> float | None:
+    """Return a finite ROS header stamp in seconds, or ``None`` when absent.
+
+    ROS 1 ``genpy.Time`` exposes ``to_sec()``, while the small fakes used by
+    contract tests often expose either a number or ``secs``/``nsecs``.  Header
+    time is audit evidence only: freshness always uses this process's monotonic
+    receipt clock and therefore does not require RTC/NTP synchronisation.
+    """
+
+    header = getattr(message, "header", None)
+    stamp = getattr(header, "stamp", None)
+    if stamp is None:
+        return None
+    try:
+        to_sec = getattr(stamp, "to_sec", None)
+        if callable(to_sec):
+            value = float(to_sec())
+        elif hasattr(stamp, "secs"):
+            value = float(stamp.secs) + float(getattr(stamp, "nsecs", 0)) * 1e-9
+        else:
+            value = float(stamp)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def validate_action14(action: Any) -> np.ndarray:
     """Validate and return one absolute, left-first Piper command as float32.
 
@@ -200,7 +236,11 @@ class PiperRealEnv:
        "qvel":   np.ndarray (14,) float32  — zero-padded if driver omits velocity
        "images": {"cam_high":        (H, W, 3) uint8 RGB
                   "cam_left_wrist":  (H, W, 3) uint8 RGB
-                  "cam_right_wrist": (H, W, 3) uint8 RGB}}
+                  "cam_right_wrist": (H, W, 3) uint8 RGB}
+       "capture_timing": strict-JSON monotonic receipt/header audit metadata}
+
+    ``capture_timing`` describes a latest-sample bundle.  It is not a claim
+    that the camera and joint messages were sampled synchronously in hardware.
     """
 
     def __init__(
@@ -223,6 +263,7 @@ class PiperRealEnv:
         ros_disable_signals: bool = False,
         dry_run: bool = False,
         _ros_bindings: _RosBindings | None = None,
+        _monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         reset = DEFAULT_RESET_POSITION if reset_position is None else reset_position
         self._reset_position = _validate_arm_vector(reset, name="reset_position").tolist()
@@ -240,12 +281,14 @@ class PiperRealEnv:
         self._joint_state_type = bindings.joint_state_type
         self._bridge = bindings.bridge_factory()
         self._lock = threading.Lock()
+        self._monotonic = _monotonic
 
         self._img_high: np.ndarray | None = None
         self._img_left: np.ndarray | None = None
         self._img_right: np.ndarray | None = None
         self._js_left: Any | None = None
         self._js_right: Any | None = None
+        self._source_timing: dict[str, tuple[float, float | None] | None] = dict.fromkeys(_CAPTURE_SOURCE_NAMES)
         self._topic_names = {
             "cam_high": img_front_topic,
             "cam_left_wrist": img_left_topic,
@@ -295,24 +338,42 @@ class PiperRealEnv:
     # ------------------------------------------------------------------ #
 
     def _cb_img_high(self, msg: Any) -> None:
+        receipt = float(self._monotonic())
+        header = _header_stamp_seconds(msg)
+        image = self._bridge.imgmsg_to_cv2(msg, "rgb8")
         with self._lock:
-            self._img_high = self._bridge.imgmsg_to_cv2(msg, "rgb8")
+            self._img_high = image
+            self._source_timing["cam_high"] = (receipt, header)
 
     def _cb_img_left(self, msg: Any) -> None:
+        receipt = float(self._monotonic())
+        header = _header_stamp_seconds(msg)
+        image = self._bridge.imgmsg_to_cv2(msg, "rgb8")
         with self._lock:
-            self._img_left = self._bridge.imgmsg_to_cv2(msg, "rgb8")
+            self._img_left = image
+            self._source_timing["cam_left_wrist"] = (receipt, header)
 
     def _cb_img_right(self, msg: Any) -> None:
+        receipt = float(self._monotonic())
+        header = _header_stamp_seconds(msg)
+        image = self._bridge.imgmsg_to_cv2(msg, "rgb8")
         with self._lock:
-            self._img_right = self._bridge.imgmsg_to_cv2(msg, "rgb8")
+            self._img_right = image
+            self._source_timing["cam_right_wrist"] = (receipt, header)
 
     def _cb_jsl(self, msg: Any) -> None:
+        receipt = float(self._monotonic())
+        header = _header_stamp_seconds(msg)
         with self._lock:
             self._js_left = msg
+            self._source_timing["puppet_left_js"] = (receipt, header)
 
     def _cb_jsr(self, msg: Any) -> None:
+        receipt = float(self._monotonic())
+        header = _header_stamp_seconds(msg)
         with self._lock:
             self._js_right = msg
+            self._source_timing["puppet_right_js"] = (receipt, header)
 
     # ------------------------------------------------------------------ #
     # Internal helpers
@@ -374,8 +435,14 @@ class PiperRealEnv:
 
     def _snapshot(
         self,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float], list[float], list[float], list[float]]:
-        """Atomically copy all sensor data to avoid cross-field timestamp skew."""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float], list[float], list[float], list[float], dict[str, Any]]:
+        """Copy the latest sample from every source and expose its timing.
+
+        Locking makes the Python bundle internally consistent, but it does not
+        make the underlying camera/joint measurements simultaneous.  The
+        returned receipt ages/skew make that distinction explicit and allow the
+        TailRL runner to reject unsafe samples without relying on wall clocks.
+        """
         with self._lock:
             high = self._img_high.copy()
             left = self._img_left.copy()
@@ -384,7 +451,35 @@ class PiperRealEnv:
             jsr_pos = list(self._js_right.position)
             jsl_vel = list(self._js_left.velocity) if self._js_left.velocity else []
             jsr_vel = list(self._js_right.velocity) if self._js_right.velocity else []
-        return high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel
+            source_timing = dict(self._source_timing)
+            # Timestamp after copying so source ages conservatively include the
+            # local work required to materialise this exact bundle.
+            snapshot_monotonic = float(self._monotonic())
+        if not math.isfinite(snapshot_monotonic):
+            raise RuntimeError("monotonic clock returned a non-finite snapshot timestamp")
+        if any(value is None for value in source_timing.values()):
+            missing = sorted(name for name, value in source_timing.items() if value is None)
+            raise RuntimeError(f"sensor timing is unavailable for ready sources: {missing}")
+        receipts = [value[0] for value in source_timing.values() if value is not None]
+        if not all(math.isfinite(receipt) for receipt in receipts):
+            raise RuntimeError("monotonic clock returned a non-finite source receipt timestamp")
+        sources = {
+            name: {
+                "receipt_monotonic_seconds": float(value[0]),
+                "ros_header_stamp_seconds": value[1],
+                "age_seconds": float(snapshot_monotonic - value[0]),
+            }
+            for name, value in source_timing.items()
+            if value is not None
+        }
+        capture_timing = {
+            "schema_version": CAPTURE_TIMING_SCHEMA_VERSION,
+            "bundle_semantics": CAPTURE_BUNDLE_SEMANTICS,
+            "snapshot_monotonic_seconds": snapshot_monotonic,
+            "sources": sources,
+            "max_receipt_skew_seconds": float(max(receipts) - min(receipts)),
+        }
+        return high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel, capture_timing
 
     # Piper joint names expected by the arm driver
     _JOINT_NAMES: ClassVar[list[str]] = [
@@ -430,7 +525,7 @@ class PiperRealEnv:
     # ------------------------------------------------------------------ #
 
     def get_observation(self) -> dict:
-        high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel = self._snapshot()
+        high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel, capture_timing = self._snapshot()
         obs = collections.OrderedDict()
         obs["qpos"] = self._build_state14(jsl_pos, jsr_pos)
         obs["qvel"] = self._build_vel14(jsl_vel, jsr_vel)
@@ -439,6 +534,7 @@ class PiperRealEnv:
             "cam_left_wrist": left,
             "cam_right_wrist": right,
         }
+        obs["capture_timing"] = capture_timing
         return obs
 
     def get_reward(self) -> float:
@@ -455,7 +551,7 @@ class PiperRealEnv:
         move_time: float,
     ) -> None:
         """Linearly interpolate both arms from current qpos to target."""
-        _, _, _, jsl_pos, jsr_pos, _, _ = self._snapshot()
+        _, _, _, jsl_pos, jsr_pos, _, _, _ = self._snapshot()
         curr_qpos = self._build_state14(jsl_pos, jsr_pos)
 
         curr_left_arm = curr_qpos[LEFT_ARM_SLICE]

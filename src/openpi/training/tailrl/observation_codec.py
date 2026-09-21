@@ -209,6 +209,7 @@ class LosslessObservationStore:
         kind: str,
         inference_index: int,
         identity: Mapping[str, Any],
+        audit_metadata: Mapping[str, Any] | None = None,
     ) -> ObservationArtifactRef:
         if not isinstance(payload, Mapping):
             raise ObservationArtifactCodecError("wire payload must be a mapping")
@@ -219,6 +220,7 @@ class LosslessObservationStore:
         arrays: dict[str, np.ndarray] = {}
         payload_node = _encode_payload(payload, arrays)
         identity_json = _strict_json(dict(identity), "identity")
+        audit_json = _strict_json(dict(audit_metadata or {}), "audit_metadata")
         stem = f"{inference_index:08d}_{_safe_component(kind)}"
         npz_path = self.root / f"{stem}.npz"
         manifest_path = self.root / f"{stem}.manifest.json"
@@ -237,6 +239,11 @@ class LosslessObservationStore:
                 "kind": kind.strip(),
                 "inference_index": inference_index,
                 "identity": identity_json,
+                # Audit-only metadata deliberately stays outside ``payload``:
+                # training and policy readers decode exactly the same model
+                # mapping as before.  The reference's manifest SHA-256 covers
+                # this field along with the payload description and identity.
+                "audit_metadata": audit_json,
                 "npz_file": npz_path.name,
                 "npz_sha256": npz_digest,
                 "payload": payload_node,
@@ -283,6 +290,54 @@ class LosslessObservationStore:
     ) -> dict[str, Any]:
         """Load after cross-checking the reference, manifest, and optional log identity."""
 
+        _, manifest, npz_path = LosslessObservationStore._verified_manifest(
+            reference,
+            expected_identity=expected_identity,
+        )
+        try:
+            with np.load(npz_path, allow_pickle=False) as archive:
+                expected_keys = set(manifest.get("array_keys", []))
+                if set(archive.files) != expected_keys:
+                    raise ObservationArtifactIntegrityError("observation NPZ array keys differ from manifest")
+                arrays = {key: archive[key] for key in archive.files}
+        except (OSError, ValueError) as exc:
+            raise ObservationArtifactIntegrityError("observation NPZ cannot be decoded without pickle") from exc
+        payload = _decode_payload(manifest.get("payload", {}), arrays)
+        if not isinstance(payload, dict):
+            raise ObservationArtifactIntegrityError("decoded observation payload is not a mapping")
+        return payload
+
+    @staticmethod
+    def load_audit_metadata(
+        reference: ObservationArtifactRef | Mapping[str, Any],
+        *,
+        expected_identity: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return integrity-verified audit metadata without changing payload decoding.
+
+        Legacy manifests without the optional field decode as an empty mapping.
+        Both the NPZ and manifest hashes are checked before metadata is exposed.
+        """
+
+        _, manifest, _ = LosslessObservationStore._verified_manifest(
+            reference,
+            expected_identity=expected_identity,
+        )
+        audit_metadata = manifest.get("audit_metadata", {})
+        if not isinstance(audit_metadata, Mapping):
+            raise ObservationArtifactIntegrityError("observation manifest audit_metadata is malformed")
+        try:
+            strict = _strict_json(dict(audit_metadata), "audit_metadata")
+        except ObservationArtifactCodecError as exc:
+            raise ObservationArtifactIntegrityError("observation manifest audit_metadata is not strict JSON") from exc
+        return dict(strict)
+
+    @staticmethod
+    def _verified_manifest(
+        reference: ObservationArtifactRef | Mapping[str, Any],
+        *,
+        expected_identity: Mapping[str, Any] | None,
+    ) -> tuple[ObservationArtifactRef, dict[str, Any], pathlib.Path]:
         if not isinstance(reference, ObservationArtifactRef):
             reference = ObservationArtifactRef.from_dict(reference)
         if reference.codec_version != OBSERVATION_CODEC_VERSION:
@@ -300,6 +355,8 @@ class LosslessObservationStore:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ObservationArtifactIntegrityError("observation manifest is not valid JSON") from exc
+        if not isinstance(manifest, dict):
+            raise ObservationArtifactIntegrityError("observation manifest root is not a mapping")
         if manifest.get("codec_version") != OBSERVATION_CODEC_VERSION:
             raise ObservationArtifactIntegrityError("observation manifest codec mismatch")
         if manifest.get("kind") != reference.kind:
@@ -313,6 +370,13 @@ class LosslessObservationStore:
         manifest_identity = manifest.get("identity")
         if not isinstance(manifest_identity, Mapping):
             raise ObservationArtifactIntegrityError("observation manifest identity is malformed")
+        audit_metadata = manifest.get("audit_metadata", {})
+        if not isinstance(audit_metadata, Mapping):
+            raise ObservationArtifactIntegrityError("observation manifest audit_metadata is malformed")
+        try:
+            _strict_json(dict(audit_metadata), "audit_metadata")
+        except ObservationArtifactCodecError as exc:
+            raise ObservationArtifactIntegrityError("observation manifest audit_metadata is not strict JSON") from exc
         if expected_identity is not None:
             expected = _strict_json(dict(expected_identity), "expected_identity")
             mismatched = {
@@ -324,18 +388,7 @@ class LosslessObservationStore:
                 raise ObservationArtifactIntegrityError(
                     f"observation manifest identity differs from expected log identity: {mismatched}"
                 )
-        try:
-            with np.load(npz_path, allow_pickle=False) as archive:
-                expected_keys = set(manifest.get("array_keys", []))
-                if set(archive.files) != expected_keys:
-                    raise ObservationArtifactIntegrityError("observation NPZ array keys differ from manifest")
-                arrays = {key: archive[key] for key in archive.files}
-        except (OSError, ValueError) as exc:
-            raise ObservationArtifactIntegrityError("observation NPZ cannot be decoded without pickle") from exc
-        payload = _decode_payload(manifest.get("payload", {}), arrays)
-        if not isinstance(payload, dict):
-            raise ObservationArtifactIntegrityError("decoded observation payload is not a mapping")
-        return payload
+        return reference, manifest, npz_path
 
 
 __all__ = [

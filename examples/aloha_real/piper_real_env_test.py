@@ -9,8 +9,9 @@ from examples.aloha_real import piper_real_env
 
 
 class _FakeImage:
-    def __init__(self, value: int) -> None:
+    def __init__(self, value: int, stamp=None) -> None:
         self.array = np.full((2, 3, 3), value, dtype=np.uint8)
+        self.header = SimpleNamespace(stamp=stamp)
 
 
 class _FakeJointState:
@@ -94,7 +95,7 @@ class _FakeRos:
         del args
 
 
-def _make_env(*, dry_run: bool = False, **kwargs):
+def _make_env(*, dry_run: bool = False, monotonic=None, **kwargs):
     ros = _FakeRos()
     bindings = piper_real_env._RosBindings(  # noqa: SLF001 - explicit pure-CPU dependency injection
         api=ros,
@@ -107,6 +108,7 @@ def _make_env(*, dry_run: bool = False, **kwargs):
         dry_run=dry_run,
         topic_wait_timeout=0.0,
         _ros_bindings=bindings,
+        **({} if monotonic is None else {"_monotonic": monotonic}),
         **kwargs,
     )
     return environment, ros
@@ -234,3 +236,44 @@ def test_close_is_idempotent_with_fake_ros() -> None:
 
     assert all(handle.unregistered for handle in subscribers)
     assert all(handle.unregistered for handle in publishers)
+
+
+def test_observation_exposes_monotonic_latest_sample_bundle_timing() -> None:
+    ticks = iter([10.00, 10.01, 10.02, 10.03, 10.04, 10.10])
+    environment, _ = _make_env(monotonic=lambda: next(ticks))
+
+    observation = environment.get_observation()
+
+    timing = observation["capture_timing"]
+    assert timing["schema_version"] == "piper_capture_timing_v1"
+    assert timing["bundle_semantics"] == "latest_sample_bundle_not_hardware_synchronized"
+    assert timing["snapshot_monotonic_seconds"] == pytest.approx(10.10)
+    assert list(timing["sources"]) == [
+        "cam_high",
+        "cam_left_wrist",
+        "cam_right_wrist",
+        "puppet_left_js",
+        "puppet_right_js",
+    ]
+    receipts = [source["receipt_monotonic_seconds"] for source in timing["sources"].values()]
+    assert receipts == sorted(receipts)
+    assert timing["sources"]["cam_high"]["age_seconds"] == pytest.approx(0.10)
+    assert timing["sources"]["puppet_right_js"]["age_seconds"] == pytest.approx(0.06)
+    assert timing["max_receipt_skew_seconds"] == pytest.approx(0.04)
+    assert all(source["ros_header_stamp_seconds"] is None for source in timing["sources"].values())
+
+
+def test_callbacks_record_available_ros_headers_without_using_them_for_age() -> None:
+    ticks = iter([20.00, 20.01, 20.02, 20.03, 20.04, 20.10, 20.11])
+    environment, ros = _make_env(monotonic=lambda: next(ticks))
+    ros_stamp = SimpleNamespace(secs=123, nsecs=456_000_000)
+    environment._cb_img_high(_FakeImage(9, stamp=ros_stamp))  # noqa: SLF001 - callback contract
+    environment._cb_jsl(_FakeJointState([0.0] * 7, [0.0] * 7))  # noqa: SLF001
+
+    # Supply snapshot time after the two explicit callbacks above.
+    environment._monotonic = lambda: 20.20  # noqa: SLF001 - deterministic timing contract
+    timing = environment.get_observation()["capture_timing"]
+
+    assert timing["sources"]["cam_high"]["ros_header_stamp_seconds"] == pytest.approx(123.456)
+    assert timing["sources"]["puppet_left_js"]["ros_header_stamp_seconds"] is None
+    assert timing["sources"]["cam_high"]["age_seconds"] == pytest.approx(0.10)

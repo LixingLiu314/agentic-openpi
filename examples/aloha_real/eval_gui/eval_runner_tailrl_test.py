@@ -15,10 +15,12 @@ from examples.aloha_real.eval_gui.eval_runner import EvalRunner
 from examples.aloha_real.eval_gui.eval_runner import RunnerConfig
 from examples.aloha_real.eval_gui.eval_runner import TailRLCollectionProtocolError
 from examples.aloha_real.eval_gui.eval_runner import _accept_tailrl_policy_action
+from examples.aloha_real.eval_gui.eval_runner import _action_conversion_with_capture_timing
 from examples.aloha_real.eval_gui.eval_runner import _build_controller_adapter
 from examples.aloha_real.eval_gui.eval_runner import _build_observation_audit_reference
 from examples.aloha_real.eval_gui.eval_runner import _environment_command_topics
 from examples.aloha_real.eval_gui.eval_runner import _tailrl_session_status
+from examples.aloha_real.eval_gui.eval_runner import _validate_capture_timing
 from examples.aloha_real.eval_gui.eval_runner import _validate_tailrl_server_metadata
 from openpi.training.tailrl.collection import TAILRL_ACTION_LAYOUT
 from openpi.training.tailrl.collection import JsonlCollectionLogger
@@ -83,6 +85,35 @@ class _CapabilityAdapter:
         if not self.with_hold:
             raise AssertionError("hold should be treated as unavailable")
         self.lifecycle.append(f"hold:{reason}")
+
+
+def _capture_timing(
+    *,
+    snapshot: float = 100.0,
+    receipt_offsets: tuple[float, ...] = (0.01, 0.02, 0.03, 0.04, 0.05),
+) -> dict[str, object]:
+    names = (
+        "cam_high",
+        "cam_left_wrist",
+        "cam_right_wrist",
+        "puppet_left_js",
+        "puppet_right_js",
+    )
+    receipts = [snapshot - offset for offset in receipt_offsets]
+    return {
+        "schema_version": "piper_capture_timing_v1",
+        "bundle_semantics": "latest_sample_bundle_not_hardware_synchronized",
+        "snapshot_monotonic_seconds": snapshot,
+        "sources": {
+            name: {
+                "receipt_monotonic_seconds": receipt,
+                "ros_header_stamp_seconds": None if index == 0 else 1_700_000_000.0 + index,
+                "age_seconds": snapshot - receipt,
+            }
+            for index, (name, receipt) in enumerate(zip(names, receipts, strict=True))
+        },
+        "max_receipt_skew_seconds": max(receipts) - min(receipts),
+    }
 
 
 class _Clock:
@@ -316,6 +347,42 @@ def test_controller_factory_is_opt_in_and_piper_uses_independent_policy_topics()
     )
 
 
+def test_ordinary_eval_does_not_require_capture_timing_or_change_wire_payload() -> None:
+    expected_payload = {"state": np.zeros(14, dtype=np.float32), "images": {}, "prompt": "ordinary"}
+
+    class _Handler:
+        def build_obs(self, raw_obs, runtime):
+            del raw_obs, runtime
+            return expected_payload
+
+    class _Policy:
+        def infer(self, payload):
+            assert payload is expected_payload
+            assert "capture_timing" not in payload
+            return {"actions": np.zeros(14, dtype=np.float32)}
+
+    class _Runner:
+        _pending_dump = False
+        _tailrl_session = None
+
+        @staticmethod
+        def _cache_latest_model_input(payload, raw_obs):
+            del payload, raw_obs
+            return 0
+
+    adapter = _eval_runner._BrokerAdapter(  # noqa: SLF001 - ordinary-eval wire contract
+        _Policy(),
+        _Handler(),
+        threading.Lock(),
+        object(),
+        _Runner(),
+    )
+
+    result = adapter.infer({"qpos": np.zeros(14), "images": {}})
+
+    np.testing.assert_array_equal(result["actions"], np.zeros(14, dtype=np.float32))
+
+
 def test_piper_dry_run_fails_before_policy_env_or_bridge_connect(monkeypatch):
     controller = _CapabilityAdapter()
 
@@ -376,7 +443,7 @@ def test_runner_connects_and_closes_controller_once_before_ros_env(monkeypatch, 
 
     class _Env:
         def get_observation(self):
-            return {"qpos": np.zeros(14), "images": {}}
+            return {"qpos": np.zeros(14), "images": {}, "capture_timing": _capture_timing()}
 
         def close(self) -> None:
             lifecycle.append("env_close")
@@ -731,6 +798,60 @@ def test_collection_rejects_ordinary_server_metadata() -> None:
         _validate_tailrl_server_metadata({**metadata, "tailrl_max_executed_action_horizon": 26})
 
 
+def test_capture_timing_accepts_missing_headers_but_rejects_stale_or_skewed_bundles() -> None:
+    raw_obs = {"capture_timing": _capture_timing()}
+    validated = _validate_capture_timing(
+        raw_obs,
+        max_age_seconds=0.25,
+        max_skew_seconds=0.10,
+    )
+    assert validated == raw_obs["capture_timing"]
+    assert validated is not raw_obs["capture_timing"]
+    assert validated["sources"]["cam_high"]["ros_header_stamp_seconds"] is None
+
+    stale = {"capture_timing": _capture_timing(receipt_offsets=(0.01, 0.02, 0.03, 0.04, 0.30))}
+    with pytest.raises(TailRLCollectionProtocolError, match="stale"):
+        _validate_capture_timing(stale, max_age_seconds=0.25, max_skew_seconds=1.0)
+
+    skewed = {"capture_timing": _capture_timing(receipt_offsets=(0.01, 0.02, 0.03, 0.04, 0.20))}
+    with pytest.raises(TailRLCollectionProtocolError, match="skew"):
+        _validate_capture_timing(skewed, max_age_seconds=1.0, max_skew_seconds=0.10)
+
+
+def test_policy_artifact_and_action_conversion_share_capture_timing_without_model_leak(tmp_path) -> None:
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _active_session(tmp_path)
+    runner._tailrl_observation_store = LosslessObservationStore(tmp_path / "policy-observations")
+    runner._cfg = RunnerConfig()
+    timing = _capture_timing(snapshot=300.0)
+    raw_obs = {
+        "images": {"cam_high": np.zeros((2, 2, 3), dtype=np.uint8)},
+        "qpos": np.zeros(14, dtype=np.float32),
+        "capture_timing": timing,
+    }
+    model_payload = {
+        "images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)},
+        "state": np.zeros(14, dtype=np.float32),
+        "prompt": "test",
+    }
+
+    reference = runner._write_policy_observation_artifact(
+        model_payload,
+        raw_obs=raw_obs,
+        inference_index=0,
+    )
+    identity = runner._tailrl_session.current_identity.log_context()
+    decoded = LosslessObservationStore.load_verified(reference, expected_identity=identity)
+    audit = LosslessObservationStore.load_audit_metadata(reference, expected_identity=identity)
+    conversion = _action_conversion_with_capture_timing({"name": "numpy_float32"}, timing)
+
+    assert "capture_timing" not in decoded
+    assert decoded.keys() == model_payload.keys()
+    assert audit["capture_timing"] == timing
+    assert conversion["capture_timing"] == audit["capture_timing"]
+    runner._tailrl_session.close()
+
+
 def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path) -> None:
     session = _active_session(tmp_path)
     first = _policy_result(tmp_path)
@@ -818,12 +939,14 @@ def test_each_human_control_offset_gets_an_independent_lossless_payload(tmp_path
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = _active_session(tmp_path)
     runner._tailrl_observation_store = LosslessObservationStore(tmp_path / "human_observations")
+    runner._cfg = RunnerConfig()
     runner._handler_lock = threading.Lock()
     runner._handler = _Handler()
     runner._runtime = object()
     raw_obs = {
         "images": {"base": np.arange(12, dtype=np.uint8).reshape(2, 2, 3)},
         "qpos": np.arange(14, dtype=np.float32),
+        "capture_timing": _capture_timing(),
     }
 
     runner._step_count = 4
@@ -837,8 +960,13 @@ def test_each_human_control_offset_gets_an_independent_lossless_payload(tmp_path
     assert first["npz_path"] != second["npz_path"]
     identity = runner._tailrl_session.current_identity.log_context()
     decoded = LosslessObservationStore.load_verified(second, expected_identity=identity)
+    audit = LosslessObservationStore.load_audit_metadata(second, expected_identity=identity)
     np.testing.assert_array_equal(decoded["images"]["base"], raw_obs["images"]["base"])
     np.testing.assert_array_equal(decoded["state"], raw_obs["qpos"])
+    assert "capture_timing" not in decoded
+    assert audit["capture_timing"] == raw_obs["capture_timing"]
+    human_conversion = _action_conversion_with_capture_timing({"name": "controller_adapter"}, raw_obs["capture_timing"])
+    assert human_conversion["capture_timing"] == audit["capture_timing"]
 
 
 def test_boundary_capture_uses_fresh_control_boundary_observation_and_stays_frozen(tmp_path) -> None:
@@ -859,16 +987,22 @@ def test_boundary_capture_uses_fresh_control_boundary_observation_and_stays_froz
             return {
                 "images": {"cam_high": self.observation["images"]["cam_high"].copy()},
                 "qpos": self.observation["qpos"].copy(),
+                "capture_timing": self.observation["capture_timing"],
             }
 
     frozen_image = np.arange(30, dtype=np.uint8).reshape(2, 5, 3)
     later_image = np.full((2, 5, 3), 255, dtype=np.uint8)
-    frozen_obs = {"images": {"cam_high": frozen_image}, "qpos": np.arange(14, dtype=np.float32)}
+    frozen_obs = {
+        "images": {"cam_high": frozen_image},
+        "qpos": np.arange(14, dtype=np.float32),
+        "capture_timing": _capture_timing(snapshot=200.0),
+    }
     session = _active_session(tmp_path)
     controller = session.controller
     runner = object.__new__(EvalRunner)
     runner._tailrl_session = session
     runner._tailrl_observation_store = LosslessObservationStore(tmp_path / "boundary-artifacts")
+    runner._cfg = RunnerConfig()
     runner._handler_lock = threading.Lock()
     runner._handler = _Handler()
     runner._runtime = object()
@@ -890,17 +1024,23 @@ def test_boundary_capture_uses_fresh_control_boundary_observation_and_stays_froz
         frozen_ref,
         expected_identity=session.current_identity.log_context(),
     )
+    audit = LosslessObservationStore.load_audit_metadata(
+        frozen_ref,
+        expected_identity=session.current_identity.log_context(),
+    )
     np.testing.assert_array_equal(
         decoded["images"]["cam_high"],
         np.transpose(frozen_image, (2, 0, 1)),
     )
     np.testing.assert_array_equal(runner._tailrl_boundary_preview_image, frozen_image)
+    assert audit["capture_timing"] == frozen_obs["capture_timing"]
 
     # Changing both the environment and the GUI/live cache cannot mutate the
     # evidence later shown to the annotator.
     runner._env.observation = {
         "images": {"cam_high": later_image},
         "qpos": np.full(14, 77, dtype=np.float32),
+        "capture_timing": _capture_timing(snapshot=201.0),
     }
     runner._latest_obs = runner._env.get_observation()
     np.testing.assert_array_equal(runner._tailrl_boundary_preview_image, frozen_image)

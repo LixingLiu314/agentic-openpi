@@ -130,3 +130,64 @@ def test_object_arrays_are_never_pickled(tmp_path) -> None:
             inference_index=0,
             identity=_identity(),
         )
+
+
+def test_audit_metadata_roundtrip_is_hashed_but_never_enters_payload(tmp_path) -> None:
+    store = LosslessObservationStore(tmp_path)
+    capture_timing = {
+        "schema_version": "piper_capture_timing_v1",
+        "bundle_semantics": "latest_sample_bundle_not_hardware_synchronized",
+        "snapshot_monotonic_seconds": 123.5,
+        "sources": {
+            "cam_high": {
+                "receipt_monotonic_seconds": 123.48,
+                "ros_header_stamp_seconds": None,
+                "age_seconds": 0.02,
+            }
+        },
+        "max_receipt_skew_seconds": 0.0,
+    }
+    reference = store.write(
+        _payload(),
+        kind="policy_inference",
+        inference_index=4,
+        identity=_identity(),
+        audit_metadata={"capture_timing": capture_timing},
+    )
+
+    decoded = store.load_verified(reference, expected_identity=_identity())
+    audit = store.load_audit_metadata(reference, expected_identity=_identity())
+
+    assert decoded.keys() == _payload().keys()
+    assert "capture_timing" not in decoded
+    assert audit == {"capture_timing": capture_timing}
+
+
+def test_audit_metadata_tamper_is_rejected_by_manifest_hash(tmp_path) -> None:
+    store = LosslessObservationStore(tmp_path)
+    reference = store.write(
+        _payload(),
+        kind="policy_inference",
+        inference_index=5,
+        identity=_identity(),
+        audit_metadata={"capture_timing": {"snapshot_monotonic_seconds": 10.0}},
+    )
+    manifest_path = tmp_path / "00000005_policy_inference.manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["audit_metadata"]["capture_timing"]["snapshot_monotonic_seconds"] = 99.0
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+
+    with pytest.raises(ObservationArtifactIntegrityError, match="manifest sha256"):
+        store.load_audit_metadata(reference)
+
+
+def test_audit_metadata_must_be_strict_json(tmp_path) -> None:
+    store = LosslessObservationStore(tmp_path)
+    with pytest.raises(ObservationArtifactCodecError, match="audit_metadata"):
+        store.write(
+            _payload(),
+            kind="policy_inference",
+            inference_index=6,
+            identity=_identity(),
+            audit_metadata={"bad": float("nan")},
+        )

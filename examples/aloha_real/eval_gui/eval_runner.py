@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import logging
+import math
 import pathlib
 import queue
 import shutil
@@ -52,10 +53,120 @@ _CONTINUOUS_VIDEO_CAMERAS: Dict[str, str] = {
     "left_wrist": "cam_left_wrist",
     "right_wrist": "cam_right_wrist",
 }
+_CAPTURE_TIMING_SCHEMA_VERSION = "piper_capture_timing_v1"
+_CAPTURE_BUNDLE_SEMANTICS = "latest_sample_bundle_not_hardware_synchronized"
+_CAPTURE_SOURCE_NAMES = frozenset(
+    {
+        "cam_high",
+        "cam_left_wrist",
+        "cam_right_wrist",
+        "puppet_left_js",
+        "puppet_right_js",
+    }
+)
 
 
 class TailRLCollectionProtocolError(RuntimeError):
     """Fail-closed error for a non-TailRL server or malformed policy decision."""
+
+
+class _TailRLCaptureTimingError(TailRLCollectionProtocolError):
+    """A latest-sample sensor bundle is missing or unsafe for collection."""
+
+
+def _finite_capture_number(value: Any, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _TailRLCaptureTimingError(f"capture_timing {name} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise _TailRLCaptureTimingError(f"capture_timing {name} must be a finite number")
+    return number
+
+
+def _validate_capture_timing(
+    raw_obs: Mapping[str, Any],
+    *,
+    max_age_seconds: float,
+    max_skew_seconds: float,
+) -> dict[str, Any]:
+    """Validate and detach monotonic latest-sample timing for TailRL evidence."""
+
+    max_age = _finite_capture_number(max_age_seconds, name="max_age_seconds threshold")
+    max_skew = _finite_capture_number(max_skew_seconds, name="max_skew_seconds threshold")
+    if max_age <= 0 or max_skew <= 0:
+        raise _TailRLCaptureTimingError("capture_timing thresholds must be greater than zero")
+    timing = raw_obs.get("capture_timing")
+    if not isinstance(timing, Mapping):
+        raise _TailRLCaptureTimingError("TailRL observation is missing capture_timing")
+    if timing.get("schema_version") != _CAPTURE_TIMING_SCHEMA_VERSION:
+        raise _TailRLCaptureTimingError(f"capture_timing schema_version must be {_CAPTURE_TIMING_SCHEMA_VERSION!r}")
+    if timing.get("bundle_semantics") != _CAPTURE_BUNDLE_SEMANTICS:
+        raise _TailRLCaptureTimingError(
+            "capture_timing must explicitly describe a latest-sample bundle, not hardware synchronisation"
+        )
+    snapshot = _finite_capture_number(
+        timing.get("snapshot_monotonic_seconds"),
+        name="snapshot_monotonic_seconds",
+    )
+    sources = timing.get("sources")
+    if not isinstance(sources, Mapping) or set(sources) != _CAPTURE_SOURCE_NAMES:
+        present = sorted(sources) if isinstance(sources, Mapping) else []
+        raise _TailRLCaptureTimingError(
+            f"capture_timing sources must be {sorted(_CAPTURE_SOURCE_NAMES)}, got {present}"
+        )
+
+    receipts: list[float] = []
+    for source_name in sorted(_CAPTURE_SOURCE_NAMES):
+        source = sources[source_name]
+        if not isinstance(source, Mapping):
+            raise _TailRLCaptureTimingError(f"capture_timing source {source_name!r} must be a mapping")
+        receipt = _finite_capture_number(
+            source.get("receipt_monotonic_seconds"),
+            name=f"sources.{source_name}.receipt_monotonic_seconds",
+        )
+        age = _finite_capture_number(source.get("age_seconds"), name=f"sources.{source_name}.age_seconds")
+        expected_age = snapshot - receipt
+        if expected_age < -1e-6:
+            raise _TailRLCaptureTimingError(f"capture_timing source {source_name!r} receipt is after the snapshot")
+        if age < 0 or not math.isclose(age, expected_age, rel_tol=0.0, abs_tol=1e-6):
+            raise _TailRLCaptureTimingError(
+                f"capture_timing source {source_name!r} age does not match snapshot minus receipt"
+            )
+        header = source.get("ros_header_stamp_seconds")
+        if header is not None:
+            _finite_capture_number(header, name=f"sources.{source_name}.ros_header_stamp_seconds")
+        if age > max_age:
+            raise _TailRLCaptureTimingError(
+                f"capture_timing source {source_name!r} is stale: {age:.6f}s > {max_age:.6f}s"
+            )
+        receipts.append(receipt)
+
+    reported_skew = _finite_capture_number(
+        timing.get("max_receipt_skew_seconds"),
+        name="max_receipt_skew_seconds",
+    )
+    computed_skew = max(receipts) - min(receipts)
+    if reported_skew < 0 or not math.isclose(reported_skew, computed_skew, rel_tol=0.0, abs_tol=1e-6):
+        raise _TailRLCaptureTimingError("capture_timing max_receipt_skew_seconds is inconsistent")
+    if computed_skew > max_skew:
+        raise _TailRLCaptureTimingError(
+            f"capture_timing receipt skew is too large: {computed_skew:.6f}s > {max_skew:.6f}s"
+        )
+    try:
+        # Round-tripping guarantees an immutable-by-convention, strict-JSON
+        # copy for both manifests and JSONL action conversion records.
+        return json.loads(json.dumps(timing, sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise _TailRLCaptureTimingError("capture_timing must be strict JSON") from exc
+
+
+def _action_conversion_with_capture_timing(
+    action_conversion: Mapping[str, Any],
+    capture_timing: Mapping[str, Any],
+) -> dict[str, Any]:
+    result = dict(action_conversion)
+    result["capture_timing"] = dict(capture_timing)
+    return result
 
 
 def _validate_tailrl_server_metadata(metadata: Mapping[str, Any]) -> dict[str, str | int]:
@@ -129,6 +240,12 @@ class RunnerConfig:
     tailrl_reset_confirmed: bool = False
     tailrl_reset_confirmed_by: str = "operator"
     tailrl_scoring_version: str = "staged_terminal_v1"
+    # TailRL rejects a latest-sample sensor bundle when any source is too old
+    # or the independently received sources are too far apart.  Ordinary eval
+    # does not apply these checks.  These are monotonic-clock thresholds and do
+    # not require RTC/NTP synchronisation.
+    tailrl_capture_max_age_seconds: float = 0.25
+    tailrl_capture_max_skew_seconds: float = 0.10
     # The real Piper bridge is opt-in.  Keeping this default unavailable
     # preserves ordinary eval and prevents a GUI checkbox from opening a
     # hardware socket by itself.
@@ -153,8 +270,7 @@ def _normalized_controller_backend(cfg: RunnerConfig) -> str:
         backend = "piper_bridge"
     if backend not in {"unavailable", "piper_bridge"}:
         raise ValueError(
-            "tailrl_controller_backend must be 'unavailable' or 'piper_bridge', "
-            f"got {cfg.tailrl_controller_backend!r}"
+            f"tailrl_controller_backend must be 'unavailable' or 'piper_bridge', got {cfg.tailrl_controller_backend!r}"
         )
     return backend
 
@@ -939,6 +1055,10 @@ class _BrokerAdapter:
     def infer(self, raw_obs):
         with self._handler_lock:
             payload = self._handler.build_obs(raw_obs, self._runtime)
+        if self._runner._tailrl_session is not None and "capture_timing" in payload:
+            raise TailRLCollectionProtocolError(
+                "capture_timing is audit-only and must not enter the policy/model payload"
+            )
         # Dump-on-demand: cheap snapshot of the post-repack payload + raw frames.
         if self._runner._pending_dump:
             try:
@@ -959,6 +1079,7 @@ class _BrokerAdapter:
                 )
             observation_ref = self._runner._write_policy_observation_artifact(
                 payload,
+                raw_obs=raw_obs,
                 inference_index=inference_index,
             )
         result = self._ws_policy.infer(payload)
@@ -1151,8 +1272,11 @@ class EvalRunner:
                 )
                 self._emit_tailrl_status("TailRL controller and collection session connected.")
 
+            initial_observation = self._env.get_observation()
+            if self._cfg.tailrl_collection:
+                self._tailrl_capture_timing(initial_observation)
             with self._obs_lock:
-                self._latest_obs = self._env.get_observation()
+                self._latest_obs = initial_observation
             with self._lifecycle_lock:
                 self._connected = True
                 self._connect_metadata = dict(metadata)
@@ -1384,9 +1508,7 @@ class EvalRunner:
         except Exception as exc:  # noqa: BLE001
             self._on_event("error", {"msg": f"Master-light confirmation failed: {exc}"})
             return
-        self._emit_tailrl_status(
-            "Operator confirmed the master arm is light; waiting for bridge commit readiness."
-        )
+        self._emit_tailrl_status("Operator confirmed the master arm is light; waiting for bridge commit readiness.")
 
     def request_tailrl_takeover(self) -> None:
         session = self._require_tailrl_session()
@@ -1615,9 +1737,7 @@ class EvalRunner:
                 return
             try:
                 if operation == "end":
-                    if not self._hold_independent_controller(
-                        f"episode ended: {payload['reason'].value}"
-                    ):
+                    if not self._hold_independent_controller(f"episode ended: {payload['reason'].value}"):
                         raise RuntimeError("independent HUMAN controller could not enter hold")
                     attempt = self._end_tailrl_attempt(session, payload["reason"])
                     self._running.clear()
@@ -1886,6 +2006,7 @@ class EvalRunner:
         self,
         payload: Mapping[str, Any],
         *,
+        raw_obs: Mapping[str, Any],
         inference_index: int,
     ) -> dict[str, Any]:
         """Persist the exact post-handler payload sent for a real POLICY inference."""
@@ -1895,13 +2016,22 @@ class EvalRunner:
         identity = session.current_identity
         if store is None or identity is None:
             raise TailRLCollectionProtocolError("TailRL lossless observation store/attempt identity is unavailable")
+        capture_timing = self._tailrl_capture_timing(raw_obs)
         reference = store.write(
             payload,
             kind="policy_inference",
             inference_index=inference_index,
             identity=identity.log_context(),
+            audit_metadata={"capture_timing": capture_timing},
         )
         return reference.to_dict()
+
+    def _tailrl_capture_timing(self, raw_obs: Mapping[str, Any]) -> dict[str, Any]:
+        return _validate_capture_timing(
+            raw_obs,
+            max_age_seconds=self._cfg.tailrl_capture_max_age_seconds,
+            max_skew_seconds=self._cfg.tailrl_capture_max_skew_seconds,
+        )
 
     def _write_human_observation_artifact(
         self,
@@ -1914,13 +2044,19 @@ class EvalRunner:
         identity = session.current_identity
         if store is None or identity is None:
             raise TailRLCollectionProtocolError("TailRL lossless observation store/attempt identity is unavailable")
+        capture_timing = self._tailrl_capture_timing(raw_obs)
         with self._handler_lock:
             payload = self._handler.build_obs(dict(raw_obs), self._runtime)
+        if "capture_timing" in payload:
+            raise TailRLCollectionProtocolError(
+                "capture_timing is audit-only and must not enter the policy/model payload"
+            )
         reference = store.write(
             payload,
             kind=f"human_control_{identity.episode_id}",
             inference_index=self._step_count,
             identity=identity.log_context(),
+            audit_metadata={"capture_timing": capture_timing},
         )
         return reference.to_dict()
 
@@ -1957,13 +2093,19 @@ class EvalRunner:
         identity = session.current_identity
         if store is None or identity is None:
             raise TailRLCollectionProtocolError("TailRL lossless observation store/attempt identity is unavailable")
+        capture_timing = self._tailrl_capture_timing(raw_obs)
         with self._handler_lock:
             payload = self._handler.build_obs(dict(raw_obs), self._runtime)
+        if "capture_timing" in payload:
+            raise TailRLCollectionProtocolError(
+                "capture_timing is audit-only and must not enter the policy/model payload"
+            )
         reference = store.write(
             payload,
             kind=f"autonomous_boundary_{identity.episode_id}",
             inference_index=session.state_machine.next_command_id,
             identity=identity.log_context(),
+            audit_metadata={"capture_timing": capture_timing},
         ).to_dict()
         decoded = _observation_codec.LosslessObservationStore.load_verified(
             reference,
@@ -2260,6 +2402,10 @@ class EvalRunner:
                     with self._env_lock:
                         raw_obs = self._env.get_observation()
                     observation_timestamp = time.monotonic()
+                    capture_timing = None
+                    if self._tailrl_session is not None:
+                        capture_timing = self._tailrl_capture_timing(raw_obs)
+                        observation_timestamp = capture_timing["snapshot_monotonic_seconds"]
                     with self._obs_lock:
                         self._latest_obs = raw_obs
 
@@ -2331,6 +2477,11 @@ class EvalRunner:
                             "input_dtype": str(raw_prediction.dtype),
                             "input_shape": list(raw_prediction.shape),
                         }
+                    if capture_timing is not None:
+                        action_conversion = _action_conversion_with_capture_timing(
+                            action_conversion,
+                            capture_timing,
+                        )
                     # An acknowledgement may arrive while preprocessing or
                     # inference is blocked.  Apply it at this final command
                     # boundary and discard the proposal from the old source.
@@ -2379,6 +2530,23 @@ class EvalRunner:
                 except _broker.StalePolicyResultError:
                     logger.info("Discarded a cancelled in-flight policy result")
                     continue
+                except _TailRLCaptureTimingError as e:
+                    logger.exception("TailRL rejected unsafe observation capture timing")
+                    if self._tailrl_session is not None:
+                        self._tailrl_session.record_collection_failure(
+                            str(e),
+                            stage="observation_capture_timing",
+                        )
+                        self._tailrl_session.cancel_active_policy_decision(reason="observation_capture_timing")
+                        self._hold_independent_controller("TailRL observation capture timing failure")
+                    if self._broker is not None:
+                        self._broker.cancel_pending()
+                    self._running.clear()
+                    self._on_event(
+                        "error",
+                        {"msg": f"TailRL fail-closed before robot command: {e}"},
+                    )
+                    continue
                 except TailRLCollectionProtocolError as e:
                     logger.exception("TailRL policy protocol rejected the command")
                     if self._tailrl_session is not None:
@@ -2387,6 +2555,7 @@ class EvalRunner:
                             chunk_metadata=failed_chunk_metadata,
                         )
                         self._tailrl_session.cancel_active_policy_decision(reason="policy_protocol_failure")
+                        self._hold_independent_controller("TailRL policy protocol failure")
                     if self._broker is not None:
                         self._broker.cancel_pending()
                     self._running.clear()
