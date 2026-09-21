@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from openpi.training.tailrl.collection import TAILRL_ACTION_LAYOUT
+from openpi.training.tailrl.collection import ControllerAdapter
 from openpi.training.tailrl.collection import ControllerConfirmation
 from openpi.training.tailrl.collection import ControllerUnavailableError
 from openpi.training.tailrl.collection import JsonlCollectionLogger
@@ -220,6 +221,18 @@ def test_unavailable_controller_never_turns_request_into_human(tmp_path):
     assert snapshot.state is ControlState.POLICY
     assert snapshot.pending_request_id is None
     assert broker.generation == 0
+
+
+def test_controller_capabilities_are_explicit_and_protocol_checked():
+    unavailable = UnavailableControllerAdapter()
+    mock = MockControllerAdapter()
+
+    assert isinstance(unavailable, ControllerAdapter)
+    assert isinstance(mock, ControllerAdapter)
+    assert not unavailable.executes_human_commands
+    assert not unavailable.supports_policy_return
+    assert not mock.executes_human_commands
+    assert mock.supports_policy_return
 
 
 def test_handover_is_not_effective_until_controller_ack_and_cancels_chunks(tmp_path):

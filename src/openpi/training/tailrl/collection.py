@@ -88,6 +88,28 @@ class ControllerAdapter(Protocol):
     @property
     def status(self) -> str: ...
 
+    @property
+    def executes_human_commands(self) -> bool:
+        """Whether HUMAN commands are executed out-of-process by the adapter."""
+
+        ...
+
+    @property
+    def supports_policy_return(self) -> bool:
+        """Whether this deployment supports a validated HUMAN -> POLICY handback."""
+
+        ...
+
+    def connect(self) -> None:
+        """Acquire controller resources before a collection session is opened."""
+
+        ...
+
+    def close(self) -> None:
+        """Release controller resources after the collection session is closed."""
+
+        ...
+
     def request_state_change(self, request: StateChangeRequest) -> None: ...
 
     def poll_confirmation(self) -> ControllerConfirmation | None:
@@ -123,6 +145,20 @@ class UnavailableControllerAdapter:
     def status(self) -> str:
         return self._reason
 
+    @property
+    def executes_human_commands(self) -> bool:
+        return False
+
+    @property
+    def supports_policy_return(self) -> bool:
+        return False
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
     def request_state_change(self, request: StateChangeRequest) -> None:
         del request
         raise ControllerUnavailableError(self._reason)
@@ -156,6 +192,20 @@ class MockControllerAdapter:
     @property
     def status(self) -> str:
         return "mock controller (no hardware)"
+
+    @property
+    def executes_human_commands(self) -> bool:
+        return False
+
+    @property
+    def supports_policy_return(self) -> bool:
+        return True
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
     @property
     def pending_requests(self) -> tuple[StateChangeRequest, ...]:
