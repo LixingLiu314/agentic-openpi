@@ -1,0 +1,349 @@
+"""Single-client JSON service that drives the pure Piper bridge core.
+
+This module is Python 3.8 compatible and has no ROS or Piper SDK import.  The
+hardware implementation is injected, which keeps socket/state-machine tests
+portable and lets the production node run in AgileX's ROS Noetic environment.
+"""
+
+# ruff: noqa: UP006, UP007, UP035
+
+import contextlib
+from dataclasses import dataclass
+import json
+import math
+import socket
+import threading
+import time
+from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, Sequence, Tuple
+
+from .core import BridgeCore
+from .core import MasterFeedback
+from .core import PuppetFeedback
+from .core import ServoIntent
+
+
+class BridgeServiceError(RuntimeError):
+    """The IPC or hardware service could not safely continue."""
+
+
+class HardwareSnapshot(Protocol):
+    """Structural snapshot returned by the ROS/SDK backend."""
+
+    policy_action: Optional[Tuple[float, ...]]
+    policy_action_timestamp: Optional[float]
+    master_feedback: Mapping[str, MasterFeedback]
+    puppet_feedback: Mapping[str, PuppetFeedback]
+
+
+class HardwareBackend(Protocol):
+    def validate_ready(self, now: Optional[float] = None) -> None: ...
+
+    def refresh(self) -> HardwareSnapshot: ...
+
+    def standby(self, sides: Sequence[str]) -> None: ...
+
+    def apply(self, intent: ServoIntent) -> None: ...
+
+    def fail_closed(self, reason: str = "") -> None: ...
+
+    def close(self) -> None: ...
+
+
+class ClientTransport(Protocol):
+    @property
+    def connected(self) -> bool: ...
+
+    def receive(self) -> Tuple[Mapping[str, Any], ...]: ...
+
+    def send(self, messages: Iterable[Mapping[str, Any]]) -> None: ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    minimum_loop_rate_hz: float = 60.0
+    loop_rate_window_seconds: float = 2.0
+    startup_grace_seconds: float = 0.75
+
+    def __post_init__(self) -> None:
+        for name in ("minimum_loop_rate_hz", "loop_rate_window_seconds", "startup_grace_seconds"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            if name == "startup_grace_seconds":
+                if value < 0:
+                    raise ValueError("startup_grace_seconds must be non-negative")
+            elif value <= 0:
+                raise ValueError(f"{name} must be positive")
+
+
+class BridgeService:
+    """Orders feedback, state transitions, hardware writes, then audit IPC."""
+
+    def __init__(
+        self,
+        core: BridgeCore,
+        hardware: HardwareBackend,
+        client: ClientTransport,
+        *,
+        config: Optional[ServiceConfig] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._core = core
+        self._hardware = hardware
+        self._client = client
+        self._config = ServiceConfig() if config is None else config
+        self._clock = clock
+        self._sleep = sleep
+        self._stop = threading.Event()
+        self._started = False
+        self._closed = False
+        self._rate_window_started: Optional[float] = None
+        self._rate_window_iterations = 0
+
+    def start(self) -> None:
+        if self._closed:
+            raise BridgeServiceError("bridge service is closed")
+        if self._started:
+            return
+        now = self._clock()
+        try:
+            self._hardware.validate_ready(now)
+            if not self._client.connected:
+                raise BridgeServiceError("openpi client is not connected")
+            self._client.send((self._core.status_message(now),))
+        except Exception as exc:
+            self._hardware.fail_closed(f"bridge service start failed: {exc}")
+            if isinstance(exc, BridgeServiceError):
+                raise
+            raise BridgeServiceError("bridge service start failed") from exc
+        self._rate_window_started = now
+        self._rate_window_iterations = 0
+        self._started = True
+
+    def step(self) -> None:
+        if not self._started or self._closed:
+            raise BridgeServiceError("bridge service is not running")
+        now = self._clock()
+        if not self._client.connected:
+            self._fail_closed("openpi client disconnected", now)
+            raise BridgeServiceError("openpi client disconnected")
+
+        pending_replies = []
+        try:
+            snapshot = self._hardware.refresh()
+            if snapshot.policy_action is not None:
+                if snapshot.policy_action_timestamp is None:
+                    raise BridgeServiceError("hardware snapshot omitted policy_action_timestamp")
+                self._core.set_policy_action(snapshot.policy_action, snapshot.policy_action_timestamp)
+            for side, feedback in snapshot.master_feedback.items():
+                self._core.update_master_feedback(side, feedback)
+            for side, feedback in snapshot.puppet_feedback.items():
+                self._core.update_puppet_feedback(side, feedback)
+
+            pending_replies.extend(self._core.handle_client_message(payload, now) for payload in self._client.receive())
+
+            self._check_loop_rate(now)
+            result = self._core.tick(now)
+            if result.standby_sides:
+                self._hardware.standby(result.standby_sides)
+            if result.servo_intent is not None:
+                if result.servo_intent.fail_closed:
+                    self._hardware.fail_closed(self._core.fault or "bridge core fail-closed")
+                else:
+                    self._hardware.apply(result.servo_intent)
+
+            # A HUMAN action becomes observable to the learner only after the
+            # corresponding hardware write succeeds.  Never send the tick's
+            # outbound messages from a failed SDK/ROS cycle.
+            pending_replies.extend(result.outbound_messages)
+            if pending_replies:
+                self._client.send(pending_replies)
+        except Exception as exc:
+            self._fail_closed(f"bridge cycle failed: {exc}", now)
+            if isinstance(exc, BridgeServiceError):
+                raise
+            raise BridgeServiceError("bridge cycle failed") from exc
+
+    def run(self) -> None:
+        self.start()
+        period = 1.0 / self._core.config.servo_rate_hz
+        next_tick = self._clock()
+        try:
+            while not self._stop.is_set():
+                self.step()
+                next_tick += period
+                now = self._clock()
+                if now > next_tick + period:
+                    next_tick = now
+                self._sleep(max(0.0, next_tick - now))
+        finally:
+            self.close()
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stop.set()
+        try:
+            self._core.close("bridge service closed", self._clock())
+            self._hardware.fail_closed("bridge service closed")
+        finally:
+            try:
+                self._client.close()
+            finally:
+                self._hardware.close()
+
+    def _check_loop_rate(self, now: float) -> None:
+        started = self._rate_window_started
+        if started is None:
+            self._rate_window_started = now
+            return
+        self._rate_window_iterations += 1
+        elapsed = now - started
+        if elapsed < self._config.startup_grace_seconds:
+            return
+        if elapsed < self._config.loop_rate_window_seconds:
+            return
+        measured = self._rate_window_iterations / elapsed
+        self._rate_window_started = now
+        self._rate_window_iterations = 0
+        if measured <= self._config.minimum_loop_rate_hz:
+            raise BridgeServiceError(
+                f"bridge loop rate {measured:.1f} Hz is not > {self._config.minimum_loop_rate_hz:.1f} Hz"
+            )
+
+    def _fail_closed(self, reason: str, now: float) -> None:
+        self._core.report_fault(reason, now)
+        self._hardware.fail_closed(reason)
+        if self._client.connected:
+            with contextlib.suppress(Exception):
+                self._client.send((self._core.status_message(now),))
+
+
+@dataclass(frozen=True)
+class SocketConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    accept_timeout_seconds: float = 30.0
+    maximum_message_bytes: int = 1_048_576
+
+    def __post_init__(self) -> None:
+        if self.host not in ("127.0.0.1", "::1", "localhost"):
+            raise ValueError("Piper bridge IPC must bind to localhost")
+        if isinstance(self.port, bool) or not isinstance(self.port, int) or not 1 <= self.port <= 65535:
+            raise ValueError("port must be an integer in [1, 65535]")
+        if not math.isfinite(self.accept_timeout_seconds) or self.accept_timeout_seconds <= 0:
+            raise ValueError("accept_timeout_seconds must be finite and positive")
+        if (
+            isinstance(self.maximum_message_bytes, bool)
+            or not isinstance(self.maximum_message_bytes, int)
+            or self.maximum_message_bytes <= 0
+        ):
+            raise ValueError("maximum_message_bytes must be a positive integer")
+
+
+class JsonLineSocketTransport:
+    """One localhost TCP client using newline-delimited JSON objects."""
+
+    def __init__(self, connection: socket.socket, config: SocketConfig) -> None:
+        self._connection = connection
+        self._config = config
+        self._connection.setblocking(False)  # noqa: FBT003 - socket API uses a positional bool
+        self._buffer = bytearray()
+        self._connected = True
+        self._send_lock = threading.Lock()
+
+    @classmethod
+    def accept_one(cls, config: Optional[SocketConfig] = None) -> "JsonLineSocketTransport":
+        config = SocketConfig() if config is None else config
+        family = socket.AF_INET6 if config.host == "::1" else socket.AF_INET
+        listener = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((config.host, config.port))
+            listener.listen(1)
+            listener.settimeout(config.accept_timeout_seconds)
+            connection, peer = listener.accept()
+            peer_host = peer[0]
+            if peer_host not in ("127.0.0.1", "::1"):
+                connection.close()
+                raise BridgeServiceError(f"refusing non-local Piper bridge client {peer_host!r}")
+            return cls(connection, config)
+        finally:
+            listener.close()
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    def receive(self) -> Tuple[Mapping[str, Any], ...]:
+        if not self._connected:
+            raise ConnectionError("Piper bridge client is disconnected")
+        while True:
+            try:
+                chunk = self._connection.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                break
+            if not chunk:
+                self._connected = False
+                raise ConnectionError("Piper bridge client closed the socket")
+            self._buffer.extend(chunk)
+            if len(self._buffer) > self._config.maximum_message_bytes and b"\n" not in self._buffer:
+                raise BridgeServiceError("Piper bridge client message exceeds the size limit")
+
+        messages = []
+        while b"\n" in self._buffer:
+            raw, _, remainder = self._buffer.partition(b"\n")
+            self._buffer = bytearray(remainder)
+            if not raw.strip():
+                continue
+            if len(raw) > self._config.maximum_message_bytes:
+                raise BridgeServiceError("Piper bridge client message exceeds the size limit")
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BridgeServiceError("Piper bridge client sent invalid JSON") from exc
+            if not isinstance(payload, dict):
+                raise BridgeServiceError("Piper bridge client messages must be JSON objects")
+            messages.append(payload)
+        return tuple(messages)
+
+    def send(self, messages: Iterable[Mapping[str, Any]]) -> None:
+        if not self._connected:
+            raise ConnectionError("Piper bridge client is disconnected")
+        encoded = bytearray()
+        for message in messages:
+            encoded.extend(json.dumps(dict(message), allow_nan=False, separators=(",", ":")).encode("utf-8"))
+            encoded.extend(b"\n")
+        if not encoded:
+            return
+        with self._send_lock:
+            try:
+                self._connection.sendall(encoded)
+            except OSError:
+                self._connected = False
+                raise
+
+    def close(self) -> None:
+        self._connected = False
+        with contextlib.suppress(OSError):
+            self._connection.shutdown(socket.SHUT_RDWR)
+        self._connection.close()
+
+
+__all__ = [
+    "BridgeService",
+    "BridgeServiceError",
+    "ClientTransport",
+    "HardwareBackend",
+    "HardwareSnapshot",
+    "JsonLineSocketTransport",
+    "ServiceConfig",
+    "SocketConfig",
+]
