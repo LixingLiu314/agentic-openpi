@@ -14,6 +14,7 @@ from openpi.training.tailrl.collection import TailRLCollectionSession
 from openpi.training.tailrl.collection import UnavailableControllerAdapter
 from openpi.training.tailrl.intervention import ControlState
 from openpi.training.tailrl.intervention import EndReason
+from openpi.training.tailrl.intervention import StateChangeRequest
 from openpi.training.tailrl.reward import STAGED_TERMINAL_V1_SCORES
 from openpi.training.tailrl.reward import StagedProgress
 from openpi.training.tailrl.schema import ControlSource
@@ -266,7 +267,7 @@ def test_first_human_ack_requires_boundary_observation_before_becoming_effective
     session, broker = _session(tmp_path, controller, clock)
     session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
     session.request_takeover(timestamp=clock.advance())
-    controller.acknowledge_next(
+    ready = controller.acknowledge_next(
         effective_at=clock.advance(),
         effective_command_seq=session.state_machine.next_command_id,
     )
@@ -278,6 +279,43 @@ def test_first_human_ack_requires_boundary_observation_before_becoming_effective
     assert session.snapshot().stable_state is ControlState.POLICY
     assert session.state_machine.autonomous_boundary is None
     assert broker.generation == 0
+    assert controller.poll_confirmation() == ready
+
+    applied = session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
+    assert applied == ready
+    assert session.snapshot().state is ControlState.HUMAN
+    assert controller.poll_confirmation() is None
+
+
+def test_mock_controller_rejects_committing_a_different_confirmation():
+    clock = _Clock()
+    controller = MockControllerAdapter(clock=clock)
+    request = StateChangeRequest(
+        request_id=1,
+        attempt_number=1,
+        from_state=ControlState.POLICY,
+        target_state=ControlState.HUMAN,
+        intervention_id="intervention-1-1",
+        requested_at=clock(),
+        requested_command_seq=0,
+        reason="operator_takeover",
+        generation_token=0,
+    )
+    controller.request_state_change(request)
+    ready = controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=0,
+    )
+    wrong = ControllerConfirmation(
+        request_id=999,
+        target_state=ready.target_state,
+        effective_at=ready.effective_at,
+        effective_command_seq=ready.effective_command_seq,
+    )
+
+    with pytest.raises(ValueError, match="attempted to commit confirmation"):
+        controller.confirmation_applied(wrong)
+    assert controller.poll_confirmation() == ready
 
 
 def test_control_step_logs_raw_and_executed_actions_with_provenance(tmp_path):

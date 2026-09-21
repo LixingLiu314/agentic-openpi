@@ -90,7 +90,21 @@ class ControllerAdapter(Protocol):
 
     def request_state_change(self, request: StateChangeRequest) -> None: ...
 
-    def poll_confirmation(self) -> ControllerConfirmation | None: ...
+    def poll_confirmation(self) -> ControllerConfirmation | None:
+        """Return a ready confirmation without consuming it.
+
+        Implementations must keep returning the same confirmation until
+        :meth:`confirmation_applied` is called.  Boundary artifact creation is
+        intentionally allowed to fail and retry without losing the hardware
+        acknowledgement.
+        """
+
+        ...
+
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
+        """Commit an acknowledgement after the collection boundary is durable."""
+
+        ...
 
     def read_human_command(self, observation: Mapping[str, Any]) -> ControllerCommand: ...
 
@@ -115,6 +129,10 @@ class UnavailableControllerAdapter:
 
     def poll_confirmation(self) -> ControllerConfirmation | None:
         return None
+
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
+        del confirmation
+        raise ControllerUnavailableError(self._reason)
 
     def read_human_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
         del observation
@@ -169,7 +187,15 @@ class MockControllerAdapter:
         return confirmation
 
     def poll_confirmation(self) -> ControllerConfirmation | None:
-        return self._confirmations.popleft() if self._confirmations else None
+        return self._confirmations[0] if self._confirmations else None
+
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
+        if not self._confirmations:
+            raise RuntimeError("no controller confirmation is waiting to be committed")
+        expected = self._confirmations[0]
+        if confirmation != expected:
+            raise ValueError(f"attempted to commit confirmation {confirmation!r}, but {expected!r} is pending")
+        self._confirmations.popleft()
 
     def queue_confirmation(self, confirmation: ControllerConfirmation) -> None:
         """Queue an explicit dry-run acknowledgement, including negative tests."""
@@ -748,6 +774,7 @@ class TailRLCollectionSession:
                 monotonic_timestamp=confirmation.effective_at,
                 wall_timestamp=self._wall_clock(),
             )
+            self._controller.confirmation_applied(confirmation)
             return confirmation
 
     def _validate_boundary_observation_ref(
