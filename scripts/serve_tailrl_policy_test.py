@@ -1,5 +1,8 @@
 import json
+import os
 import pathlib
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +10,83 @@ import pytest
 from openpi.policies import policy as _policy
 
 from . import serve_tailrl_policy
+
+
+def test_default_sft_checkpoint_is_anchored_to_repository_not_cwd(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository_root = pathlib.Path(serve_tailrl_policy.__file__).resolve().parents[1]
+    expected = (
+        repository_root / "checkpoints" / "pi05_aloha_building_block_baseline" / "building_block_baseline_2500" / "2500"
+    )
+
+    monkeypatch.chdir(tmp_path)
+
+    assert pathlib.Path(serve_tailrl_policy.DEFAULT_SFT_CHECKPOINT) == expected
+    assert pathlib.Path(serve_tailrl_policy.Args().checkpoint_dir) == expected
+
+
+def test_building_block_launcher_uses_copied_repo_from_arbitrary_cwd(tmp_path: pathlib.Path) -> None:
+    source = pathlib.Path(__file__).with_name("train_building_block_baseline.sh")
+    repository = tmp_path / "portable-repository"
+    script = repository / "scripts" / source.name
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(source, script)
+
+    (repository / "Datasets" / "building_block-2_lerobot").mkdir(parents=True)
+    weights = repository / "checkpoints" / "pi05_base_pytorch"
+    weights.mkdir(parents=True)
+    (weights / "model.safetensors").write_bytes(b"placeholder")
+    torchrun = repository / ".venv" / "bin" / "torchrun"
+    torchrun.parent.mkdir(parents=True)
+    torchrun.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf 'cwd=%s\\n' \"$PWD\"\n"
+        "printf 'venv=%s\\n' \"$OPENPI_VENV\"\n"
+        "printf 'openpi_cache=%s\\n' \"$OPENPI_DATA_HOME\"\n"
+        "printf 'hf_cache=%s\\n' \"$HF_HOME\"\n"
+        "printf 'arg=%s\\n' \"$@\"\n",
+        encoding="utf-8",
+    )
+    torchrun.chmod(0o755)
+    caller_cwd = tmp_path / "unrelated-cwd"
+    caller_cwd.mkdir()
+    environment = dict(os.environ)
+    for name in ("OPENPI_VENV", "OPENPI_DATA_HOME", "HF_HOME", "XDG_CACHE_HOME", "NPROC_PER_NODE"):
+        environment.pop(name, None)
+    environment["CUDA_VISIBLE_DEVICES"] = "0,1"
+
+    result = subprocess.run(
+        ["bash", str(script), "--resume"],
+        cwd=caller_cwd,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert f"cwd={repository}" in result.stdout
+    assert f"venv={repository / '.venv'}" in result.stdout
+    assert f"openpi_cache={repository / '.cache' / 'openpi'}" in result.stdout
+    assert f"hf_cache={repository / '.cache' / 'huggingface'}" in result.stdout
+    assert "arg=--nproc_per_node=2" in result.stdout
+    assert "arg=scripts/train_pytorch.py" in result.stdout
+    assert "arg=--resume" in result.stdout
+
+
+def test_portable_runtime_files_contain_no_machine_specific_roots() -> None:
+    scripts_dir = pathlib.Path(__file__).resolve().parent
+    paths = (
+        scripts_dir / "serve_tailrl_policy.py",
+        scripts_dir / "serve_tailrl_policy_test.py",
+        scripts_dir / "train_building_block_baseline.sh",
+    )
+    forbidden = ("/" + "media/", "/" + "home/")
+
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert all(prefix not in text for prefix in forbidden), path
 
 
 def _write_runtime_metadata(checkpoint: pathlib.Path) -> None:

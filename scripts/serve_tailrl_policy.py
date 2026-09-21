@@ -22,9 +22,9 @@ from openpi.training import config as _config
 from openpi.training.tailrl import flow_sde
 from openpi.training.tailrl import flow_sde_codec as _flow_sde_codec
 
-DEFAULT_SFT_CHECKPOINT = (
-    "/media/raid/workspace/surongpeng/ws_lixing/openpi-RL/checkpoints/"
-    "pi05_aloha_building_block_baseline/building_block_baseline_2500/2500"
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+DEFAULT_SFT_CHECKPOINT = str(
+    _REPO_ROOT / "checkpoints" / "pi05_aloha_building_block_baseline" / "building_block_baseline_2500" / "2500"
 )
 _RUNTIME_FORMAT_VERSION = "tailrl_pi05_runtime_v1"
 _DEFAULT_POLICY_VERSION = "building-block-sft50-step2500"
