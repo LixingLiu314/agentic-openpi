@@ -1,24 +1,88 @@
 from __future__ import annotations
 
 import json
+import queue
+import sys
 import threading
+import types
 
 import numpy as np
 import pytest
 
+from examples import aloha_real as _aloha_real
+from examples.aloha_real.eval_gui import eval_runner as _eval_runner
 from examples.aloha_real.eval_gui.eval_runner import EvalRunner
+from examples.aloha_real.eval_gui.eval_runner import RunnerConfig
 from examples.aloha_real.eval_gui.eval_runner import TailRLCollectionProtocolError
 from examples.aloha_real.eval_gui.eval_runner import _accept_tailrl_policy_action
+from examples.aloha_real.eval_gui.eval_runner import _build_controller_adapter
 from examples.aloha_real.eval_gui.eval_runner import _build_observation_audit_reference
+from examples.aloha_real.eval_gui.eval_runner import _environment_command_topics
 from examples.aloha_real.eval_gui.eval_runner import _tailrl_session_status
 from examples.aloha_real.eval_gui.eval_runner import _validate_tailrl_server_metadata
 from openpi.training.tailrl.collection import TAILRL_ACTION_LAYOUT
 from openpi.training.tailrl.collection import JsonlCollectionLogger
 from openpi.training.tailrl.collection import MockControllerAdapter
 from openpi.training.tailrl.collection import TailRLCollectionSession
+from openpi.training.tailrl.collection import UnavailableControllerAdapter
+from openpi.training.tailrl.intervention import ControlState
 from openpi.training.tailrl.intervention import EndReason
 from openpi.training.tailrl.observation_codec import LosslessObservationStore
 from openpi.training.tailrl.reward import StagedProgress
+from openpi.training.tailrl.schema import ControlSource
+
+
+class _CapabilityAdapter:
+    def __init__(
+        self,
+        *,
+        executes_human_commands: bool = False,
+        supports_policy_return: bool = False,
+        waiting: bool = False,
+        lifecycle: list[str] | None = None,
+        with_hold: bool = True,
+    ) -> None:
+        self.executes_human_commands = executes_human_commands
+        self.supports_policy_return = supports_policy_return
+        self.waiting_for_operator_confirmation = waiting
+        self.lifecycle = lifecycle if lifecycle is not None else []
+        self.with_hold = with_hold
+        self.confirmations = 0
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def status(self) -> str:
+        return "test-controller"
+
+    def connect(self) -> None:
+        self.lifecycle.append("adapter_connect")
+
+    def close(self) -> None:
+        self.lifecycle.append("adapter_close")
+
+    def request_state_change(self, request) -> None:
+        del request
+
+    def poll_confirmation(self):
+        return None
+
+    def confirmation_applied(self, confirmation) -> None:
+        del confirmation
+
+    def read_human_command(self, observation):
+        del observation
+        raise AssertionError("not used")
+
+    def confirm_master_is_light(self) -> None:
+        self.confirmations += 1
+
+    def hold(self, reason: str) -> None:
+        if not self.with_hold:
+            raise AssertionError("hold should be treated as unavailable")
+        self.lifecycle.append(f"hold:{reason}")
 
 
 class _Clock:
@@ -217,6 +281,325 @@ def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_pa
     assert session.snapshot().state.value == "human"
     assert any(kind == "tailrl_status" for kind, _ in events)
     session.close()
+
+
+def test_controller_factory_is_opt_in_and_piper_uses_independent_policy_topics():
+    assert RunnerConfig().gripper_open == pytest.approx(0.1)
+    disabled = RunnerConfig(
+        tailrl_collection=False,
+        tailrl_controller_backend="piper_bridge",
+        dry_run=True,
+    )
+    adapter = _build_controller_adapter(disabled)
+    assert isinstance(adapter, UnavailableControllerAdapter)
+    assert _environment_command_topics(disabled) == ("/master/joint_left", "/master/joint_right")
+
+    enabled_dry_run = RunnerConfig(
+        tailrl_collection=True,
+        tailrl_controller_backend="piper_bridge",
+        dry_run=True,
+    )
+    with pytest.raises(ValueError, match="forbidden with dry_run"):
+        _build_controller_adapter(enabled_dry_run)
+
+    enabled = RunnerConfig(
+        tailrl_collection=True,
+        tailrl_controller_backend="piper_bridge",
+    )
+    adapter = _build_controller_adapter(enabled)
+    assert type(adapter).__name__ == "PiperBridgeControllerAdapter"
+    assert adapter.executes_human_commands
+    assert not adapter.supports_policy_return
+    assert _environment_command_topics(enabled) == (
+        "/tailrl/policy_target_left",
+        "/tailrl/policy_target_right",
+    )
+
+
+def test_piper_dry_run_fails_before_policy_env_or_bridge_connect(monkeypatch):
+    controller = _CapabilityAdapter()
+
+    class _Runtime:
+        def clear(self) -> None:
+            pass
+
+    class _Handler:
+        pass
+
+    def _unexpected_policy(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("dry_run must fail before policy or ROS construction")
+
+    monkeypatch.setattr(_eval_runner._ws, "WebsocketClientPolicy", _unexpected_policy)
+    runner = EvalRunner(
+        RunnerConfig(
+            tailrl_collection=True,
+            tailrl_controller_backend="piper_bridge",
+            dry_run=True,
+        ),
+        _Runtime(),
+        _Handler(),
+        controller_adapter=controller,
+    )
+
+    with pytest.raises(ValueError, match="forbidden with dry_run"):
+        runner.connect()
+
+    assert controller.lifecycle == []
+    assert runner._env is None
+
+
+def test_runner_connects_and_closes_controller_once_before_ros_env(monkeypatch, tmp_path):
+    lifecycle: list[str] = []
+    controller = _CapabilityAdapter(lifecycle=lifecycle)
+
+    metadata = {
+        "tailrl_enabled": True,
+        "tailrl_backend": "flow_sde",
+        "policy_version": "policy-1",
+        "preprocessing_version": "pre-v1",
+        "action_normalization_id": "norm-v1",
+        "sampler_version": "sampler-v1",
+        **TAILRL_ACTION_LAYOUT,
+    }
+
+    class _Policy:
+        def __init__(self, *, host, port) -> None:
+            assert host == "127.0.0.1"
+            assert port == 8000
+
+        def get_server_metadata(self):
+            return dict(metadata)
+
+        def reset(self) -> None:
+            pass
+
+    class _Env:
+        def get_observation(self):
+            return {"qpos": np.zeros(14), "images": {}}
+
+        def close(self) -> None:
+            lifecycle.append("env_close")
+
+    command_topics = {}
+
+    def _make_env(**kwargs):
+        lifecycle.append("env_open")
+        command_topics["left"] = kwargs["cmd_left_topic"]
+        command_topics["right"] = kwargs["cmd_right_topic"]
+        return _Env()
+
+    monkeypatch.setattr(_eval_runner._ws, "WebsocketClientPolicy", _Policy)
+    fake_real_env = types.SimpleNamespace(make_real_env=_make_env)
+    monkeypatch.setitem(sys.modules, "examples.aloha_real.piper_real_env", fake_real_env)
+    monkeypatch.setattr(_aloha_real, "piper_real_env", fake_real_env, raising=False)
+
+    class _Runtime:
+        def clear(self) -> None:
+            pass
+
+        def wake_subtask_waiters(self) -> None:
+            pass
+
+    class _Handler:
+        name = "test"
+
+        def reset(self) -> None:
+            pass
+
+    runner = EvalRunner(
+        RunnerConfig(
+            tailrl_collection=True,
+            tailrl_controller_backend="piper_bridge",
+            tailrl_round_id="round-1",
+            tailrl_log_dir=str(tmp_path),
+        ),
+        _Runtime(),
+        _Handler(),
+        controller_adapter=controller,
+    )
+    assert runner.connect() == metadata
+    assert runner.connect() == metadata
+    assert command_topics == {
+        "left": "/tailrl/policy_target_left",
+        "right": "/tailrl/policy_target_right",
+    }
+    assert lifecycle == ["env_open", "adapter_connect"]
+
+    runner.stop()
+    runner.stop()
+    assert lifecycle == ["env_open", "adapter_connect", "adapter_close", "env_close"]
+
+
+def test_external_human_controller_skips_env_step_but_policy_does_not():
+    class _Env:
+        def __init__(self) -> None:
+            self.actions = []
+
+        def step(self, action) -> None:
+            self.actions.append(np.asarray(action).copy())
+
+    runner = object.__new__(EvalRunner)
+    runner._controller_adapter = _CapabilityAdapter(executes_human_commands=True)
+    runner._env = _Env()
+    runner._env_lock = threading.Lock()
+    action = np.arange(14, dtype=np.float32)
+
+    assert not runner._dispatch_control_command(ControlSource.HUMAN, action)
+    assert runner._env.actions == []
+    assert runner._dispatch_control_command(ControlSource.POLICY, action)
+    np.testing.assert_array_equal(runner._env.actions[0], action)
+
+
+def test_master_light_confirmation_and_waiting_status_are_explicitly_pushed():
+    class _Session:
+        def poll_controller(self, **kwargs):
+            del kwargs
+            return None
+
+    adapter = _CapabilityAdapter(executes_human_commands=True, waiting=True)
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _Session()
+    runner._controller_adapter = adapter
+    runner._controller_held = False
+    messages = []
+    runner._emit_tailrl_status = messages.append
+
+    runner.confirm_tailrl_master_is_light()
+    assert adapter.confirmations == 1
+    assert "master arm is light" in messages[-1]
+
+    initial = runner._controller_capabilities()
+    runner._last_controller_status_signature = runner._controller_status_signature(initial)
+    adapter.waiting_for_operator_confirmation = False
+    assert not runner._poll_tailrl_controller()
+    assert messages[-1] == "Controller status changed."
+
+
+def test_takeover_request_exception_keeps_runner_in_transition_hold():
+    class _Session:
+        def request_takeover(self, **kwargs):
+            del kwargs
+            raise ConnectionError("ambiguous bridge send")
+
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _Session()
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._tailrl_pending_takeover_boundary_ref = None
+    runner._on_event = lambda kind, payload: None
+
+    runner.request_tailrl_takeover()
+
+    assert runner._tailrl_transition_hold_evt.is_set()
+    assert not runner._running.is_set()
+
+
+def test_policy_return_exception_holds_external_human_controller():
+    class _Session:
+        def request_policy_return(self):
+            raise ConnectionError("ambiguous bridge send")
+
+        def snapshot(self):
+            return types.SimpleNamespace(state=ControlState.HUMAN)
+
+    adapter = _CapabilityAdapter(
+        executes_human_commands=True,
+        supports_policy_return=True,
+    )
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _Session()
+    runner._controller_adapter = adapter
+    runner._controller_held = False
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._broker = None
+    runner._emit_tailrl_status = lambda message: None
+    runner._on_event = lambda kind, payload: None
+
+    runner.request_tailrl_policy_return()
+
+    assert runner._tailrl_transition_hold_evt.is_set()
+    assert not runner._running.is_set()
+    assert runner._controller_held
+    assert adapter.lifecycle == ["hold:policy return request failed"]
+
+
+def test_human_pause_end_and_reset_refuse_when_independent_controller_has_no_hold():
+    class _NoHoldAdapter:
+        available = True
+        status = "no-hold"
+        executes_human_commands = True
+        supports_policy_return = False
+
+    class _Session:
+        def snapshot(self):
+            return types.SimpleNamespace(state=ControlState.HUMAN)
+
+    class _Runtime:
+        def wake_subtask_waiters(self) -> None:
+            raise AssertionError("a rejected pause must not claim to be paused")
+
+    class _Env:
+        def __init__(self) -> None:
+            self.resets = 0
+
+        def reset(self) -> None:
+            self.resets += 1
+
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _Session()
+    runner._controller_adapter = _NoHoldAdapter()
+    runner._controller_held = False
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._tailrl_requests = queue.Queue()
+    runner._broker = None
+    runner._runtime = _Runtime()
+    runner._env = _Env()
+    events = []
+    runner._on_event = lambda kind, payload: events.append((kind, payload))
+    runner._emit_tailrl_status = lambda message: None
+
+    assert not runner.pause()
+    assert runner._running.is_set()
+    runner.request_tailrl_end(EndReason.SUCCESS)
+    assert runner._tailrl_requests.empty()
+    runner.request_reset()
+    assert runner._env.resets == 0
+    assert any("no hold protocol" in payload["msg"] for kind, payload in events if kind == "error")
+
+
+def test_reset_holds_external_human_controller_and_never_calls_env_reset():
+    class _Session:
+        def snapshot(self):
+            return types.SimpleNamespace(state=ControlState.HUMAN)
+
+    class _Env:
+        def reset(self) -> None:
+            raise AssertionError("reset must be rejected while bridge owns HUMAN motion")
+
+    adapter = _CapabilityAdapter(executes_human_commands=True)
+    runner = object.__new__(EvalRunner)
+    runner._tailrl_session = _Session()
+    runner._controller_adapter = adapter
+    runner._controller_held = False
+    runner._running = threading.Event()
+    runner._running.set()
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._broker = None
+    runner._env = _Env()
+    runner._on_event = lambda kind, payload: None
+    runner._emit_tailrl_status = lambda message: None
+
+    runner.request_reset()
+
+    assert adapter.lifecycle == ["hold:physical reset requested during HUMAN control"]
+    assert runner._controller_held
+    assert runner._tailrl_transition_hold_evt.is_set()
 
 
 def _valid_flow_trace(decision_id: str) -> dict:

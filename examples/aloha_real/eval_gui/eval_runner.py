@@ -110,7 +110,7 @@ class RunnerConfig:
     cmd_left_topic: str = "/master/joint_left"
     cmd_right_topic: str = "/master/joint_right"
     topic_wait_timeout: float = 120.0
-    gripper_open: float = 4.0
+    gripper_open: float = 0.1
     gripper_close: float = 0.0
     reset_move_time: float = 2.0
     dump_dir: str = "debug_inputs"  # under cwd; created on first dump
@@ -129,6 +129,77 @@ class RunnerConfig:
     tailrl_reset_confirmed: bool = False
     tailrl_reset_confirmed_by: str = "operator"
     tailrl_scoring_version: str = "staged_terminal_v1"
+    # The real Piper bridge is opt-in.  Keeping this default unavailable
+    # preserves ordinary eval and prevents a GUI checkbox from opening a
+    # hardware socket by itself.
+    tailrl_controller_backend: str = "unavailable"
+    tailrl_piper_bridge_host: str = "127.0.0.1"
+    tailrl_piper_bridge_port: int = 8765
+    tailrl_piper_active_sides: tuple[str, ...] = ("right",)
+    tailrl_piper_allow_policy_return: bool = False
+    tailrl_piper_connect_timeout: float = 5.0
+    tailrl_piper_status_timeout: float = 0.5
+    tailrl_piper_human_command_timeout: float = 0.1
+    # With the bridge enabled, the policy publishes here and only the bridge
+    # publishes the physical puppet command topics above.  This avoids two ROS
+    # publishers competing for the same arm.
+    tailrl_policy_target_left_topic: str = "/tailrl/policy_target_left"
+    tailrl_policy_target_right_topic: str = "/tailrl/policy_target_right"
+
+
+def _normalized_controller_backend(cfg: RunnerConfig) -> str:
+    backend = str(cfg.tailrl_controller_backend).strip().lower().replace("-", "_")
+    if backend == "piper":
+        backend = "piper_bridge"
+    if backend not in {"unavailable", "piper_bridge"}:
+        raise ValueError(
+            "tailrl_controller_backend must be 'unavailable' or 'piper_bridge', "
+            f"got {cfg.tailrl_controller_backend!r}"
+        )
+    return backend
+
+
+def _environment_command_topics(cfg: RunnerConfig) -> tuple[str, str]:
+    """Return the only topics on which this process may publish commands."""
+
+    if cfg.tailrl_collection and _normalized_controller_backend(cfg) == "piper_bridge":
+        return cfg.tailrl_policy_target_left_topic, cfg.tailrl_policy_target_right_topic
+    return cfg.cmd_left_topic, cfg.cmd_right_topic
+
+
+def _build_controller_adapter(cfg: RunnerConfig) -> _collection.ControllerAdapter:
+    """Pure, non-connecting adapter factory with a lazy Piper import."""
+
+    if not cfg.tailrl_collection:
+        return _collection.UnavailableControllerAdapter("TailRL collection is disabled")
+    backend = _normalized_controller_backend(cfg)
+    if backend == "unavailable":
+        return _collection.UnavailableControllerAdapter()
+    if cfg.dry_run:
+        raise ValueError(
+            "tailrl_controller_backend='piper_bridge' is forbidden with dry_run; "
+            "use the unavailable or an explicitly injected mock adapter"
+        )
+
+    # Deliberately lazy: ordinary eval and CPU-only dry runs must not import or
+    # initialize any Piper bridge implementation.
+    from openpi.training.tailrl.piper_controller import PiperBridgeControllerAdapter
+    from openpi.training.tailrl.piper_controller import PiperControllerConfig
+
+    controller_cfg = PiperControllerConfig(
+        host=cfg.tailrl_piper_bridge_host,
+        port=cfg.tailrl_piper_bridge_port,
+        active_sides=tuple(cfg.tailrl_piper_active_sides),
+        connect_timeout_seconds=cfg.tailrl_piper_connect_timeout,
+        status_timeout_seconds=cfg.tailrl_piper_status_timeout,
+        human_command_timeout_seconds=cfg.tailrl_piper_human_command_timeout,
+        allow_policy_return=cfg.tailrl_piper_allow_policy_return,
+        policy_target_left_topic=cfg.tailrl_policy_target_left_topic,
+        policy_target_right_topic=cfg.tailrl_policy_target_right_topic,
+        puppet_command_left_topic=cfg.cmd_left_topic,
+        puppet_command_right_topic=cfg.cmd_right_topic,
+    )
+    return PiperBridgeControllerAdapter(controller_cfg)
 
 
 def _safe_filename_part(text: str) -> str:
@@ -929,7 +1000,17 @@ class EvalRunner:
         self._handler = handler
         self._handler_lock = threading.Lock()
         self._on_event = on_event or (lambda kind, payload: None)
-        self._controller_adapter = controller_adapter or _collection.UnavailableControllerAdapter()
+        # Construction is side-effect free.  The configured bridge adapter is
+        # created lazily in connect(), after GUI fields have been copied into
+        # RunnerConfig, and is connected only for an enabled TailRL session.
+        self._controller_adapter = controller_adapter
+        self._controller_connected = False
+        self._controller_connect_attempted = False
+        self._controller_held = False
+        self._connected = False
+        self._connect_metadata: Optional[dict] = None
+        self._lifecycle_lock = threading.RLock()
+        self._last_controller_status_signature: Optional[tuple[Any, ...]] = None
 
         self._env = None
         self._policy = None
@@ -972,92 +1053,122 @@ class EvalRunner:
     # ------------------------------------------------------------------ #
     def connect(self) -> dict:
         """Bring up websocket policy + ROS env. Returns the server metadata."""
-        self._on_event("info", {"msg": f"Connecting to policy server {self._cfg.host}:{self._cfg.port} ..."})
-        self._policy = _ws.WebsocketClientPolicy(host=self._cfg.host, port=self._cfg.port)
-        metadata = self._policy.get_server_metadata()
-        self._on_event("info", {"msg": f"Server metadata: {metadata}"})
-
-        policy_version = None
-        tailrl_protocol = None
-        if self._cfg.tailrl_collection:
-            tailrl_protocol = _validate_tailrl_server_metadata(metadata)
-            policy_version = tailrl_protocol["policy_version"]
-            expected_execution_horizon = int(tailrl_protocol["tailrl_max_executed_action_horizon"])
+        with self._lifecycle_lock:
+            if self._connected and self._connect_metadata is not None:
+                return dict(self._connect_metadata)
             if (
-                isinstance(self._cfg.action_horizon, bool)
-                or not isinstance(self._cfg.action_horizon, int)
-                or self._cfg.action_horizon != expected_execution_horizon
+                self._cfg.tailrl_collection
+                and _normalized_controller_backend(self._cfg) == "piper_bridge"
+                and self._cfg.dry_run
             ):
-                raise TailRLCollectionProtocolError(
-                    "TailRL collection action_horizon must exactly match the locked server "
-                    f"execution horizon {expected_execution_horizon}"
+                raise ValueError("the real Piper bridge controller is forbidden with dry_run")
+            if self._controller_adapter is None:
+                self._controller_adapter = _build_controller_adapter(self._cfg)
+
+        self._on_event("info", {"msg": f"Connecting to policy server {self._cfg.host}:{self._cfg.port} ..."})
+        try:
+            self._policy = _ws.WebsocketClientPolicy(host=self._cfg.host, port=self._cfg.port)
+            metadata = self._policy.get_server_metadata()
+            self._on_event("info", {"msg": f"Server metadata: {metadata}"})
+
+            policy_version = None
+            tailrl_protocol = None
+            if self._cfg.tailrl_collection:
+                tailrl_protocol = _validate_tailrl_server_metadata(metadata)
+                policy_version = tailrl_protocol["policy_version"]
+                expected_execution_horizon = int(tailrl_protocol["tailrl_max_executed_action_horizon"])
+                if (
+                    isinstance(self._cfg.action_horizon, bool)
+                    or not isinstance(self._cfg.action_horizon, int)
+                    or self._cfg.action_horizon != expected_execution_horizon
+                ):
+                    raise TailRLCollectionProtocolError(
+                        "TailRL collection action_horizon must exactly match the locked server "
+                        f"execution horizon {expected_execution_horizon}"
+                    )
+                round_id = self._cfg.tailrl_round_id.strip()
+                if not round_id:
+                    round_id = f"round-{time.strftime('%Y%m%d_%H%M%S')}-{uuid.uuid4().hex[:8]}"
+                    self._cfg.tailrl_round_id = round_id
+
+            from examples.aloha_real import piper_real_env as _real
+
+            command_left_topic, command_right_topic = _environment_command_topics(self._cfg)
+            self._on_event("info", {"msg": "Initialising Piper ROS env ..."})
+            self._env = _real.make_real_env(
+                init_node=True,
+                reset_position=metadata.get("reset_pose"),
+                img_front_topic=self._cfg.img_front_topic,
+                img_left_topic=self._cfg.img_left_topic,
+                img_right_topic=self._cfg.img_right_topic,
+                joint_left_topic=self._cfg.joint_left_topic,
+                joint_right_topic=self._cfg.joint_right_topic,
+                cmd_left_topic=command_left_topic,
+                cmd_right_topic=command_right_topic,
+                topic_wait_timeout=self._cfg.topic_wait_timeout,
+                ros_disable_signals=True,
+                gripper_open=self._cfg.gripper_open,
+                gripper_close=self._cfg.gripper_close,
+                reset_move_time=self._cfg.reset_move_time,
+                dry_run=self._cfg.dry_run,
+            )
+
+            if self._cfg.tailrl_collection:
+                connect_controller = getattr(self._controller_adapter, "connect", None)
+                if callable(connect_controller):
+                    self._on_event("info", {"msg": "Connecting TailRL controller adapter ..."})
+                    self._controller_connect_attempted = True
+                    connect_controller()
+                    self._controller_connected = True
+
+            adapter = _BrokerAdapter(self._policy, self._handler, self._handler_lock, self._runtime, self)
+            self._broker = _broker.ActionChunkBroker(policy=adapter, action_horizon=self._cfg.action_horizon)
+
+            if self._cfg.tailrl_collection:
+                timestamp = time.strftime("%Y%m%d_%H%M%S")
+                log_path = pathlib.Path(self._cfg.tailrl_log_dir) / (
+                    f"tailrl_collection_{_safe_filename_part(self._cfg.tailrl_round_id)}_"
+                    f"{timestamp}_{uuid.uuid4().hex[:8]}.jsonl"
                 )
-            round_id = self._cfg.tailrl_round_id.strip()
-            if not round_id:
-                round_id = f"round-{time.strftime('%Y%m%d_%H%M%S')}-{uuid.uuid4().hex[:8]}"
-                self._cfg.tailrl_round_id = round_id
+                observation_root = (
+                    pathlib.Path(self._cfg.tailrl_log_dir).resolve()
+                    / "observations"
+                    / _safe_filename_part(self._cfg.tailrl_round_id)
+                )
+                self._tailrl_observation_store = _observation_codec.LosslessObservationStore(observation_root)
+                self._tailrl_log_path = log_path.resolve()
+                self._tailrl_observation_dir = observation_root
+                self._tailrl_session = _collection.TailRLCollectionSession(
+                    broker=self._broker,
+                    controller=self._controller_adapter,
+                    logger=_collection.JsonlCollectionLogger(log_path),
+                    round_id=self._cfg.tailrl_round_id,
+                    policy_version=policy_version,
+                    group_size=self._cfg.tailrl_group_size,
+                    groups_per_round=self._cfg.tailrl_groups_per_round,
+                    protocol_metadata=tailrl_protocol,
+                    scoring_version=self._cfg.tailrl_scoring_version,
+                )
+                self._emit_tailrl_status("TailRL controller and collection session connected.")
 
-        from examples.aloha_real import piper_real_env as _real
-
-        self._on_event("info", {"msg": "Initialising Piper ROS env ..."})
-        self._env = _real.make_real_env(
-            init_node=True,
-            reset_position=metadata.get("reset_pose"),
-            img_front_topic=self._cfg.img_front_topic,
-            img_left_topic=self._cfg.img_left_topic,
-            img_right_topic=self._cfg.img_right_topic,
-            joint_left_topic=self._cfg.joint_left_topic,
-            joint_right_topic=self._cfg.joint_right_topic,
-            cmd_left_topic=self._cfg.cmd_left_topic,
-            cmd_right_topic=self._cfg.cmd_right_topic,
-            topic_wait_timeout=self._cfg.topic_wait_timeout,
-            ros_disable_signals=True,
-            gripper_open=self._cfg.gripper_open,
-            gripper_close=self._cfg.gripper_close,
-            reset_move_time=self._cfg.reset_move_time,
-            dry_run=self._cfg.dry_run,
-        )
-
-        adapter = _BrokerAdapter(self._policy, self._handler, self._handler_lock, self._runtime, self)
-        self._broker = _broker.ActionChunkBroker(policy=adapter, action_horizon=self._cfg.action_horizon)
-
-        if self._cfg.tailrl_collection:
-            timestamp = time.strftime("%Y%m%d_%H%M%S")
-            log_path = pathlib.Path(self._cfg.tailrl_log_dir) / (
-                f"tailrl_collection_{_safe_filename_part(self._cfg.tailrl_round_id)}_"
-                f"{timestamp}_{uuid.uuid4().hex[:8]}.jsonl"
-            )
-            observation_root = (
-                pathlib.Path(self._cfg.tailrl_log_dir).resolve()
-                / "observations"
-                / _safe_filename_part(self._cfg.tailrl_round_id)
-            )
-            self._tailrl_observation_store = _observation_codec.LosslessObservationStore(observation_root)
-            self._tailrl_log_path = log_path.resolve()
-            self._tailrl_observation_dir = observation_root
-            self._tailrl_session = _collection.TailRLCollectionSession(
-                broker=self._broker,
-                controller=self._controller_adapter,
-                logger=_collection.JsonlCollectionLogger(log_path),
-                round_id=self._cfg.tailrl_round_id,
-                policy_version=policy_version,
-                group_size=self._cfg.tailrl_group_size,
-                groups_per_round=self._cfg.tailrl_groups_per_round,
-                protocol_metadata=tailrl_protocol,
-                scoring_version=self._cfg.tailrl_scoring_version,
-            )
-            self._on_event(
-                "tailrl_status",
-                {
-                    **_tailrl_session_status(self._tailrl_session),
-                    "log_path": str(self._tailrl_log_path),
-                    "observation_dir": str(self._tailrl_observation_dir),
-                },
-            )
-
-        with self._obs_lock:
-            self._latest_obs = self._env.get_observation()
-        return metadata
+            with self._obs_lock:
+                self._latest_obs = self._env.get_observation()
+            with self._lifecycle_lock:
+                self._connected = True
+                self._connect_metadata = dict(metadata)
+            return metadata
+        except Exception:
+            # connect() is transactional: a failed bridge handshake must not
+            # leave either a controller socket or ROS publishers alive.
+            if self._tailrl_session is not None:
+                try:
+                    self._tailrl_session.close()
+                except Exception as close_exc:  # noqa: BLE001
+                    logger.warning("TailRL session cleanup after connect failure failed: %s", close_exc)
+                self._tailrl_session = None
+            self._close_controller_adapter()
+            self._close_env()
+            raise
 
     # ------------------------------------------------------------------ #
     def set_handler(self, handler: _modes.ModeHandler) -> None:
@@ -1082,24 +1193,35 @@ class EvalRunner:
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="eval-runner")
         self._thread.start()
 
-    def pause(self) -> None:
+    def pause(self) -> bool:
+        if not self._hold_independent_controller("operator paused during HUMAN control"):
+            return False
         self._running.clear()
         self._runtime.wake_subtask_waiters()
+        return True
 
-    def resume(self) -> None:
+    def resume(self) -> bool:
+        if self._controller_held:
+            self._on_event(
+                "error",
+                {"msg": "Cannot resume: the independent controller is held; restart/reconnect the bridge."},
+            )
+            return False
         self._running.set()
+        return True
 
     def stop(self) -> None:
+        # If the bridge owns the HUMAN servo loop, stop it before waiting for
+        # the Python worker.  Adapter close remains the final fail-safe below.
+        self._hold_independent_controller("runner stopped")
         self._stop_evt.set()
         self._running.set()
         self._runtime.wake_subtask_waiters()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
         self._stop_active_artifacts()
-        if self._thread is None or not self._thread.is_alive():
-            self._close_env()
-            self._thread = None
-        else:
+        thread_stopped = self._thread is None or not self._thread.is_alive()
+        if not thread_stopped:
             self._on_event("error", {"msg": "Run loop did not stop within 5s; ROS env left open."})
         # ---- full state clear so the next Start is a clean run ---- #
         self._step_count = 0
@@ -1109,10 +1231,19 @@ class EvalRunner:
             if self._tailrl_session is not None:
                 self._tailrl_session.cancel_active_policy_decision(reason="runner_stopped")
             self._broker.reset()
-        if self._tailrl_session is not None and (self._thread is None or not self._thread.is_alive()):
+        if self._tailrl_session is not None and thread_stopped:
             self._tailrl_session.close()
             self._tailrl_session = None
             self._tailrl_observation_store = None
+        if thread_stopped:
+            # Close the out-of-process command owner before destroying its ROS
+            # observation environment.  Both helpers are idempotent.
+            self._close_controller_adapter()
+            self._close_env()
+            self._thread = None
+            with self._lifecycle_lock:
+                self._connected = False
+                self._connect_metadata = None
         self._manual_control_evt.clear()
         self._replan_evt.clear()
         self._tailrl_transition_hold_evt.clear()
@@ -1128,6 +1259,134 @@ class EvalRunner:
     def tailrl_snapshot(self) -> Optional[_collection.CollectionSnapshot]:
         session = self._tailrl_session
         return None if session is None else session.snapshot()
+
+    def _controller_capabilities(self) -> dict[str, Any]:
+        adapter = getattr(self, "_controller_adapter", None)
+        held = bool(getattr(self, "_controller_held", False))
+        if adapter is None:
+            return {
+                "controller_available": False,
+                "controller_status": "controller adapter is not configured",
+                "controller_executes_human_commands": False,
+                "controller_supports_policy_return": False,
+                "controller_waiting_for_operator_confirmation": False,
+                "controller_held": held,
+            }
+        try:
+            available = bool(adapter.available)
+        except Exception as exc:  # noqa: BLE001
+            available = False
+            status = f"controller availability check failed: {exc}"
+        else:
+            try:
+                status = str(adapter.status)
+            except Exception as exc:  # noqa: BLE001
+                available = False
+                status = f"controller status check failed: {exc}"
+        try:
+            executes_human = bool(adapter.executes_human_commands)
+        except Exception:  # noqa: BLE001
+            executes_human = False
+        try:
+            supports_policy_return = bool(adapter.supports_policy_return)
+        except Exception:  # noqa: BLE001
+            supports_policy_return = False
+        try:
+            waiting = bool(getattr(adapter, "waiting_for_operator_confirmation", False))
+        except Exception:  # noqa: BLE001
+            waiting = False
+        return {
+            "controller_available": available,
+            "controller_status": status,
+            "controller_executes_human_commands": executes_human,
+            "controller_supports_policy_return": supports_policy_return,
+            "controller_waiting_for_operator_confirmation": waiting,
+            "controller_held": held,
+        }
+
+    @staticmethod
+    def _controller_status_signature(status: Mapping[str, Any]) -> tuple[Any, ...]:
+        return tuple(
+            status.get(key)
+            for key in (
+                "controller_available",
+                "controller_status",
+                "controller_executes_human_commands",
+                "controller_supports_policy_return",
+                "controller_waiting_for_operator_confirmation",
+                "controller_held",
+            )
+        )
+
+    def _executes_human_commands_externally(self) -> bool:
+        adapter = getattr(self, "_controller_adapter", None)
+        try:
+            return bool(adapter is not None and adapter.executes_human_commands)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _independent_controller_may_own_motion(self) -> bool:
+        session = self._tailrl_session
+        if session is None or not self._executes_human_commands_externally():
+            return False
+        state = session.snapshot().state
+        return state in (_ControlState.HUMAN, _ControlState.TRANSITION)
+
+    def _hold_independent_controller(self, reason: str) -> bool:
+        """Ask an out-of-process HUMAN servo loop to enter fail-closed hold."""
+
+        if not self._independent_controller_may_own_motion():
+            return True
+        if getattr(self, "_controller_held", False):
+            return True
+        hold = getattr(self._controller_adapter, "hold", None)
+        if not callable(hold):
+            self._on_event(
+                "error",
+                {
+                    "msg": "Safety request rejected: the independent HUMAN controller has no hold protocol; "
+                    "leave the current control loop running and stop it at the hardware layer."
+                },
+            )
+            return False
+        try:
+            hold(reason)
+        except Exception as exc:  # noqa: BLE001
+            self._on_event("error", {"msg": f"TailRL controller hold failed: {exc}"})
+            return False
+        self._controller_held = True
+        self._tailrl_transition_hold_evt.set()
+        self._running.clear()
+        if self._broker is not None:
+            self._broker.cancel_pending()
+        self._emit_tailrl_status(
+            f"Controller entered fail-closed hold ({reason}); restart/reconnect before another attempt."
+        )
+        return True
+
+    def confirm_tailrl_master_is_light(self) -> None:
+        """Forward the operator's explicit 'master is light' confirmation."""
+
+        self._require_tailrl_session()
+        capabilities = self._controller_capabilities()
+        if not capabilities["controller_waiting_for_operator_confirmation"]:
+            self._on_event(
+                "error",
+                {"msg": "Cannot confirm: the controller is not waiting for 'master is light'."},
+            )
+            return
+        confirm = getattr(self._controller_adapter, "confirm_master_is_light", None)
+        if not callable(confirm):
+            self._on_event("error", {"msg": "Controller adapter has no master-light confirmation API."})
+            return
+        try:
+            confirm()
+        except Exception as exc:  # noqa: BLE001
+            self._on_event("error", {"msg": f"Master-light confirmation failed: {exc}"})
+            return
+        self._emit_tailrl_status(
+            "Operator confirmed the master arm is light; waiting for bridge commit readiness."
+        )
 
     def request_tailrl_takeover(self) -> None:
         session = self._require_tailrl_session()
@@ -1150,8 +1409,16 @@ class EvalRunner:
                 boundary_observation_provider=_freeze_before_hardware_request,
             )
         except Exception as e:  # noqa: BLE001
-            self._tailrl_transition_hold_evt.clear()
-            self._on_event("error", {"msg": f"TailRL takeover request rejected: {e}"})
+            # Once a physical handover request has been attempted, a transport
+            # exception cannot prove that the bridge did not receive a partial
+            # request.  Keep the runner latched and require an explicit stop /
+            # reconnect instead of resuming policy commands.
+            self._tailrl_transition_hold_evt.set()
+            self._running.clear()
+            self._on_event(
+                "error",
+                {"msg": f"TailRL takeover request failed closed; stop/reconnect before resuming: {e}"},
+            )
             return
         self._emit_tailrl_status(
             f"Takeover requested (request {request.request_id}); waiting for controller acknowledgement."
@@ -1159,12 +1426,23 @@ class EvalRunner:
 
     def request_tailrl_policy_return(self) -> None:
         session = self._require_tailrl_session()
+        if not self._controller_capabilities()["controller_supports_policy_return"]:
+            self._on_event(
+                "error",
+                {"msg": "HUMAN -> POLICY is disabled until the physical return sequence is validated."},
+            )
+            return
         self._tailrl_transition_hold_evt.set()
         try:
             request = session.request_policy_return()
         except Exception as e:  # noqa: BLE001
-            self._tailrl_transition_hold_evt.clear()
-            self._on_event("error", {"msg": f"TailRL policy-return request rejected: {e}"})
+            self._tailrl_transition_hold_evt.set()
+            self._running.clear()
+            self._hold_independent_controller("policy return request failed")
+            self._on_event(
+                "error",
+                {"msg": f"TailRL policy-return request failed closed; stop/reconnect before resuming: {e}"},
+            )
             return
         self._emit_tailrl_status(
             f"Policy return requested (request {request.request_id}); waiting for controller acknowledgement."
@@ -1175,6 +1453,8 @@ class EvalRunner:
         if reason not in (_EndReason.SUCCESS, _EndReason.FAILURE, _EndReason.TIMEOUT):
             raise ValueError("TailRL UI only accepts success, failure, or timeout")
         self._require_tailrl_session()
+        if not self._hold_independent_controller(f"episode ended: {reason.value}"):
+            return
         self._tailrl_requests.put(("end", {"reason": reason}))
 
     def request_tailrl_annotation(
@@ -1224,6 +1504,12 @@ class EvalRunner:
         confirmed_by: str = "operator",
     ) -> None:
         self._require_tailrl_session()
+        if getattr(self, "_controller_held", False):
+            self._on_event(
+                "error",
+                {"msg": "Cannot start a new attempt while the controller is held; restart/reconnect the bridge."},
+            )
+            return
         if self._thread is None or not self._thread.is_alive():
             self._cfg.tailrl_group_id = group_id
             self._cfg.tailrl_reset_config_id = reset_config_id
@@ -1253,6 +1539,9 @@ class EvalRunner:
         if session is None:
             return
         status = _tailrl_session_status(session)
+        controller_status = self._controller_capabilities()
+        status.update(controller_status)
+        self._last_controller_status_signature = self._controller_status_signature(controller_status)
         log_path = getattr(self, "_tailrl_log_path", None)
         observation_dir = getattr(self, "_tailrl_observation_dir", None)
         if log_path is not None:
@@ -1290,6 +1579,7 @@ class EvalRunner:
         except Exception as e:  # noqa: BLE001
             logger.exception("TailRL controller acknowledgement failed")
             session.record_collection_failure(str(e), stage="autonomous_boundary_capture")
+            self._hold_independent_controller("controller acknowledgement failed")
             if self._broker is not None:
                 self._broker.cancel_pending()
             # The bridge can already be in standby/ready, or a commit write
@@ -1308,6 +1598,10 @@ class EvalRunner:
                 f"{confirmation.effective_command_seq}."
             )
             return True
+        controller_status = self._controller_capabilities()
+        signature = self._controller_status_signature(controller_status)
+        if signature != self._last_controller_status_signature:
+            self._emit_tailrl_status("Controller status changed.")
         return False
 
     def _drain_tailrl_requests(self) -> None:
@@ -1321,6 +1615,10 @@ class EvalRunner:
                 return
             try:
                 if operation == "end":
+                    if not self._hold_independent_controller(
+                        f"episode ended: {payload['reason'].value}"
+                    ):
+                        raise RuntimeError("independent HUMAN controller could not enter hold")
                     attempt = self._end_tailrl_attempt(session, payload["reason"])
                     self._running.clear()
                     assisted = session.state_machine.ever_intervened
@@ -1376,6 +1674,22 @@ class EvalRunner:
         self._tailrl_pending_takeover_boundary_ref = None
         return attempt
 
+    def _close_controller_adapter(self) -> None:
+        with self._lifecycle_lock:
+            if not self._controller_connect_attempted and not self._controller_connected:
+                return
+            adapter = self._controller_adapter
+            self._controller_connect_attempted = False
+            self._controller_connected = False
+        close = getattr(adapter, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("TailRL controller adapter close failed: %s", exc)
+                self._on_event("error", {"msg": f"TailRL controller close failed: {exc}"})
+        self._controller_held = False
+
     def _close_env(self) -> None:
         env = self._env
         self._env = None
@@ -1396,6 +1710,16 @@ class EvalRunner:
     def request_reset(self) -> None:
         if self._env is None:
             self._on_event("error", {"msg": "Cannot reset: not connected. Click Connect first."})
+            return
+        if self._controller_held or self._independent_controller_may_own_motion():
+            self._hold_independent_controller("physical reset requested during HUMAN control")
+            self._on_event(
+                "error",
+                {
+                    "msg": "Return-to-zero rejected while the independent HUMAN controller may own motion. "
+                    "The controller was held when supported; restart/reconnect before resetting."
+                },
+            )
             return
 
         running = self._thread is not None and self._thread.is_alive()
@@ -1431,6 +1755,13 @@ class EvalRunner:
         """Reset to home, then send a direct continuous gripper command."""
         if self._env is None:
             self._on_event("error", {"msg": "Cannot debug gripper: not connected. Click Connect first."})
+            return
+        if self._controller_held or self._independent_controller_may_own_motion():
+            self._hold_independent_controller("debug gripper reset requested during HUMAN control")
+            self._on_event(
+                "error",
+                {"msg": "Debug gripper command rejected while the independent HUMAN controller may own motion."},
+            )
             return
 
         value = float(value)
@@ -1798,6 +2129,20 @@ class EvalRunner:
             if recorder.sampler_error:
                 self._on_event("info", {"msg": f"Video recording issue: {recorder.sampler_error}"})
 
+    def _dispatch_control_command(self, source: _ControlSource, action: np.ndarray) -> bool:
+        """Execute a command unless the bridge already owns HUMAN transport.
+
+        Returns whether ``env.step`` was called.  HUMAN samples are still
+        recorded by the caller at the configured loop rate when this returns
+        ``False``.
+        """
+
+        if source is _ControlSource.HUMAN and self._executes_human_commands_externally():
+            return False
+        with self._env_lock:
+            self._env.step(action)
+        return True
+
     # ------------------------------------------------------------------ #
     def _run_loop(self) -> None:
         period = 1.0 / max(1.0, self._cfg.max_hz)
@@ -1851,6 +2196,16 @@ class EvalRunner:
                 self._poll_tailrl_controller()
                 if self._reset_evt.is_set():
                     self._reset_evt.clear()
+                    if self._controller_held or self._independent_controller_may_own_motion():
+                        self._hold_independent_controller("queued physical reset reached HUMAN control")
+                        self._on_event(
+                            "error",
+                            {
+                                "msg": "Queued return-to-zero rejected because the independent HUMAN "
+                                "controller may own motion; restart/reconnect before resetting."
+                            },
+                        )
+                        continue
                     try:
                         self._on_event("info", {"msg": "Return-to-zero in progress ..."})
                         if self._tailrl_session is not None and self._tailrl_session.snapshot().attempt_active:
@@ -1990,9 +2345,11 @@ class EvalRunner:
                     if self._manual_control_evt.is_set():
                         continue
                     self._emit_gripper_status(action_arr)
+                    # This is the runner's 30 Hz sampling/recording boundary.
+                    # The bridge's earlier 100 Hz hardware timestamp remains in
+                    # action_conversion["controller_command_timestamp"].
                     command_timestamp = time.monotonic()
-                    with self._env_lock:
-                        self._env.step(action_arr)
+                    self._dispatch_control_command(source, action_arr)
                     if self._tailrl_session is not None:
                         self._tailrl_session.record_step(
                             observation_timestamp=observation_timestamp,
@@ -2013,10 +2370,10 @@ class EvalRunner:
                         and self._step_count >= self._cfg.max_steps
                         and self._tailrl_session.snapshot().attempt_active
                     ):
-                        self._end_tailrl_attempt(
-                            self._tailrl_session,
-                            _EndReason.TIMEOUT,
-                        )
+                        if not self._hold_independent_controller("maximum step count reached"):
+                            self._running.clear()
+                            continue
+                        self._end_tailrl_attempt(self._tailrl_session, _EndReason.TIMEOUT)
                         self._running.clear()
                         self._emit_tailrl_status("Maximum step count reached; attempt ended as timeout.")
                 except _broker.StalePolicyResultError:
@@ -2045,6 +2402,7 @@ class EvalRunner:
                             str(e),
                             stage="control_loop",
                         )
+                        self._hold_independent_controller("collection runtime failure")
                         self._tailrl_session.cancel_active_policy_decision(reason="collection_runtime_failure")
                         if self._broker is not None:
                             self._broker.cancel_pending()

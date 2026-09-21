@@ -661,6 +661,10 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._last_checkpoint_by_mode: dict[str, str] = {}
         self._current_checkpoint_default = ""
         self._tailrl_controller_available = False
+        self._tailrl_controller_executes_human_commands = False
+        self._tailrl_supports_policy_return = False
+        self._tailrl_waiting_for_master_confirmation = False
+        self._tailrl_controller_held = False
         self._tailrl_state = "disabled"
         self._tailrl_boundary_reason: Optional[str] = None
         self._tailrl_intervention_id: Optional[str] = None
@@ -1047,7 +1051,7 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.btn_debug_gripper.clicked.connect(self._on_debug_gripper)
         btn_row.addWidget(self.btn_debug_gripper)
         self.sp_debug_gripper = QtWidgets.QDoubleSpinBox()
-        self.sp_debug_gripper.setRange(0.0, 4.0)
+        self.sp_debug_gripper.setRange(0.0, 0.1)
         self.sp_debug_gripper.setDecimals(4)
         self.sp_debug_gripper.setSingleStep(0.01)
         self.sp_debug_gripper.setValue(0.06)
@@ -1119,6 +1123,15 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.key_tailrl_takeover = QtWidgets.QKeySequenceEdit(QtGui.QKeySequence("Ctrl+Shift+T"))
         self.key_tailrl_takeover.setMaximumWidth(72)
         tailrl_control_row.addWidget(self.key_tailrl_takeover)
+        self.btn_tailrl_confirm_light = QtWidgets.QPushButton("确认主臂已变轻")
+        self.btn_tailrl_confirm_light.setToolTip(
+            "Only click after the bridge asks for confirmation and the master arm is physically light."
+        )
+        self.btn_tailrl_confirm_light.clicked.connect(self._on_tailrl_confirm_master_light)
+        tailrl_control_row.addWidget(self.btn_tailrl_confirm_light)
+        self.key_tailrl_confirm_light = QtWidgets.QKeySequenceEdit(QtGui.QKeySequence("Ctrl+Shift+F"))
+        self.key_tailrl_confirm_light.setMaximumWidth(72)
+        tailrl_control_row.addWidget(self.key_tailrl_confirm_light)
         self.btn_tailrl_policy = QtWidgets.QPushButton("Request POLICY")
         self.btn_tailrl_policy.clicked.connect(self._on_tailrl_policy_return)
         tailrl_control_row.addWidget(self.btn_tailrl_policy)
@@ -1322,6 +1335,13 @@ class EvalGUI(QtWidgets.QMainWindow):
         self._tailrl_takeover_shortcut.activated.connect(self._on_tailrl_takeover)
         self.key_tailrl_takeover.keySequenceChanged.connect(self._tailrl_takeover_shortcut.setKey)
 
+        self._tailrl_confirm_light_shortcut = QtWidgets.QShortcut(
+            self.key_tailrl_confirm_light.keySequence(), self
+        )
+        self._tailrl_confirm_light_shortcut.setContext(QtCore.Qt.ApplicationShortcut)
+        self._tailrl_confirm_light_shortcut.activated.connect(self._on_tailrl_confirm_master_light)
+        self.key_tailrl_confirm_light.keySequenceChanged.connect(self._tailrl_confirm_light_shortcut.setKey)
+
         self._tailrl_policy_shortcut = QtWidgets.QShortcut(
             self.key_tailrl_policy.keySequence(), self
         )
@@ -1373,9 +1393,11 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.le_tailrl_reset.setEnabled(configuring)
         self.cb_tailrl_reset_confirmed.setEnabled(configuring or bool(enabled))
         self.key_tailrl_takeover.setEnabled(bool(enabled))
-        self.key_tailrl_policy.setEnabled(bool(enabled))
+        self.key_tailrl_confirm_light.setEnabled(bool(enabled))
+        self.key_tailrl_policy.setEnabled(bool(enabled) and self._tailrl_supports_policy_return)
         self.btn_tailrl_new_attempt.setEnabled(False)
         self.btn_tailrl_takeover.setEnabled(False)
+        self.btn_tailrl_confirm_light.setEnabled(False)
         self.btn_tailrl_policy.setEnabled(False)
         self.btn_tailrl_correction_valid.setEnabled(False)
         self.btn_tailrl_correction_exclude.setEnabled(False)
@@ -1403,6 +1425,15 @@ class EvalGUI(QtWidgets.QMainWindow):
         if self._runner is None or not self.cb_tailrl.isChecked():
             return
         self._runner.request_tailrl_policy_return()
+
+    def _on_tailrl_confirm_master_light(self) -> None:
+        if (
+            self._runner is None
+            or not self.cb_tailrl.isChecked()
+            or not self._tailrl_waiting_for_master_confirmation
+        ):
+            return
+        self._runner.confirm_tailrl_master_is_light()
 
     def _on_tailrl_correction_valid(self) -> None:
         if self._runner is None or self._tailrl_intervention_id is None:
@@ -1462,10 +1493,30 @@ class EvalGUI(QtWidgets.QMainWindow):
         status = dict(payload) if isinstance(payload, dict) else {}
         self._tailrl_state = str(status.get("state", self._tailrl_state))
         self._tailrl_controller_available = bool(status.get("controller_available", False))
+        self._tailrl_controller_executes_human_commands = bool(
+            status.get("controller_executes_human_commands", False)
+        )
+        self._tailrl_supports_policy_return = bool(
+            status.get("controller_supports_policy_return", False)
+        )
+        self._tailrl_waiting_for_master_confirmation = bool(
+            status.get("controller_waiting_for_operator_confirmation", False)
+        )
+        self._tailrl_controller_held = bool(status.get("controller_held", False))
         controller_status = str(status.get("controller_status", "controller status unavailable"))
+        controller_mode = (
+            "bridge executes HUMAN commands"
+            if self._tailrl_controller_executes_human_commands
+            else "runner executes HUMAN commands"
+        )
+        if self._tailrl_waiting_for_master_confirmation:
+            controller_mode += "; waiting for explicit 'master is light' confirmation"
+        if self._tailrl_controller_held:
+            controller_mode += "; HELD — reconnect required"
         self.lbl_tailrl_adapter.setText(
             f"Controller {'available' if self._tailrl_controller_available else 'unavailable'}: "
-            f"{controller_status}. Requests become effective only after controller acknowledgement."
+            f"{controller_status}. {controller_mode}. "
+            "Requests become effective only after controller acknowledgement."
         )
         self.lbl_tailrl_adapter.setStyleSheet(
             "color:#7c7;" if self._tailrl_controller_available else "color:#c77;"
@@ -1593,12 +1644,21 @@ class EvalGUI(QtWidgets.QMainWindow):
             and self._tailrl_state == "policy"
             and not in_transition
         )
+        self.btn_tailrl_confirm_light.setEnabled(
+            active
+            and self._tailrl_controller_available
+            and in_transition
+            and self._tailrl_waiting_for_master_confirmation
+            and not self._tailrl_controller_held
+        )
         self.btn_tailrl_policy.setEnabled(
             active
             and self._tailrl_controller_available
+            and self._tailrl_supports_policy_return
             and self._tailrl_state == "human"
             and not in_transition
         )
+        self.key_tailrl_policy.setEnabled(self._tailrl_supports_policy_return)
         for button in (self.btn_tailrl_success, self.btn_tailrl_failure, self.btn_tailrl_timeout):
             button.setEnabled(active and not in_transition)
         score_editable = boundary_sealed
@@ -2589,10 +2649,14 @@ class EvalGUI(QtWidgets.QMainWindow):
         runner = self._runner
         if runner is None:
             return
-        runner.pause()
+        paused = runner.pause()
         runner.request_reset()
-        self.btn_pause.setText("▶ Resume")
-        self._log_error("Manual trajectory emergency stop: annotation discarded, inference paused, RTZ queued.")
+        if paused:
+            self.btn_pause.setText("▶ Resume")
+        self._log_error(
+            "Manual trajectory emergency stop: annotation discarded; pause/RTZ requested. "
+            "If the external HUMAN bridge owns motion, it is held and RTZ is rejected until reconnect."
+        )
 
     def _on_submode_changed(self, *_) -> None:
         if self._runtime.mode in _BLOCKING_ONLY_MODES:
@@ -2886,13 +2950,13 @@ class EvalGUI(QtWidgets.QMainWindow):
         if self._runner is None:
             return
         if self._runner.running:
-            self._runner.pause()
-            self.btn_pause.setText("▶ Resume")
-            self._log_info("Paused.")
+            if self._runner.pause():
+                self.btn_pause.setText("▶ Resume")
+                self._log_info("Paused.")
         else:
-            self._runner.resume()
-            self.btn_pause.setText("❙❙ Pause")
-            self._log_info("Resumed.")
+            if self._runner.resume():
+                self.btn_pause.setText("❙❙ Pause")
+                self._log_info("Resumed.")
 
     def _on_stop(self) -> None:
         if self._runner is None:
@@ -3069,6 +3133,48 @@ def main() -> None:
         default=120.0,
     )
     p.add_argument("--dry_run", action="store_true")
+    p.add_argument("--tailrl_collection", "--tailrl-collection", action="store_true")
+    p.add_argument(
+        "--tailrl_controller_backend",
+        "--tailrl-controller-backend",
+        choices=("unavailable", "piper_bridge"),
+        default="unavailable",
+        help="Controller adapter. piper_bridge is connected only when TailRL collection is enabled.",
+    )
+    p.add_argument(
+        "--tailrl_piper_bridge_host",
+        "--tailrl-piper-bridge-host",
+        default="127.0.0.1",
+    )
+    p.add_argument(
+        "--tailrl_piper_bridge_port",
+        "--tailrl-piper-bridge-port",
+        type=int,
+        default=8765,
+    )
+    p.add_argument(
+        "--tailrl_piper_active_sides",
+        "--tailrl-piper-active-sides",
+        nargs="+",
+        choices=("left", "right"),
+        default=("right",),
+    )
+    p.add_argument(
+        "--tailrl_piper_allow_policy_return",
+        "--tailrl-piper-allow-policy-return",
+        action="store_true",
+        help="Unsafe by default; enable only after the physical HUMAN -> POLICY sequence is validated.",
+    )
+    p.add_argument(
+        "--tailrl_policy_target_left_topic",
+        "--tailrl-policy-target-left-topic",
+        default="/tailrl/policy_target_left",
+    )
+    p.add_argument(
+        "--tailrl_policy_target_right_topic",
+        "--tailrl-policy-target-right-topic",
+        default="/tailrl/policy_target_right",
+    )
     p.add_argument("--dump_dir", default="debug_inputs")
     p.add_argument("--log", default="INFO")
     args = p.parse_args()
@@ -3084,6 +3190,14 @@ def main() -> None:
         topic_wait_timeout=args.topic_wait_timeout,
         dry_run=args.dry_run,
         dump_dir=args.dump_dir,
+        tailrl_collection=args.tailrl_collection,
+        tailrl_controller_backend=args.tailrl_controller_backend,
+        tailrl_piper_bridge_host=args.tailrl_piper_bridge_host,
+        tailrl_piper_bridge_port=args.tailrl_piper_bridge_port,
+        tailrl_piper_active_sides=tuple(args.tailrl_piper_active_sides),
+        tailrl_piper_allow_policy_return=args.tailrl_piper_allow_policy_return,
+        tailrl_policy_target_left_topic=args.tailrl_policy_target_left_topic,
+        tailrl_policy_target_right_topic=args.tailrl_policy_target_right_topic,
     )
     runtime = _modes.RuntimeState(mode=EvalGUI._canonical_mode(args.mode), task=args.task)
 

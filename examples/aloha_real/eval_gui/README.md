@@ -37,15 +37,31 @@ chain and applies the last review.
 The **Request HUMAN** and **Request POLICY** buttons (shortcuts are editable in
 the panel) only create handover requests.  They do not change the logged command
 source.  A `ControllerAdapter` must separately acknowledge the request at a
-control boundary.  Entering HUMAN cancels the remaining policy chunk; returning
-to POLICY also cancels it and requires a newly acquired observation.
+control boundary.  Entering HUMAN cancels the remaining policy chunk.  The
+Piper bridge then waits until it reports that teach mode is ready; only at that
+point does the GUI enable **确认主臂已变轻** (`Ctrl+Shift+F`).  This explicit
+operator confirmation is required before the bridge can commit HUMAN control.
 
-This repository currently has no Piper leader/master command-input API.  The
-GUI therefore uses `UnavailableControllerAdapter`, displays that limitation,
-and disables takeover.  This is not a verified real-robot takeover path.  A
-hardware integration must implement the `ControllerAdapter` protocol in
-`src/openpi/training/tailrl/collection.py`; `MockControllerAdapter` is only for
-CPU tests or explicit dry-run harnesses.
+The default controller backend remains `unavailable`, preserving ordinary
+evaluation.  To use the separately started localhost Piper bridge, launch the
+GUI with `--tailrl-controller-backend piper_bridge` (and, when desired,
+`--tailrl-piper-active-sides right` or `left right`).  The bridge backend is
+rejected under `--dry_run`.  It publishes physical puppet commands on
+`/master/joint_left` and `/master/joint_right`; the eval process is redirected
+to the distinct `/tailrl/policy_target_left` and
+`/tailrl/policy_target_right` topics, so there is exactly one physical command
+publisher.  During committed HUMAN control the bridge owns its 100 Hz servo
+loop.  The GUI runner does not call `env.step()` a second time, but continues to
+sample and persist the latest bridge command and observation at 30 Hz.
+
+HUMAN -> POLICY remains disabled by default and its GUI control stays disabled;
+`--tailrl-piper-allow-policy-return` is an explicit expert-only opt-in after the
+physical return sequence has been validated.  Pause/end/reset while the bridge
+may own HUMAN motion first request a fail-closed bridge hold.  Physical reset is
+still rejected and requires restarting/reconnecting the bridge.  If an adapter
+does not implement hold, these operations are rejected rather than pretending
+the independent servo loop stopped.  `MockControllerAdapter` remains CPU-test
+only.
 
 Collection refuses an ordinary ODE policy server.  On connect it requires and
 locks `tailrl_enabled=true`, the `flow_sde` backend, policy/preprocessing/
@@ -85,8 +101,8 @@ therefore not repeated in control-rate JSON, while remaining exactly
 recoverable for training.  H.264 remains visualization-only and is lossy.
 The NPZ writer deliberately uses uncompressed NPY members to avoid deflate CPU
 work in the HUMAN control path.  Writes are still synchronous and fail closed;
-with no real Piper master adapter in this repository, control-period latency is
-not claimed to be hardware-validated and must be benchmarked on target storage.
+30 Hz collection latency must be benchmarked on the AgileX target storage
+before a production round.
 
 ## Modes
 
