@@ -28,6 +28,10 @@ from openpi.training.tailrl.intervention import StateChangeRequest
 PIPER_BRIDGE_PROTOCOL_VERSION = "tailrl_piper_bridge_v1"
 PIPER_ACTION_DIM = 14
 PIPER_SIDES = frozenset({"left", "right"})
+PIPER_GRIPPER_INDICES = (6, 13)
+PIPER_GRIPPER_COMMAND_MIN_M = 0.0
+PIPER_GRIPPER_COMMAND_MAX_M = 0.1
+PIPER_GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
 PIPER_TOPIC_KEYS = (
     "policy_target_left",
     "policy_target_right",
@@ -38,6 +42,109 @@ PIPER_TOPIC_KEYS = (
 
 class PiperBridgeProtocolError(RuntimeError):
     """The bridge violated the versioned IPC contract."""
+
+
+def _validated_action14(value: Any, *, name: str) -> tuple[float, ...]:
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes):
+        raise PiperBridgeProtocolError(f"{name} must be a sequence")
+    if any(isinstance(item, bool) for item in value):
+        raise PiperBridgeProtocolError(f"{name} must contain 14 finite values")
+    try:
+        action = tuple(float(item) for item in value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise PiperBridgeProtocolError(f"{name} must contain 14 finite values") from exc
+    if len(action) != PIPER_ACTION_DIM or not all(math.isfinite(item) for item in action):
+        raise PiperBridgeProtocolError(f"{name} must contain 14 finite values")
+    return action
+
+
+def _validated_human_saturation(
+    payload: Mapping[str, Any],
+    *,
+    action: tuple[float, ...],
+) -> tuple[tuple[float, ...], dict[str, Any]]:
+    """Verify that the bridge reported exactly the command it saturated."""
+
+    raw = _validated_action14(payload.get("raw_master_action"), name="Piper raw_master_action")
+    if any(not 0.0 <= raw[index] <= 0.12 for index in PIPER_GRIPPER_INDICES):
+        raise PiperBridgeProtocolError("Piper raw_master_action grippers must be feedback in [0, 0.12] metres")
+    expected = list(raw)
+    for index in PIPER_GRIPPER_INDICES:
+        expected[index] = min(
+            PIPER_GRIPPER_COMMAND_MAX_M,
+            max(PIPER_GRIPPER_COMMAND_MIN_M, raw[index]),
+        )
+    if any(
+        not math.isclose(actual, wanted, rel_tol=0.0, abs_tol=1e-12)
+        for actual, wanted in zip(action, expected, strict=True)
+    ):
+        raise PiperBridgeProtocolError("Piper HUMAN action does not equal saturated raw_master_action")
+
+    metadata = payload.get("gripper_saturation")
+    if not isinstance(metadata, Mapping):
+        raise PiperBridgeProtocolError("Piper HUMAN command is missing gripper_saturation metadata")
+    required_keys = {
+        "schema_version",
+        "indices",
+        "units",
+        "minimum_m",
+        "maximum_m",
+        "input_gripper_m",
+        "output_gripper_m",
+        "clipped",
+    }
+    if set(metadata) != required_keys:
+        raise PiperBridgeProtocolError("Piper HUMAN gripper_saturation metadata has an invalid schema")
+    if metadata.get("schema_version") != PIPER_GRIPPER_SATURATION_SCHEMA:
+        raise PiperBridgeProtocolError("Piper HUMAN gripper saturation schema version mismatch")
+    if metadata.get("indices") != list(PIPER_GRIPPER_INDICES) or metadata.get("units") != "m":
+        raise PiperBridgeProtocolError("Piper HUMAN gripper saturation layout mismatch")
+    minimum = metadata.get("minimum_m")
+    maximum = metadata.get("maximum_m")
+    if (
+        isinstance(minimum, bool)
+        or not isinstance(minimum, int | float)
+        or isinstance(maximum, bool)
+        or not isinstance(maximum, int | float)
+        or not math.isfinite(float(minimum))
+        or not math.isfinite(float(maximum))
+        or float(minimum) != PIPER_GRIPPER_COMMAND_MIN_M
+        or float(maximum) != PIPER_GRIPPER_COMMAND_MAX_M
+    ):
+        raise PiperBridgeProtocolError("Piper HUMAN gripper saturation bounds mismatch")
+
+    expected_inputs = [raw[index] for index in PIPER_GRIPPER_INDICES]
+    expected_outputs = [expected[index] for index in PIPER_GRIPPER_INDICES]
+    input_values = metadata.get("input_gripper_m")
+    output_values = metadata.get("output_gripper_m")
+    clipped = metadata.get("clipped")
+    if (
+        not isinstance(input_values, list)
+        or not isinstance(output_values, list)
+        or len(input_values) != 2
+        or len(output_values) != 2
+        or not all(not isinstance(item, bool) and isinstance(item, int | float) for item in input_values)
+        or not all(not isinstance(item, bool) and isinstance(item, int | float) for item in output_values)
+        or not all(math.isfinite(float(item)) for item in input_values + output_values)
+    ):
+        raise PiperBridgeProtocolError("Piper HUMAN gripper saturation values are invalid")
+    if any(
+        not math.isclose(float(actual), wanted, rel_tol=0.0, abs_tol=1e-12)
+        for actual, wanted in zip(input_values, expected_inputs, strict=True)
+    ) or any(
+        not math.isclose(float(actual), wanted, rel_tol=0.0, abs_tol=1e-12)
+        for actual, wanted in zip(output_values, expected_outputs, strict=True)
+    ):
+        raise PiperBridgeProtocolError("Piper HUMAN gripper saturation metadata disagrees with its actions")
+    expected_clipped = [before != after for before, after in zip(expected_inputs, expected_outputs, strict=True)]
+    if (
+        not isinstance(clipped, list)
+        or any(not isinstance(item, bool) for item in clipped)
+        or clipped != expected_clipped
+    ):
+        raise PiperBridgeProtocolError("Piper HUMAN gripper saturation clipped flags are invalid")
+
+    return raw, dict(metadata)
 
 
 @dataclass(frozen=True)
@@ -427,12 +534,8 @@ class PiperBridgeControllerAdapter:
         payload = message.payload
         if payload.get("protocol_version") != PIPER_BRIDGE_PROTOCOL_VERSION:
             raise PiperBridgeProtocolError("HUMAN command protocol version mismatch")
-        values = payload.get("action")
-        if not isinstance(values, Sequence) or isinstance(values, str | bytes):
-            raise PiperBridgeProtocolError("Piper HUMAN action must be a sequence")
-        action = tuple(float(value) for value in values)
-        if len(action) != PIPER_ACTION_DIM or not all(math.isfinite(value) for value in action):
-            raise PiperBridgeProtocolError("Piper HUMAN action must contain 14 finite values")
+        action = _validated_action14(payload.get("action"), name="Piper HUMAN action")
+        raw_master_action, saturation = _validated_human_saturation(payload, action=action)
         command_timestamp = payload.get("hardware_command_timestamp")
         if not isinstance(command_timestamp, int | float) or not math.isfinite(command_timestamp):
             raise PiperBridgeProtocolError("Piper HUMAN command timestamp must be finite")
@@ -445,6 +548,8 @@ class PiperBridgeControllerAdapter:
             "servo_rate_hz": payload.get("servo_rate_hz"),
             "master_feedback_timestamps": payload.get("master_feedback_timestamps"),
             "active_sides": list(self._config.active_sides),
+            "raw_master_action": list(raw_master_action),
+            "gripper_saturation": saturation,
         }
         return ControllerCommand(
             action=action,

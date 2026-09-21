@@ -140,7 +140,7 @@ def test_contract_constants_document_physical_gripper_boundary() -> None:
     assert piper_real_env.DEFAULT_GRIPPER_OPEN == 0.1
     assert piper_real_env.DEFAULT_GRIPPER_CLOSE == 0.0
     assert piper_real_env.PIPER_GRIPPER_MAX_M == 0.1
-    assert piper_real_env.LEGACY_DATA_GRIPPER_MAX_M == 0.11004
+    assert piper_real_env.LEGACY_DATA_GRIPPER_MAX_M == 0.112
     assert piper_real_env.DEFAULT_RESET_POSITION == [0.0, -1.5, 1.5, 0.0, 0.0, 0.0]
 
 
@@ -181,6 +181,30 @@ def test_step_publishes_exact_left_first_seven_dimensional_commands() -> None:
     assert right_messages[0].name == [f"joint{i}" for i in range(7)]
     assert left_messages[0].header.stamp == 123.0
     assert timestep.step_type == piper_real_env.dm_env.StepType.MID
+
+
+def test_float32_point_one_is_canonicalized_before_ros_publish() -> None:
+    environment, ros = _make_env()
+    action = _valid_action().astype(np.float32)
+    action[[6, 13]] = np.float32(0.1)
+    assert float(action[6]) > 0.1
+
+    canonical = piper_real_env.validate_action14(action)
+    environment.step(action)
+
+    assert canonical.dtype == np.float64
+    assert canonical[6] == 0.1
+    assert canonical[13] == 0.1
+    assert ros.publishers["/master/joint_left"].messages[0].position[6] == 0.1
+    assert ros.publishers["/master/joint_right"].messages[0].position[6] == 0.1
+
+
+def test_float32_tolerance_does_not_admit_a_real_overrange_command() -> None:
+    action = _valid_action()
+    action[13] = 0.1001
+
+    with pytest.raises(ValueError, match="metres"):
+        piper_real_env.validate_action14(action)
 
 
 @pytest.mark.parametrize(

@@ -25,6 +25,11 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 PROTOCOL_VERSION = "tailrl_piper_bridge_v1"
 ACTION_DIM = 14
 SIDE_ORDER = ("left", "right")
+GRIPPER_INDICES = (6, 13)
+GRIPPER_COMMAND_MIN_M = 0.0
+GRIPPER_COMMAND_MAX_M = 0.1
+GRIPPER_FEEDBACK_MAX_M = 0.12
+GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
 
 PHASE_POLICY = "policy"
 PHASE_STANDBY = "standby"
@@ -55,6 +60,36 @@ def _validate_positive(value: float, name: str, *, allow_zero: bool = False) -> 
     if not valid:
         qualifier = "non-negative" if allow_zero else "positive"
         raise ValueError(f"{name} must be finite and {qualifier}")
+
+
+def _saturate_command_grippers(
+    action: Sequence[float],
+) -> Tuple[Tuple[float, ...], Dict[str, Any]]:
+    """Clip only gripper dimensions into the Piper command range.
+
+    Feedback is allowed through 0.12 m, but an emitted SDK/ROS command must be
+    in [0, 0.1] m.  Returning detached audit metadata lets the client preserve
+    the feedback-derived proposal separately from the command actually sent.
+    """
+
+    raw = _validate_vector(action, ACTION_DIM, "Piper action")
+    result = list(raw)
+    for index in GRIPPER_INDICES:
+        result[index] = min(GRIPPER_COMMAND_MAX_M, max(GRIPPER_COMMAND_MIN_M, raw[index]))
+    command = tuple(result)
+    input_grippers = [raw[index] for index in GRIPPER_INDICES]
+    output_grippers = [command[index] for index in GRIPPER_INDICES]
+    metadata = {
+        "schema_version": GRIPPER_SATURATION_SCHEMA,
+        "indices": list(GRIPPER_INDICES),
+        "units": "m",
+        "minimum_m": GRIPPER_COMMAND_MIN_M,
+        "maximum_m": GRIPPER_COMMAND_MAX_M,
+        "input_gripper_m": input_grippers,
+        "output_gripper_m": output_grippers,
+        "clipped": [input_grippers[index] != output_grippers[index] for index in range(len(input_grippers))],
+    }
+    return command, metadata
 
 
 @dataclass(frozen=True)
@@ -155,6 +190,8 @@ class MasterFeedback:
             if not _is_finite_number(value):
                 raise ValueError(f"master {name} must be finite")
             object.__setattr__(self, name, float(value))
+        if not GRIPPER_COMMAND_MIN_M <= self.gripper_m <= GRIPPER_FEEDBACK_MAX_M:
+            raise ValueError("master gripper_m feedback must be within [0, 0.12] metres")
         if self.feedback_rate_hz < 0:
             raise ValueError("master feedback_rate_hz must be non-negative")
         if isinstance(self.ctrl_mode, bool) or not isinstance(self.ctrl_mode, int):
@@ -183,6 +220,8 @@ class PuppetFeedback:
             if not _is_finite_number(value):
                 raise ValueError(f"puppet {name} must be finite")
             object.__setattr__(self, name, float(value))
+        if not GRIPPER_COMMAND_MIN_M <= self.gripper_m <= GRIPPER_FEEDBACK_MAX_M:
+            raise ValueError("puppet gripper_m feedback must be within [0, 0.12] metres")
         if self.feedback_rate_hz < 0:
             raise ValueError("puppet feedback_rate_hz must be non-negative")
         if not isinstance(self.healthy, bool) or not isinstance(self.fault, str):
@@ -471,7 +510,9 @@ class BridgeCore:
         if start_problem:
             raise ValueError(start_problem)
 
-        self._alignment_anchor_master = self._master_target_action()
+        # Movement detection uses unsaturated feedback so motion above the
+        # physical command ceiling cannot be hidden by the actuator clamp.
+        self._alignment_anchor_master = self._raw_master_target_action()
         self._alignment_command = self._puppet_pose_action()
         self._alignment_settled_since = None
         self._set_phase(PHASE_ALIGNING, "operator confirmed; rate-limited puppet alignment in progress")
@@ -675,7 +716,7 @@ class BridgeCore:
         anchor = self._alignment_anchor_master
         if anchor is None:
             return "alignment master anchor is missing"
-        current = self._master_target_action()
+        current = self._raw_master_target_action()
         for side in self._config.active_sides:
             offset = self._side_offset(side)
             maximum_joint_motion = max(abs(current[offset + index] - anchor[offset + index]) for index in range(6))
@@ -695,7 +736,9 @@ class BridgeCore:
                 for index in range(6)
             ):
                 return False
-            if abs(master.gripper_m - puppet.gripper_m) > self._config.alignment_settle_gripper_error_m:
+            master_gripper = min(GRIPPER_COMMAND_MAX_M, max(GRIPPER_COMMAND_MIN_M, master.gripper_m))
+            puppet_gripper = min(GRIPPER_COMMAND_MAX_M, max(GRIPPER_COMMAND_MIN_M, puppet.gripper_m))
+            if abs(master_gripper - puppet_gripper) > self._config.alignment_settle_gripper_error_m:
                 return False
         return True
 
@@ -708,7 +751,7 @@ class BridgeCore:
                 return f"{side} HUMAN follow error {math.degrees(maximum_error):.1f} deg exceeds {math.degrees(self._config.human_follow_joint_error_rad):.1f} deg"
         return ""
 
-    def _master_target_action(self) -> Tuple[float, ...]:
+    def _raw_master_target_action(self) -> Tuple[float, ...]:
         base = self._hold_action or self._last_servo_action or self._policy_action
         if base is None:
             raise RuntimeError("no base action is available")
@@ -720,6 +763,10 @@ class BridgeCore:
             result[offset + 6] = feedback.gripper_m
         return tuple(result)
 
+    def _master_target_action(self) -> Tuple[float, ...]:
+        command, _metadata = _saturate_command_grippers(self._raw_master_target_action())
+        return command
+
     def _puppet_pose_action(self) -> Tuple[float, ...]:
         base = self._hold_action or self._last_servo_action or self._policy_action
         if base is None:
@@ -730,7 +777,8 @@ class BridgeCore:
             offset = self._side_offset(side)
             result[offset : offset + 6] = feedback.joints_rad
             result[offset + 6] = feedback.gripper_m
-        return tuple(result)
+        command, _metadata = _saturate_command_grippers(tuple(result))
+        return command
 
     def _all_standby(self) -> bool:
         return all(self._master_feedback[side].ctrl_mode == 0 for side in self._config.active_sides)
@@ -744,11 +792,17 @@ class BridgeCore:
     def _human_command_message(self, intent: ServoIntent) -> Dict[str, Any]:
         if intent.action is None:
             raise RuntimeError("HUMAN intent must contain an action")
+        raw_master_action = self._raw_master_target_action()
+        applied_action, saturation = _saturate_command_grippers(raw_master_action)
+        if applied_action != intent.action:
+            raise RuntimeError("HUMAN audit action differs from the action applied this tick")
         self._human_sequence += 1
         return {
             "protocol_version": PROTOCOL_VERSION,
             "message_type": "human_command",
             "action": list(intent.action),
+            "raw_master_action": list(raw_master_action),
+            "gripper_saturation": saturation,
             "hardware_command_timestamp": intent.timestamp,
             "sequence": self._human_sequence,
             "servo_rate_hz": self._config.servo_rate_hz,

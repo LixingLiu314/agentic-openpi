@@ -191,9 +191,66 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
     human = [message for message in result.outbound_messages if message["message_type"] == "human_command"]
     assert len(human) == 1
     assert human[0]["action"] == list(result.servo_intent.action)
+    assert human[0]["raw_master_action"] == list(result.servo_intent.action)
+    assert human[0]["gripper_saturation"] == {
+        "schema_version": "piper_gripper_saturation_v1",
+        "indices": [6, 13],
+        "units": "m",
+        "minimum_m": 0.0,
+        "maximum_m": 0.1,
+        "input_gripper_m": [0.02, 0.005],
+        "output_gripper_m": [0.02, 0.005],
+        "clipped": [False, False],
+    }
     assert human[0]["sequence"] == 1
     assert human[0]["servo_rate_hz"] == 100.0
     assert human[0]["master_feedback_timestamps"] == {"right": clock()}
+
+
+def test_human_gripper_feedback_is_saturated_before_alignment_and_apply() -> None:
+    core, clock, rig = make_core()
+    frozen_left = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.02)
+    policy_action = frozen_left + (0.0,) * 7
+    rig.master_grippers["right"] = 0.11004
+    rig.puppet_grippers["right"] = 0.11004
+
+    reach_human(core, clock, rig, policy_action)
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    result = core.tick()
+
+    assert result.servo_intent is not None
+    assert result.servo_intent.source == "human"
+    assert result.servo_intent.action[:13] == (*frozen_left, *([0.0] * 6))
+    assert result.servo_intent.action[13] == 0.1
+    human = [message for message in result.outbound_messages if message["message_type"] == "human_command"]
+    assert len(human) == 1
+    assert human[0]["action"] == list(result.servo_intent.action)
+    assert human[0]["raw_master_action"][13] == 0.11004
+    assert human[0]["gripper_saturation"]["input_gripper_m"] == [0.02, 0.11004]
+    assert human[0]["gripper_saturation"]["output_gripper_m"] == [0.02, 0.1]
+    assert human[0]["gripper_saturation"]["clipped"] == [False, True]
+
+
+def test_feedback_boundary_allows_point_twelve_but_rejects_nan() -> None:
+    feedback = MasterFeedback(
+        joints_rad=(0.0,) * 6,
+        gripper_m=0.12,
+        timestamp=1.0,
+        feedback_rate_hz=100.0,
+        ctrl_mode=2,
+        teach_status=1,
+    )
+    assert feedback.gripper_m == 0.12
+    with pytest.raises(ValueError, match="finite"):
+        MasterFeedback(
+            joints_rad=(0.0,) * 6,
+            gripper_m=math.nan,
+            timestamp=1.0,
+            feedback_rate_hz=100.0,
+            ctrl_mode=2,
+            teach_status=1,
+        )
 
 
 def test_both_sides_are_checked_and_emitted_left_first() -> None:

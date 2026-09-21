@@ -19,6 +19,7 @@ from examples.aloha_real.eval_gui.eval_runner import _action_conversion_with_cap
 from examples.aloha_real.eval_gui.eval_runner import _build_controller_adapter
 from examples.aloha_real.eval_gui.eval_runner import _build_observation_audit_reference
 from examples.aloha_real.eval_gui.eval_runner import _environment_command_topics
+from examples.aloha_real.eval_gui.eval_runner import _saturate_policy_grippers_for_execution
 from examples.aloha_real.eval_gui.eval_runner import _tailrl_session_status
 from examples.aloha_real.eval_gui.eval_runner import _validate_capture_timing
 from examples.aloha_real.eval_gui.eval_runner import _validate_tailrl_server_metadata
@@ -135,6 +136,53 @@ class _Broker:
     def cancel_pending(self) -> int:
         self.generation += 1
         return self.generation
+
+
+def test_policy_gripper_saturation_preserves_proposal_trace_and_all_joints() -> None:
+    raw_prediction = np.array(
+        [0.11, -0.22, 0.33, -0.44, 0.55, -0.66, -0.004, -0.77, 0.88, -0.99, 1.1, -1.21, 1.32, 0.112],
+        dtype=np.float64,
+    )
+    proposal_before = raw_prediction.copy()
+    flow_trace = {"old_logprob": [-4.2], "predicted_action_chunk": [[0.25] * 32]}
+    trace_before = json.dumps(flow_trace, sort_keys=True)
+
+    executable, saturation = _saturate_policy_grippers_for_execution(raw_prediction.astype(np.float32))
+
+    np.testing.assert_array_equal(raw_prediction, proposal_before)
+    assert json.dumps(flow_trace, sort_keys=True) == trace_before
+    assert executable.dtype == np.float64
+    joint_indices = [*range(6), *range(7, 13)]
+    np.testing.assert_array_equal(executable[joint_indices], proposal_before.astype(np.float32)[joint_indices])
+    assert executable[[6, 13]].tolist() == [0.0, 0.1]
+    assert saturation == {
+        "schema_version": "piper_gripper_saturation_v1",
+        "indices": [6, 13],
+        "units": "m",
+        "minimum_m": 0.0,
+        "maximum_m": 0.1,
+        "input_gripper_m": pytest.approx([float(np.float32(-0.004)), float(np.float32(0.112))]),
+        "output_gripper_m": [0.0, 0.1],
+        "clipped": [True, True],
+    }
+    json.dumps(saturation, allow_nan=False)
+
+
+def test_policy_gripper_saturation_keeps_in_range_values_and_canonicalizes_float32_max() -> None:
+    action = np.zeros(14, dtype=np.float32)
+    action[6] = np.float32(0.0595)
+    action[13] = np.float32(0.1)
+
+    executable, saturation = _saturate_policy_grippers_for_execution(action)
+
+    assert executable[6] == float(action[6])
+    assert executable[13] == 0.1
+    assert executable[13] <= 0.1
+    assert saturation["clipped"] == [False, True]
+    with pytest.raises(TailRLCollectionProtocolError, match="finite"):
+        invalid = action.copy()
+        invalid[13] = np.nan
+        _saturate_policy_grippers_for_execution(invalid)
 
 
 def test_observation_audit_reference_keeps_state_but_not_camera_pixels(tmp_path):
@@ -894,6 +942,39 @@ def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path)
     assert all(step["observation_ref"] == first["_tailrl_observation_ref"] for step in steps)
     assert cancellation["executed_prefix_length"] == 2
     assert cancellation["fully_cancelled"] is False
+
+
+def test_policy_log_keeps_raw_proposal_and_flow_trace_but_records_saturated_execution(tmp_path) -> None:
+    session = _active_session(tmp_path)
+    result = _policy_result(tmp_path)
+    trace_before = json.loads(json.dumps(result["tailrl"]["flow_sde_trace"]))
+    raw_prediction = np.zeros(14, dtype=np.float64)
+    raw_prediction[6] = -0.004
+    raw_prediction[13] = 0.112
+    executable, saturation = _saturate_policy_grippers_for_execution(raw_prediction.astype(np.float32))
+    lean, observation_ref = _accept_tailrl_policy_action(session, result)
+
+    session.record_step(
+        observation_timestamp=1.1,
+        command_timestamp=1.2,
+        source="policy",
+        raw_prediction=raw_prediction,
+        executed_command=executable,
+        action_conversion={"name": "numpy_float32", "gripper_saturation": saturation},
+        chunk_metadata=lean,
+        observation_ref=observation_ref,
+    )
+    session.close()
+
+    records = [json.loads(line) for line in (tmp_path / "protocol.jsonl").read_text().splitlines()]
+    decision = next(record for record in records if record["record_type"] == "policy_decision")
+    step = next(record for record in records if record["record_type"] == "control_step")
+    assert decision["tailrl"]["flow_sde_trace"] == trace_before
+    assert step["raw_prediction"][6] == pytest.approx(-0.004)
+    assert step["raw_prediction"][13] == pytest.approx(0.112)
+    assert step["executed_command"][6] == 0.0
+    assert step["executed_command"][13] == 0.1
+    assert step["action_conversion"]["gripper_saturation"]["clipped"] == [True, True]
 
 
 def test_missing_trace_and_mixed_policy_are_rejected_before_command_gate(tmp_path) -> None:

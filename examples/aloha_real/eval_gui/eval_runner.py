@@ -64,6 +64,10 @@ _CAPTURE_SOURCE_NAMES = frozenset(
         "puppet_right_js",
     }
 )
+_PIPER_GRIPPER_INDICES = (6, 13)
+_PIPER_GRIPPER_COMMAND_MIN_M = 0.0
+_PIPER_GRIPPER_COMMAND_MAX_M = 0.1
+_PIPER_GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
 
 
 class TailRLCollectionProtocolError(RuntimeError):
@@ -167,6 +171,55 @@ def _action_conversion_with_capture_timing(
     result = dict(action_conversion)
     result["capture_timing"] = dict(capture_timing)
     return result
+
+
+def _saturate_policy_grippers_for_execution(action: Any) -> tuple[np.ndarray, dict[str, Any]]:
+    """Build the exact Piper command without changing the sampled proposal.
+
+    Flow-SDE probability metadata describes the policy's pre-actuator sample,
+    so saturation belongs only at this final executable boundary.  The caller
+    keeps ``raw_prediction`` unchanged and records the returned array as the
+    command emitted to the robot.
+    """
+
+    try:
+        # Promote the existing float32 proposal to float64 before clipping.
+        # np.float32(0.1) is slightly greater than mathematical 0.1; the
+        # float64 result below can carry the canonical physical boundary
+        # exactly through ROS and into the append-only executed-command log.
+        command = np.asarray(action, dtype=np.float64).copy()
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TailRLCollectionProtocolError("POLICY action must be a numeric 14-vector") from exc
+    if command.shape != (14,):
+        raise TailRLCollectionProtocolError(f"POLICY executable action must have shape (14,), got {command.shape}")
+    if not np.isfinite(command).all():
+        raise TailRLCollectionProtocolError("POLICY executable action must contain only finite values")
+
+    input_grippers = [float(command[index]) for index in _PIPER_GRIPPER_INDICES]
+    for index in _PIPER_GRIPPER_INDICES:
+        command[index] = np.clip(
+            command[index],
+            _PIPER_GRIPPER_COMMAND_MIN_M,
+            _PIPER_GRIPPER_COMMAND_MAX_M,
+        )
+    output_grippers = [float(command[index]) for index in _PIPER_GRIPPER_INDICES]
+    saturation = {
+        "schema_version": _PIPER_GRIPPER_SATURATION_SCHEMA,
+        "indices": list(_PIPER_GRIPPER_INDICES),
+        "units": "m",
+        "minimum_m": _PIPER_GRIPPER_COMMAND_MIN_M,
+        "maximum_m": _PIPER_GRIPPER_COMMAND_MAX_M,
+        "input_gripper_m": input_grippers,
+        "output_gripper_m": output_grippers,
+        "clipped": [before != after for before, after in zip(input_grippers, output_grippers, strict=True)],
+    }
+    # Prove at construction time that the audit payload is strict JSON.  This
+    # also prevents numpy scalars from leaking into the append-only log.
+    try:
+        saturation = json.loads(json.dumps(saturation, sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError) as exc:  # pragma: no cover - guarded above
+        raise TailRLCollectionProtocolError("Piper gripper saturation metadata must be strict JSON") from exc
+    return command, saturation
 
 
 def _validate_tailrl_server_metadata(metadata: Mapping[str, Any]) -> dict[str, str | int]:
@@ -2419,7 +2472,10 @@ class EvalRunner:
                     if source is _ControlSource.HUMAN:
                         human_command = self._tailrl_session.read_human_command(raw_obs)
                         observation_ref = self._write_human_observation_artifact(raw_obs)
-                        action_arr = np.asarray(human_command.action, dtype=np.float32)
+                        # The bridge reports the exact float64 values already
+                        # applied at 100 Hz.  Do not round the canonical 0.1 m
+                        # boundary back above 0.1 via np.float32 here.
+                        action_arr = np.asarray(human_command.action, dtype=np.float64)
                         if action_arr.shape != (14,):
                             raise ValueError(f"HUMAN controller command must have shape (14,), got {action_arr.shape}")
                         action_conversion = dict(
@@ -2495,6 +2551,13 @@ class EvalRunner:
                         continue
                     if self._manual_control_evt.is_set():
                         continue
+                    if source is _ControlSource.POLICY:
+                        # Saturate only the two physical Piper gripper
+                        # commands.  ``raw_prediction`` and its Flow-SDE trace
+                        # remain the untouched behavior-policy sample.
+                        action_arr, gripper_saturation = _saturate_policy_grippers_for_execution(action_arr)
+                        action_conversion = dict(action_conversion)
+                        action_conversion["gripper_saturation"] = gripper_saturation
                     self._emit_gripper_status(action_arr)
                     # This is the runner's 30 Hz sampling/recording boundary.
                     # The bridge's earlier 100 Hz hardware timestamp remains in

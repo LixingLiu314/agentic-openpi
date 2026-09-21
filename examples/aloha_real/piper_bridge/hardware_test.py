@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import math
 from pathlib import Path
+import struct
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, Sequence
 
@@ -314,6 +315,34 @@ def test_units_and_strict_left_first_action_contract() -> None:
         hardware.validate_action14(_action()[:3] + (math.nan,) + _action()[4:])
     with pytest.raises(ValueError, match="0.1"):
         hardware.validate_action14(_action()[:6] + (0.11004,) + _action()[7:])
+
+
+def test_float32_point_one_is_canonicalized_across_ros_and_sdk_boundaries() -> None:
+    float32_point_one = struct.unpack("f", struct.pack("f", 0.1))[0]
+    assert float32_point_one > 0.1
+    action = list(_action())
+    action[6] = float32_point_one
+    action[13] = float32_point_one
+
+    canonical = hardware.validate_action14(action)
+
+    assert canonical[6] == 0.1
+    assert canonical[13] == 0.1
+    assert hardware.metres_to_micrometres(float32_point_one) == 100_000
+    with pytest.raises(ValueError, match="0.1"):
+        hardware.validate_action14(action[:13] + [0.1001])
+
+    clock = _FakeClock()
+    ros = _FakeRos()
+    config = _config()
+    io = hardware.RosPuppetIO(config, bindings=_ros_bindings(ros), clock=clock)
+    ros.emit(config.policy_target_left, action[:7], stamp=1.0)
+    ros.emit(config.policy_target_right, action[7:], stamp=1.0)
+    snapshot = io.snapshot()
+    assert snapshot.policy_action is not None
+    assert snapshot.policy_action[6] == 0.1
+    assert snapshot.policy_action[13] == 0.1
+    io.close()
 
 
 def test_master_uses_safe_sdk_construction_and_real_receipt_freshness() -> None:

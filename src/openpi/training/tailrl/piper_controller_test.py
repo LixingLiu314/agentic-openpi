@@ -69,11 +69,29 @@ class _Transport:
         )
 
     def set_command(self, action, **extra) -> None:
+        raw_master_action = extra.pop("raw_master_action", action if len(action) == 14 else [0.0] * 14)
+        raw_grippers = [raw_master_action[6], raw_master_action[13]]
+        output_grippers = [min(0.1, max(0.0, float(value))) for value in raw_grippers]
+        saturation = extra.pop(
+            "gripper_saturation",
+            {
+                "schema_version": "piper_gripper_saturation_v1",
+                "indices": [6, 13],
+                "units": "m",
+                "minimum_m": 0.0,
+                "maximum_m": 0.1,
+                "input_gripper_m": raw_grippers,
+                "output_gripper_m": output_grippers,
+                "clipped": [before != after for before, after in zip(raw_grippers, output_grippers, strict=True)],
+            },
+        )
         self.command = ReceivedBridgeMessage(
             {
                 "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
                 "message_type": "human_command",
                 "action": action,
+                "raw_master_action": raw_master_action,
+                "gripper_saturation": saturation,
                 "hardware_command_timestamp": self.clock(),
                 "sequence": 7,
                 "servo_rate_hz": 100.0,
@@ -171,6 +189,58 @@ def test_human_command_preserves_left_right_rad_and_meter_contract():
     assert command.conversion["layout"] == "left_joints_6_gripper_m_right_joints_6_gripper_m"
     assert command.conversion["joint_units"] == "rad"
     assert command.conversion["gripper_units"] == "m"
+    assert command.conversion["raw_master_action"] == action
+    assert command.conversion["gripper_saturation"]["clipped"] == [False, False]
+
+
+def test_human_command_round_trip_preserves_raw_and_reports_applied_saturation():
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+    transport.set_status("human")
+    raw = [0.01 * index for index in range(14)]
+    raw[6] = 0.0595
+    raw[13] = 0.11004
+    applied = list(raw)
+    applied[13] = 0.1
+    transport.set_command(applied, raw_master_action=raw)
+
+    command = adapter.read_human_command({})
+
+    assert tuple(command.action) == pytest.approx(applied)
+    assert command.conversion["raw_master_action"] == pytest.approx(raw)
+    assert command.conversion["gripper_saturation"]["input_gripper_m"] == pytest.approx([0.0595, 0.11004])
+    assert command.conversion["gripper_saturation"]["output_gripper_m"] == pytest.approx([0.0595, 0.1])
+    assert command.conversion["gripper_saturation"]["clipped"] == [False, True]
+
+
+def test_human_command_rejects_saturation_metadata_or_joint_mismatch():
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+    transport.set_status("human")
+    raw = [0.0] * 14
+    raw[13] = 0.11004
+    applied = list(raw)
+    applied[13] = 0.1
+    bad_metadata = {
+        "schema_version": "piper_gripper_saturation_v1",
+        "indices": [6, 13],
+        "units": "m",
+        "minimum_m": 0.0,
+        "maximum_m": 0.1,
+        "input_gripper_m": [0.0, 0.11004],
+        "output_gripper_m": [0.0, 0.1],
+        "clipped": [False, False],
+    }
+    transport.set_command(applied, raw_master_action=raw, gripper_saturation=bad_metadata)
+    with pytest.raises(PiperBridgeProtocolError, match="clipped flags"):
+        adapter.read_human_command({})
+
+    applied[0] = 0.01
+    transport.set_command(applied, raw_master_action=raw)
+    with pytest.raises(PiperBridgeProtocolError, match="does not equal"):
+        adapter.read_human_command({})
 
 
 @pytest.mark.parametrize("action", [[0.0] * 13, [0.0] * 13 + [float("nan")]])

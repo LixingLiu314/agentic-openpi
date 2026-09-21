@@ -50,6 +50,10 @@ JOINTS_PER_ARM = 6
 ARM_ACTION_DIM = 7
 JOINT_LIMIT_RAD = 2.0 * math.pi
 GRIPPER_COMMAND_MAX_M = 0.1
+# One float32 round-trip turns exact 0.1 into 0.10000000149... . This tiny
+# representation error is accepted and canonicalised; materially larger
+# commands remain invalid.
+GRIPPER_COMMAND_FLOAT32_TOLERANCE_M = 2e-9
 # Feedback may contain the legacy 0.11004 m calibration range.  This wider
 # bound applies only to measurements; commands remain strictly <= 0.1 m.
 GRIPPER_FEEDBACK_MAX_M = 0.12
@@ -295,9 +299,7 @@ def millidegrees_to_radians(values: Sequence[int]) -> Tuple[float, ...]:
 def metres_to_micrometres(value: float) -> int:
     """Convert a physical gripper command in [0, 0.1] m to SDK units."""
 
-    converted = _finite_float(value, "gripper command")
-    if not 0.0 <= converted <= GRIPPER_COMMAND_MAX_M:
-        raise ValueError("gripper command must be in [0, 0.1] metres")
+    converted = _validate_gripper_command(value, "gripper command")
     return round(converted * MICROMETRES_PER_METRE)
 
 
@@ -317,12 +319,12 @@ def validate_action14(action: Sequence[float]) -> Tuple[float, ...]:
         raise ValueError("action must be a sequence with shape (14,)")
     if len(action) != ACTION_DIM:
         raise ValueError(f"action must have shape (14,), got ({len(action)},)")
-    converted = tuple(_finite_float(value, "action") for value in action)
+    converted = [_finite_float(value, "action") for value in action]
     _validate_joints(converted[0:6], "left joint command")
-    _validate_gripper_command(converted[6], "left gripper command")
+    converted[6] = _validate_gripper_command(converted[6], "left gripper command")
     _validate_joints(converted[7:13], "right joint command")
-    _validate_gripper_command(converted[13], "right gripper command")
-    return converted
+    converted[13] = _validate_gripper_command(converted[13], "right gripper command")
+    return tuple(converted)
 
 
 class PiperMasterArm:
@@ -1190,21 +1192,21 @@ def _validate_joints(values: Sequence[float], name: str) -> Tuple[float, ...]:
 
 def _validate_gripper_command(value: float, name: str) -> float:
     converted = _finite_float(value, name)
-    if not 0.0 <= converted <= GRIPPER_COMMAND_MAX_M:
+    if not 0.0 <= converted <= GRIPPER_COMMAND_MAX_M + GRIPPER_COMMAND_FLOAT32_TOLERANCE_M:
         raise ValueError(f"{name} must be metres within [0, 0.1]")
-    return converted
+    return min(converted, GRIPPER_COMMAND_MAX_M)
 
 
 def _validate_arm_values(values: Sequence[float], name: str, *, command: bool) -> Tuple[float, ...]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or len(values) != ARM_ACTION_DIM:
         raise ValueError(f"{name} must contain exactly 7 values")
-    converted = tuple(_finite_float(value, name) for value in values)
+    converted = [_finite_float(value, name) for value in values]
     _validate_joints(converted[:6], name)
     if command:
-        _validate_gripper_command(converted[6], name)
+        converted[6] = _validate_gripper_command(converted[6], name)
     elif not 0.0 <= converted[6] <= GRIPPER_FEEDBACK_MAX_M:
         raise ValueError(f"{name} gripper must be within [0, 0.12] metres")
-    return converted
+    return tuple(converted)
 
 
 def _wrapper_rate(wrapper: Any) -> float:

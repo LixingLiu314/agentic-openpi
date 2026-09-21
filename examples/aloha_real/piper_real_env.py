@@ -57,13 +57,17 @@ RIGHT_ARM_SLICE = slice(7, 13)
 RIGHT_GRIPPER_INDEX = 13
 
 # Piper_ros converts gripper metres to SDK micrometres and clamps the command to
-# [0, 100_000] um. Some legacy demonstrations contain values up to 0.11004 m;
+# [0, 100_000] um. Some legacy demonstrations contain values up to 0.112 m;
 # those exceed the physical command boundary and must be explicitly corrected
 # upstream. This environment rejects them instead of silently relying on the
 # driver's clamp, so the command recorded by TailRL matches the command contract.
 PIPER_GRIPPER_MIN_M = 0.0
 PIPER_GRIPPER_MAX_M = 0.1
-LEGACY_DATA_GRIPPER_MAX_M = 0.11004
+LEGACY_DATA_GRIPPER_MAX_M = 0.112
+# ``np.float32(0.1)`` is 0.10000000149... . Accept exactly that unavoidable
+# wire/preprocessing quantisation, then canonicalise it back to mathematical
+# 0.1 before publishing. Values such as 0.1001 remain invalid.
+PIPER_GRIPPER_COMMAND_FLOAT32_TOLERANCE_M = float(np.float32(PIPER_GRIPPER_MAX_M)) - PIPER_GRIPPER_MAX_M
 # Feedback is not a command: this rig has reported openings slightly above the
 # driver's 0.1 m command clamp. Preserve those measured states for the policy,
 # while retaining the validated takeover tool's 120 mm gross corruption guard.
@@ -145,19 +149,19 @@ def _validate_gripper_value(value: Any, *, name: str) -> float:
         raise ValueError(f"{name} must be a numeric opening distance in metres") from exc
     if not math.isfinite(gripper):
         raise ValueError(f"{name} must be finite")
-    if not PIPER_GRIPPER_MIN_M <= gripper <= PIPER_GRIPPER_MAX_M:
+    if not PIPER_GRIPPER_MIN_M <= gripper <= (PIPER_GRIPPER_MAX_M + PIPER_GRIPPER_COMMAND_FLOAT32_TOLERANCE_M):
         raise ValueError(
             f"{name} must be a physical opening distance in metres within "
             f"[{PIPER_GRIPPER_MIN_M:.3f}, {PIPER_GRIPPER_MAX_M:.3f}], got {gripper}"
         )
-    return gripper
+    return min(gripper, PIPER_GRIPPER_MAX_M)
 
 
 def _validate_side_command(value: Any, *, name: str) -> np.ndarray:
     side = _as_finite_vector(value, shape=(SIDE_COMMAND_DIM,), name=name)
     _validate_arm_vector(side[:ARM_DOF], name=f"{name} arm")
-    _validate_gripper_value(side[ARM_DOF], name=f"{name} gripper")
-    return side.astype(np.float32)
+    side[ARM_DOF] = _validate_gripper_value(side[ARM_DOF], name=f"{name} gripper")
+    return side
 
 
 def _validate_side_feedback(value: Any, *, name: str) -> np.ndarray:
@@ -199,10 +203,11 @@ def _header_stamp_seconds(message: Any) -> float | None:
 
 
 def validate_action14(action: Any) -> np.ndarray:
-    """Validate and return one absolute, left-first Piper command as float32.
+    """Validate and return one canonical float64 Piper command.
 
     Layout: ``[left J1..J6 rad, left gripper m, right J1..J6 rad,
-    right gripper m]``. No slicing or implicit command clamping is performed.
+    right gripper m]``. A float32 representation of exactly 0.1 m is
+    canonicalised to 0.1; materially out-of-range commands are rejected.
     """
 
     command = _as_finite_vector(action, shape=(ACTION_DIM,), name="action")
@@ -213,13 +218,9 @@ def validate_action14(action: Any) -> np.ndarray:
             f"action arm joints must be radians within +/-{MAX_ABS_JOINT_RAD:.6f}; "
             f"maximum absolute value is {maximum:.6f}"
         )
-    grippers = command[[LEFT_GRIPPER_INDEX, RIGHT_GRIPPER_INDEX]]
-    if np.any(grippers < PIPER_GRIPPER_MIN_M) or np.any(grippers > PIPER_GRIPPER_MAX_M):
-        raise ValueError(
-            "action grippers must be physical opening distances in metres within "
-            f"[{PIPER_GRIPPER_MIN_M:.3f}, {PIPER_GRIPPER_MAX_M:.3f}], got {grippers.tolist()}"
-        )
-    return command.astype(np.float32)
+    for index, side in ((LEFT_GRIPPER_INDEX, "left"), (RIGHT_GRIPPER_INDEX, "right")):
+        command[index] = _validate_gripper_value(command[index], name=f"action {side} gripper")
+    return command
 
 
 class PiperRealEnv:
