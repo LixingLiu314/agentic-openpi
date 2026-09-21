@@ -104,7 +104,12 @@ class HardwareConfig:
     servo_rate_hz: float = SERVO_RATE_HZ
     minimum_feedback_hz: float = 60.0
     feedback_timeout_seconds: float = 0.1
-    policy_timeout_seconds: float = 0.1
+    # A cached action chunk updates this target at 30 Hz, but every new VLA
+    # inference creates an intentional gap.  Keep repeating the last validated
+    # target during that gap; a 100 ms watchdog would fail closed at every
+    # chunk boundary on a real model.  Client disconnect and feedback
+    # watchdogs remain independently active at the 100 Hz bridge rate.
+    policy_timeout_seconds: float = 5.0
     policy_pair_max_skew_seconds: float = 0.03
     topic_graph_check_period_seconds: float = 1.0
     ros_node_name: str = "tailrl_piper_bridge"

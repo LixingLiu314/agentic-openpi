@@ -222,7 +222,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--policy-timeout-seconds",
         type=float,
-        default=_env("PIPER_POLICY_TIMEOUT_SECONDS", "0.1"),
+        default=_env("PIPER_POLICY_TIMEOUT_SECONDS", "5"),
+        help="Maximum pause between 30 Hz policy targets, including VLA inference latency.",
     )
     parser.add_argument(
         "--policy-pair-max-skew-seconds",
