@@ -410,7 +410,8 @@ def test_initialize_policy_control_latches_before_enable_and_never_commands_grip
         clock.advance(seconds)
         sdk.advance_source(seconds)
         sdk.ctrl_mode = 1
-        sdk.motor_foc = [_fake_foc(driver_enable_status=True) for _ in range(6)]
+        if sdk.enable_calls:
+            sdk.motor_foc = [_fake_foc(driver_enable_status=True) for _ in range(6)]
 
     sample = master.initialize_policy_control(0.2, poll_interval_seconds=0.01, sleep=advance_feedback)
 
@@ -446,9 +447,97 @@ def test_initialize_policy_control_rejects_partial_enable_and_nonzero_arm_status
             )
 
         assert sdk.enable_calls == []
+        assert sdk.motion_calls == []
         assert sdk.joint_calls == []
         assert sdk.gripper_calls == []
         master.close()
+
+
+def test_initialize_policy_control_rejects_active_teach_without_any_control_call() -> None:
+    clock = _FakeClock()
+    factory = _FakeSdkFactory()
+    master = hardware.PiperMasterArm("right", "can1", 100, sdk_factory=factory, clock=clock)
+    sdk = factory.instances[0]
+    sdk.ctrl_mode = 2
+    sdk.teach_status = 1
+
+    with pytest.raises(hardware.HardwareIOError, match="physical gravity-compensation/teach button"):
+        master.initialize_policy_control(
+            0.1,
+            sleep=lambda seconds: clock.advance(seconds),
+        )
+
+    assert sdk.motion_calls == []
+    assert sdk.joint_calls == []
+    assert sdk.enable_calls == []
+    assert sdk.gripper_calls == []
+    master.close()
+
+
+def test_initialize_policy_control_waits_for_sdk_rate_warmup_and_allows_exited_teach() -> None:
+    clock = _FakeClock()
+    factory = _FakeSdkFactory()
+    master = hardware.PiperMasterArm("right", "can1", 100, sdk_factory=factory, clock=clock)
+    sdk = factory.instances[0]
+    sdk.rate_hz = 0.0
+    sdk.ctrl_mode = 2
+    sdk.teach_status = 2
+
+    def advance_feedback(seconds: float) -> None:
+        clock.advance(seconds)
+        sdk.advance_source(seconds)
+        sdk.rate_hz = 100.0
+        if sdk.joint_calls:
+            sdk.ctrl_mode = 1
+
+    sample = master.initialize_policy_control(0.2, poll_interval_seconds=0.01, sleep=advance_feedback)
+
+    assert sample.feedback.feedback_rate_hz == 100.0
+    assert sdk.joint_calls != []
+    assert sdk.enable_calls == []
+    assert sdk.gripper_calls == []
+    master.close()
+
+
+def test_initialize_policy_control_times_out_on_permanent_low_rate_without_control_call() -> None:
+    clock = _FakeClock()
+    factory = _FakeSdkFactory()
+    master = hardware.PiperMasterArm("right", "can1", 100, sdk_factory=factory, clock=clock)
+    sdk = factory.instances[0]
+    sdk.rate_hz = 0.0
+
+    def advance_low_rate_feedback(seconds: float) -> None:
+        clock.advance(seconds)
+        sdk.advance_source(seconds)
+
+    with pytest.raises(hardware.HardwareIOError, match="feedback rate did not become > 60.0 Hz"):
+        master.initialize_policy_control(0.05, poll_interval_seconds=0.01, sleep=advance_low_rate_feedback)
+
+    assert sdk.motion_calls == []
+    assert sdk.joint_calls == []
+    assert sdk.enable_calls == []
+    assert sdk.gripper_calls == []
+    master.close()
+
+
+def test_initialize_policy_control_times_out_on_cached_snapshot_without_control_call() -> None:
+    clock = _FakeClock()
+    factory = _FakeSdkFactory()
+    master = hardware.PiperMasterArm("right", "can1", 100, sdk_factory=factory, clock=clock)
+    sdk = factory.instances[0]
+
+    with pytest.raises(hardware.HardwareIOError, match="did not update after the initial SDK snapshot"):
+        master.initialize_policy_control(
+            0.05,
+            poll_interval_seconds=0.01,
+            sleep=lambda seconds: clock.advance(seconds),
+        )
+
+    assert sdk.motion_calls == []
+    assert sdk.joint_calls == []
+    assert sdk.enable_calls == []
+    assert sdk.gripper_calls == []
+    master.close()
 
 
 def test_backend_policy_master_initialization_is_explicit_not_constructor_side_effect() -> None:

@@ -458,9 +458,12 @@ class PiperMasterArm:
         """Explicitly and motionlessly prepare this master for POLICY mirroring.
 
         This is never called by the constructor.  The caller must opt in after
-        checking the physical workspace.  The current six-joint pose is latched
-        before any enable request, so enabling cannot introduce a target jump.
-        The master gripper is deliberately absent from the entire sequence.
+        checking the physical workspace.  Before any control write, a complete
+        post-attach SDK update must be fresh and above the minimum feedback
+        rate, and active teach mode must have been exited with the physical
+        button.  The current six-joint pose is then latched before any enable
+        request, so enabling cannot introduce a target jump.  The master
+        gripper is deliberately absent from the entire sequence.
         """
 
         timeout = _positive_float(timeout_seconds, "initialization timeout")
@@ -476,15 +479,22 @@ class PiperMasterArm:
                 raise HardwareIOError(f"{self.side} master cannot initialize after standby")
 
             deadline = _clock_value(self._clock()) + timeout
-            initial = self._wait_for_sample(deadline, poll_interval, sleep)
+            initial = self._wait_for_ready_initialization_sample(
+                deadline,
+                poll_interval,
+                sleep,
+                minimum_rate=minimum_rate,
+                feedback_timeout=feedback_timeout,
+            )
+            # Revalidate the exact sample whose pose will be latched.  No SDK
+            # control method may run before all of these checks pass.
+            self._validate_initialization_safety(initial, partial_state="is only partially enabled")
             self._validate_initialization_sample(
                 initial,
                 minimum_rate=minimum_rate,
                 feedback_timeout=feedback_timeout,
             )
             enabled = initial.diagnostics.motor_enabled
-            if any(enabled) and not all(enabled):
-                raise HardwareIOError(f"{self.side} master is only partially enabled")
 
             latched_joints = initial.feedback.joints_rad
             raw_latched_joints = radians_to_millidegrees(latched_joints)
@@ -506,32 +516,78 @@ class PiperMasterArm:
                 sample = self.read_feedback()
                 if sample is None or sample.feedback.timestamp <= initial_receipt:
                     continue
+                self._validate_initialization_safety(sample, partial_state="became partially enabled")
                 self._validate_initialization_sample(
                     sample,
                     minimum_rate=minimum_rate,
                     feedback_timeout=feedback_timeout,
                 )
                 enabled = sample.diagnostics.motor_enabled
-                if any(enabled) and not all(enabled):
-                    raise HardwareIOError(f"{self.side} master became partially enabled")
                 if all(enabled) and sample.feedback.ctrl_mode == 0x01:
                     self._policy_control_initialized = True
                     return sample
 
-    def _wait_for_sample(
+    def _wait_for_ready_initialization_sample(
         self,
         deadline: float,
         poll_interval: float,
         sleep: Callable[[float], None],
+        *,
+        minimum_rate: float,
+        feedback_timeout: float,
     ) -> MasterSample:
+        first_complete_receipt: Optional[float] = None
+        last_wait_reason = "complete feedback was unavailable"
         while True:
             sample = self.read_feedback()
             if sample is not None:
-                return sample
+                self._validate_initialization_safety(sample, partial_state="is only partially enabled")
+                if first_complete_receipt is None:
+                    # The SDK may expose a complete but cached snapshot as soon
+                    # as the port opens.  Observe one subsequent update from
+                    # every source before trusting its pose or reported FPS.
+                    first_complete_receipt = sample.feedback.timestamp
+                    last_wait_reason = "feedback did not update after the initial SDK snapshot"
+                elif sample.feedback.timestamp <= first_complete_receipt:
+                    last_wait_reason = "feedback did not update after the initial SDK snapshot"
+                else:
+                    now = _clock_value(self._clock())
+                    age = now - sample.feedback.timestamp
+                    if age < -1e-6:
+                        raise HardwareIOError(f"{self.side} master initialization feedback timestamp is in the future")
+                    if age > feedback_timeout:
+                        last_wait_reason = "updated feedback was stale"
+                    elif sample.feedback.feedback_rate_hz <= minimum_rate:
+                        last_wait_reason = (
+                            f"feedback rate did not become > {minimum_rate:.1f} Hz "
+                            f"(last {sample.feedback.feedback_rate_hz:.1f} Hz)"
+                        )
+                    else:
+                        return sample
             now = _clock_value(self._clock())
             if now >= deadline:
-                raise HardwareIOError(f"{self.side} master feedback was unavailable during initialization")
+                raise HardwareIOError(
+                    f"{self.side} master initialization timed out before a fresh, stable sample: {last_wait_reason}"
+                )
             sleep(min(poll_interval, deadline - now))
+
+    def _validate_initialization_safety(self, sample: MasterSample, *, partial_state: str) -> None:
+        if sample.feedback.teach_status == 0x01:
+            raise HardwareIOError(
+                f"{self.side} master is still in active teach mode "
+                f"(ctrl_mode={sample.feedback.ctrl_mode}, teach_status=1); "
+                "press the physical gravity-compensation/teach button to exit teach mode before policy initialization"
+            )
+        if not sample.feedback.healthy or sample.feedback.fault:
+            raise HardwareIOError(
+                "{} master cannot initialize with fault: {}".format(
+                    self.side,
+                    sample.feedback.fault or "unhealthy feedback",
+                )
+            )
+        enabled = sample.diagnostics.motor_enabled
+        if any(enabled) and not all(enabled):
+            raise HardwareIOError(f"{self.side} master {partial_state}")
 
     def _validate_initialization_sample(
         self,
@@ -540,13 +596,6 @@ class PiperMasterArm:
         minimum_rate: float,
         feedback_timeout: float,
     ) -> None:
-        if not sample.feedback.healthy or sample.feedback.fault:
-            raise HardwareIOError(
-                "{} master cannot initialize with fault: {}".format(
-                    self.side,
-                    sample.feedback.fault or "unhealthy feedback",
-                )
-            )
         now = _clock_value(self._clock())
         age = now - sample.feedback.timestamp
         if age < -1e-6 or age > feedback_timeout:
