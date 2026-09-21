@@ -15,6 +15,33 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 bridge_python="${PIPER_BRIDGE_PYTHON:-python3}"
+resolver="${repo_root}/scripts/resolve_tailrl_piper_can.py"
+
+# Kernel CAN names may change after a USB reconnect.  Resolve the immutable
+# adapter serials only for an explicitly executing launch; the default
+# validation-only command remains usable on a machine with no robot attached.
+execute_requested=false
+for argument in "$@"; do
+    if [[ "${argument}" == "--execute" ]]; then
+        execute_requested=true
+        break
+    fi
+done
+if ${execute_requested}; then
+    [[ -f "${resolver}" ]] || {
+        echo "Missing immutable CAN resolver: ${resolver}" >&2
+        exit 2
+    }
+    mapping="$("${bridge_python}" "${resolver}" --format tsv)" || exit $?
+    resolved_master_left="$(awk -F '\t' '$1 == "master_left" {print $2}' <<<"${mapping}")"
+    resolved_master_right="$(awk -F '\t' '$1 == "master_right" {print $2}' <<<"${mapping}")"
+    [[ -n "${resolved_master_left}" && -n "${resolved_master_right}" ]] || {
+        echo "Immutable CAN resolver omitted a master interface" >&2
+        exit 2
+    }
+    export PIPER_MASTER_LEFT_CAN="${PIPER_MASTER_LEFT_CAN:-${resolved_master_left}}"
+    export PIPER_MASTER_RIGHT_CAN="${PIPER_MASTER_RIGHT_CAN:-${resolved_master_right}}"
+fi
 
 export PYTHONPATH="${repo_root}/src:${repo_root}/packages/openpi-client/src${PYTHONPATH:+:${PYTHONPATH}}"
 cd -- "${repo_root}"

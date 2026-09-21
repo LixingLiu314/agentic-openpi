@@ -115,6 +115,7 @@ def test_default_is_validation_only_right_side_and_policy_return_disabled(capsys
     assert config.bridge.active_sides == ("right",)
     assert config.hardware.active_sides == ("right",)
     assert config.hardware.master_can_names == {"right": "can_master_right"}
+    assert config.hardware.policy_timeout_seconds == pytest.approx(5.0)
     assert config.bridge.allow_policy_return is False
 
     assert node.main([]) == 0
@@ -271,5 +272,7 @@ def test_launcher_is_checkout_relative_and_has_no_robot_home_path():
 
     assert "BASH_SOURCE[0]" in text
     assert "PIPER_BRIDGE_PYTHON" in text
+    assert "resolve_tailrl_piper_can.py" in text
+    assert "PIPER_MASTER_RIGHT_CAN" in text
     assert "/home/" not in text
     assert "start_ms_piper.launch" in text
