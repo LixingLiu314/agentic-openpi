@@ -198,6 +198,50 @@ def test_real_core_policy_cycle_refreshes_feedback_then_applies() -> None:
     assert core.phase == "policy"
 
 
+def test_step_timestamps_cycle_after_refresh_receives_new_feedback() -> None:
+    clock = _Clock()
+    master, puppet = _feedback(clock)
+
+    class _RefreshAdvancesClock(_Hardware):
+        def __init__(self, snapshot):
+            super().__init__(snapshot)
+            self.refresh_count = 0
+
+        def refresh(self):
+            self.refresh_count += 1
+            if self.refresh_count > 1:
+                clock.advance(0.001)
+                refreshed_master, refreshed_puppet = _feedback(clock)
+                self.snapshot = _Snapshot(
+                    self.snapshot.policy_action,
+                    self.snapshot.policy_action_timestamp,
+                    {"right": refreshed_master},
+                    {"right": refreshed_puppet},
+                    self.snapshot.policy_source_session,
+                    self.snapshot.policy_source_sequence,
+                )
+            return super().refresh()
+
+    hardware = _RefreshAdvancesClock(
+        _Snapshot(
+            (0.0,) * 14,
+            clock(),
+            {"right": master},
+            {"right": puppet},
+            "tailrl_policy_source:refresh-clock-test",
+            1,
+        )
+    )
+    core = BridgeCore(BridgeConfig(), clock=clock)
+    service = BridgeService(core, hardware, _Client(), clock=clock)
+
+    service.start()
+    service.step()
+
+    assert core.phase == "policy"
+    assert ("apply", "policy") in hardware.events
+
+
 def test_same_policy_token_repeats_four_driver_writes_but_one_source_ack() -> None:
     clock = _Clock()
     master, puppet = _feedback(clock)

@@ -161,6 +161,10 @@ class BridgeService:
         try:
             snapshot = self._hardware.refresh()
             self._ingest_snapshot(snapshot)
+            # ``refresh`` timestamps newly received CAN/ROS samples using the
+            # same monotonic clock.  Take the cycle timestamp afterwards so a
+            # fresh sample can never appear to come from the future.
+            now = self._clock()
 
             pending_replies.extend(self._core.handle_client_message(payload, now) for payload in self._client.receive())
 
