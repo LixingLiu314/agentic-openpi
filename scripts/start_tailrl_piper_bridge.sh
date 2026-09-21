@@ -21,13 +21,22 @@ resolver="${repo_root}/scripts/resolve_tailrl_piper_can.py"
 # adapter serials only for an explicitly executing launch; the default
 # validation-only command remains usable on a machine with no robot attached.
 execute_requested=false
+manual_master_can_override=false
 for argument in "$@"; do
-    if [[ "${argument}" == "--execute" ]]; then
-        execute_requested=true
-        break
-    fi
+    case "${argument}" in
+        --execute)
+            execute_requested=true
+            ;;
+        --master-left-can | --master-right-can | --master-left-can=* | --master-right-can=*)
+            manual_master_can_override=true
+            ;;
+    esac
 done
 if ${execute_requested}; then
+    if ${manual_master_can_override}; then
+        echo "--execute forbids manual --master-*-can overrides; immutable USB serial mapping is authoritative" >&2
+        exit 2
+    fi
     [[ -f "${resolver}" ]] || {
         echo "Missing immutable CAN resolver: ${resolver}" >&2
         exit 2
@@ -39,8 +48,10 @@ if ${execute_requested}; then
         echo "Immutable CAN resolver omitted a master interface" >&2
         exit 2
     }
-    export PIPER_MASTER_LEFT_CAN="${PIPER_MASTER_LEFT_CAN:-${resolved_master_left}}"
-    export PIPER_MASTER_RIGHT_CAN="${PIPER_MASTER_RIGHT_CAN:-${resolved_master_right}}"
+    # Never let a stale shell variable redirect control frames to another
+    # adapter (especially a puppet CAN already owned by its driver).
+    export PIPER_MASTER_LEFT_CAN="${resolved_master_left}"
+    export PIPER_MASTER_RIGHT_CAN="${resolved_master_right}"
 fi
 
 export PYTHONPATH="${repo_root}/src:${repo_root}/packages/openpi-client/src${PYTHONPATH:+:${PYTHONPATH}}"

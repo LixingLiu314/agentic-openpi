@@ -2,8 +2,10 @@
 
 # ruff: noqa: PLR2004, SLF001
 
+import os
 from pathlib import Path
 import signal
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -276,3 +278,68 @@ def test_launcher_is_checkout_relative_and_has_no_robot_home_path():
     assert "PIPER_MASTER_RIGHT_CAN" in text
     assert "/home/" not in text
     assert "start_ms_piper.launch" in text
+
+
+def test_execute_launcher_uses_serial_mapping_over_stale_environment(tmp_path):
+    launcher = Path(__file__).parents[3] / "scripts" / "start_tailrl_piper_bridge.sh"
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(
+        """#!/usr/bin/env bash
+if [[ "${1:-}" == *resolve_tailrl_piper_can.py ]]; then
+  cat <<'EOF'
+master_left\tcan_serial_left\t0038002A5631511920313857
+master_right\tcan_serial_right\t0022002F5443571620393433
+puppet_left\tcan_puppet_left\t001A00245631511920313857
+puppet_right\tcan_puppet_right\t002200325443571620393433
+EOF
+  exit 0
+fi
+printf '%s|%s|%s\n' "$PIPER_MASTER_LEFT_CAN" "$PIPER_MASTER_RIGHT_CAN" "$*"
+"""
+    )
+    fake_python.chmod(0o755)
+    environment = {
+        **os.environ,
+        "PIPER_BRIDGE_PYTHON": str(fake_python),
+        "PIPER_MASTER_LEFT_CAN": "can_stale_puppet_left",
+        "PIPER_MASTER_RIGHT_CAN": "can_stale_puppet_right",
+    }
+
+    result = subprocess.run(
+        ["bash", str(launcher), "--execute", "--active-sides", "right"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=environment,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("can_serial_left|can_serial_right|")
+    assert "-m examples.aloha_real.piper_bridge.node --execute --active-sides right" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--execute", "--master-right-can", "can9"],
+        ["--master-left-can=can8", "--execute"],
+    ],
+)
+def test_execute_launcher_rejects_manual_master_can_arguments(tmp_path, arguments):
+    launcher = Path(__file__).parents[3] / "scripts" / "start_tailrl_piper_bridge.sh"
+    fake_python = tmp_path / "must-not-run"
+    fake_python.write_text("#!/usr/bin/env bash\nexit 99\n")
+    fake_python.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(launcher), *arguments],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env={**os.environ, "PIPER_BRIDGE_PYTHON": str(fake_python)},
+    )
+
+    assert result.returncode == 2
+    assert "immutable USB serial mapping is authoritative" in result.stderr
