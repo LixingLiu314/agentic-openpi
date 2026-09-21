@@ -1,4 +1,3 @@
-# ruff: noqa
 """
 AgiLex Piper real-robot environment for openpi evaluation.
 
@@ -17,34 +16,174 @@ ROS topics (cobot_magic defaults):
   cmd_right        -> /master/joint_right
 
 14-dim state / action layout (matches pi05_aloha_banana training convention):
-  [left_arm_joint(6), left_gripper(1), right_arm_joint(6), right_gripper(1)]
+  [left_arm_joint(6 rad), left_gripper(1 m),
+   right_arm_joint(6 rad), right_gripper(1 m)]
 
-Gripper values are raw continuous radian values from the Piper driver.
+Piper arm values are radians. Gripper values are physical opening distances in
+metres: the ROS driver converts between metres and the SDK's micrometre command.
 The pi05_aloha_banana server pipeline (adapt_to_pi + AbsoluteActions transform)
-handles all unit/space conversions server-side; this env just passes raw radians.
+returns absolute actions in this same robot-facing space.
 """
 
+from __future__ import annotations
+
 import collections
+from collections.abc import Callable
+import contextlib
+from dataclasses import dataclass
+import math
 import threading
 import time
-from typing import List, Optional
+from typing import Any, ClassVar
 
 import dm_env
 import numpy as np
-import rospy
-from cv_bridge import CvBridge
-from sensor_msgs.msg import Image, JointState
 
 # Reset trajectory control rate (Hz)
 _RESET_HZ = 50
 _RESET_DT = 1.0 / _RESET_HZ
 
-# Default reset arm pose (6-DOF, radians) — matches pi05_aloha_banana policy_metadata.
-DEFAULT_RESET_POSITION: List[float] = [0.0, -1.5, 1.5, 0.0, 0.0, 0.0]
+# This legacy default is intentionally preserved for compatibility with existing
+# policy metadata. Real deployments should pass the reset pose used to collect
+# their dataset explicitly; it must contain exactly six joint angles in radians.
+DEFAULT_RESET_POSITION: list[float] = [0.0, -1.5, 1.5, 0.0, 0.0, 0.0]
 
-# Gripper radian limits for Piper (tune to your puppet's actual range).
-DEFAULT_GRIPPER_OPEN:  float = 4.0   # rad — fully open
-DEFAULT_GRIPPER_CLOSE: float = 0.0   # rad — fully closed
+ACTION_DIM = 14
+ARM_DOF = 6
+SIDE_COMMAND_DIM = 7
+LEFT_ARM_SLICE = slice(0, 6)
+LEFT_GRIPPER_INDEX = 6
+RIGHT_ARM_SLICE = slice(7, 13)
+RIGHT_GRIPPER_INDEX = 13
+
+# Piper_ros converts gripper metres to SDK micrometres and clamps the command to
+# [0, 100_000] um. Some legacy demonstrations contain values up to 0.11004 m;
+# those exceed the physical command boundary and must be explicitly corrected
+# upstream. This environment rejects them instead of silently relying on the
+# driver's clamp, so the command recorded by TailRL matches the command contract.
+PIPER_GRIPPER_MIN_M = 0.0
+PIPER_GRIPPER_MAX_M = 0.1
+LEGACY_DATA_GRIPPER_MAX_M = 0.11004
+# Feedback is not a command: this rig has reported openings slightly above the
+# driver's 0.1 m command clamp. Preserve those measured states for the policy,
+# while retaining the validated takeover tool's 120 mm gross corruption guard.
+PIPER_GRIPPER_FEEDBACK_MAX_M = 0.12
+DEFAULT_GRIPPER_OPEN: float = PIPER_GRIPPER_MAX_M
+DEFAULT_GRIPPER_CLOSE: float = PIPER_GRIPPER_MIN_M
+
+# A generous sanity envelope, not a replacement for the Piper firmware's
+# per-joint limits. It admits all normal Piper poses while rejecting values that
+# are almost certainly degrees, corrupt data, or a transform-space action.
+MAX_ABS_JOINT_RAD = 2.0 * math.pi
+
+
+@dataclass(frozen=True)
+class _RosBindings:
+    """ROS dependencies, injectable so contract tests do not require ROS."""
+
+    api: Any
+    bridge_factory: Callable[[], Any]
+    image_type: type
+    joint_state_type: type
+
+
+def _load_ros_bindings() -> _RosBindings:
+    try:
+        from cv_bridge import CvBridge
+        import rospy
+        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import JointState
+    except ModuleNotFoundError as exc:  # pragma: no cover - exercised on the robot host
+        raise RuntimeError(
+            "PiperRealEnv requires ROS Noetic Python packages. Source the ROS and Piper workspaces, "
+            "or inject _ros_bindings in a pure-CPU test."
+        ) from exc
+    return _RosBindings(
+        api=rospy,
+        bridge_factory=CvBridge,
+        image_type=Image,
+        joint_state_type=JointState,
+    )
+
+
+def _as_finite_vector(value: Any, *, shape: tuple[int, ...], name: str) -> np.ndarray:
+    try:
+        array = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be numeric with shape {shape}") from exc
+    if array.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {array.shape}")
+    if not np.isfinite(array).all():
+        raise ValueError(f"{name} must contain only finite values")
+    return array
+
+
+def _validate_arm_vector(value: Any, *, name: str) -> np.ndarray:
+    joints = _as_finite_vector(value, shape=(ARM_DOF,), name=name)
+    if np.any(np.abs(joints) > MAX_ABS_JOINT_RAD):
+        maximum = float(np.max(np.abs(joints)))
+        raise ValueError(
+            f"{name} joints must be radians within +/-{MAX_ABS_JOINT_RAD:.6f}; maximum absolute value is {maximum:.6f}"
+        )
+    return joints.astype(np.float32)
+
+
+def _validate_gripper_value(value: Any, *, name: str) -> float:
+    try:
+        gripper = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a numeric opening distance in metres") from exc
+    if not math.isfinite(gripper):
+        raise ValueError(f"{name} must be finite")
+    if not PIPER_GRIPPER_MIN_M <= gripper <= PIPER_GRIPPER_MAX_M:
+        raise ValueError(
+            f"{name} must be a physical opening distance in metres within "
+            f"[{PIPER_GRIPPER_MIN_M:.3f}, {PIPER_GRIPPER_MAX_M:.3f}], got {gripper}"
+        )
+    return gripper
+
+
+def _validate_side_command(value: Any, *, name: str) -> np.ndarray:
+    side = _as_finite_vector(value, shape=(SIDE_COMMAND_DIM,), name=name)
+    _validate_arm_vector(side[:ARM_DOF], name=f"{name} arm")
+    _validate_gripper_value(side[ARM_DOF], name=f"{name} gripper")
+    return side.astype(np.float32)
+
+
+def _validate_side_feedback(value: Any, *, name: str) -> np.ndarray:
+    side = _as_finite_vector(value, shape=(SIDE_COMMAND_DIM,), name=name)
+    _validate_arm_vector(side[:ARM_DOF], name=f"{name} arm")
+    gripper = float(side[ARM_DOF])
+    if not PIPER_GRIPPER_MIN_M <= gripper <= PIPER_GRIPPER_FEEDBACK_MAX_M:
+        raise ValueError(
+            f"{name} gripper feedback must be in metres within "
+            f"[{PIPER_GRIPPER_MIN_M:.3f}, {PIPER_GRIPPER_FEEDBACK_MAX_M:.3f}], got {gripper}"
+        )
+    return side.astype(np.float32)
+
+
+def validate_action14(action: Any) -> np.ndarray:
+    """Validate and return one absolute, left-first Piper command as float32.
+
+    Layout: ``[left J1..J6 rad, left gripper m, right J1..J6 rad,
+    right gripper m]``. No slicing or implicit command clamping is performed.
+    """
+
+    command = _as_finite_vector(action, shape=(ACTION_DIM,), name="action")
+    arm_values = np.concatenate((command[LEFT_ARM_SLICE], command[RIGHT_ARM_SLICE]))
+    if np.any(np.abs(arm_values) > MAX_ABS_JOINT_RAD):
+        maximum = float(np.max(np.abs(arm_values)))
+        raise ValueError(
+            f"action arm joints must be radians within +/-{MAX_ABS_JOINT_RAD:.6f}; "
+            f"maximum absolute value is {maximum:.6f}"
+        )
+    grippers = command[[LEFT_GRIPPER_INDEX, RIGHT_GRIPPER_INDEX]]
+    if np.any(grippers < PIPER_GRIPPER_MIN_M) or np.any(grippers > PIPER_GRIPPER_MAX_M):
+        raise ValueError(
+            "action grippers must be physical opening distances in metres within "
+            f"[{PIPER_GRIPPER_MIN_M:.3f}, {PIPER_GRIPPER_MAX_M:.3f}], got {grippers.tolist()}"
+        )
+    return command.astype(np.float32)
 
 
 class PiperRealEnv:
@@ -52,8 +191,9 @@ class PiperRealEnv:
     Environment for AgiLex Piper bi-manual manipulation.
 
     Action space:
-      [left_arm_joint(6), left_gripper(1), right_arm_joint(6), right_gripper(1)]
-      — absolute joint targets in radians.
+      [left_arm_joint(6 rad), left_gripper(1 m),
+       right_arm_joint(6 rad), right_gripper(1 m)]
+      — absolute, left-first targets in robot-facing units.
 
     Observation space:
       {"qpos":   np.ndarray (14,) float32  — same layout as action space
@@ -65,38 +205,47 @@ class PiperRealEnv:
 
     def __init__(
         self,
-        init_node: bool,
+        init_node: bool,  # noqa: FBT001 - retained for the established make_real_env API
         *,
-        reset_position: Optional[List[float]] = None,
+        reset_position: list[float] | None = None,
         # ROS topic overrides
-        img_front_topic:   str = "/camera_f/color/image_raw",
-        img_left_topic:    str = "/camera_l/color/image_raw",
-        img_right_topic:   str = "/camera_r/color/image_raw",
-        joint_left_topic:  str = "/puppet/joint_left",
+        img_front_topic: str = "/camera_f/color/image_raw",
+        img_left_topic: str = "/camera_l/color/image_raw",
+        img_right_topic: str = "/camera_r/color/image_raw",
+        joint_left_topic: str = "/puppet/joint_left",
         joint_right_topic: str = "/puppet/joint_right",
-        cmd_left_topic:    str = "/master/joint_left",
-        cmd_right_topic:   str = "/master/joint_right",
-        gripper_open:  float = DEFAULT_GRIPPER_OPEN,
+        cmd_left_topic: str = "/master/joint_left",
+        cmd_right_topic: str = "/master/joint_right",
+        gripper_open: float = DEFAULT_GRIPPER_OPEN,
         gripper_close: float = DEFAULT_GRIPPER_CLOSE,
         reset_move_time: float = 2.0,
         topic_wait_timeout: float = 120.0,
         ros_disable_signals: bool = False,
         dry_run: bool = False,
-    ):
-        self._reset_position  = list(reset_position[:6]) if reset_position else DEFAULT_RESET_POSITION
-        self._gripper_open    = gripper_open
-        self._gripper_close   = gripper_close
-        self._reset_move_time = reset_move_time
-        self._dry_run         = dry_run
+        _ros_bindings: _RosBindings | None = None,
+    ) -> None:
+        reset = DEFAULT_RESET_POSITION if reset_position is None else reset_position
+        self._reset_position = _validate_arm_vector(reset, name="reset_position").tolist()
+        self._gripper_open = _validate_gripper_value(gripper_open, name="gripper_open")
+        self._gripper_close = _validate_gripper_value(gripper_close, name="gripper_close")
+        if not math.isfinite(reset_move_time) or reset_move_time < 0:
+            raise ValueError("reset_move_time must be finite and non-negative")
+        if not math.isfinite(topic_wait_timeout) or topic_wait_timeout < 0:
+            raise ValueError("topic_wait_timeout must be finite and non-negative")
+        self._reset_move_time = float(reset_move_time)
+        self._dry_run = bool(dry_run)
 
-        self._bridge = CvBridge()
-        self._lock   = threading.Lock()
+        bindings = _load_ros_bindings() if _ros_bindings is None else _ros_bindings
+        self._ros = bindings.api
+        self._joint_state_type = bindings.joint_state_type
+        self._bridge = bindings.bridge_factory()
+        self._lock = threading.Lock()
 
-        self._img_high:  Optional[np.ndarray] = None
-        self._img_left:  Optional[np.ndarray] = None
-        self._img_right: Optional[np.ndarray] = None
-        self._js_left:   Optional[JointState]  = None
-        self._js_right:  Optional[JointState]  = None
+        self._img_high: np.ndarray | None = None
+        self._img_left: np.ndarray | None = None
+        self._img_right: np.ndarray | None = None
+        self._js_left: Any | None = None
+        self._js_right: Any | None = None
         self._topic_names = {
             "cam_high": img_front_topic,
             "cam_left_wrist": img_left_topic,
@@ -107,51 +256,61 @@ class PiperRealEnv:
         self._subscribers = []
         self._publishers = []
 
-        if init_node and not rospy.core.is_initialized():
+        if init_node and not self._ros.core.is_initialized():
             disable_signals = bool(ros_disable_signals) or threading.current_thread() is not threading.main_thread()
-            rospy.init_node("piper_real_env", anonymous=True, disable_signals=disable_signals)
+            self._ros.init_node("piper_real_env", anonymous=True, disable_signals=disable_signals)
 
         self._subscribers = [
-            rospy.Subscriber(img_front_topic,   Image,      self._cb_img_high,  queue_size=1, tcp_nodelay=True),
-            rospy.Subscriber(img_left_topic,    Image,      self._cb_img_left,  queue_size=1, tcp_nodelay=True),
-            rospy.Subscriber(img_right_topic,   Image,      self._cb_img_right, queue_size=1, tcp_nodelay=True),
-            rospy.Subscriber(joint_left_topic,  JointState, self._cb_jsl,       queue_size=1, tcp_nodelay=True),
-            rospy.Subscriber(joint_right_topic, JointState, self._cb_jsr,       queue_size=1, tcp_nodelay=True),
+            self._ros.Subscriber(
+                img_front_topic, bindings.image_type, self._cb_img_high, queue_size=1, tcp_nodelay=True
+            ),
+            self._ros.Subscriber(
+                img_left_topic, bindings.image_type, self._cb_img_left, queue_size=1, tcp_nodelay=True
+            ),
+            self._ros.Subscriber(
+                img_right_topic, bindings.image_type, self._cb_img_right, queue_size=1, tcp_nodelay=True
+            ),
+            self._ros.Subscriber(
+                joint_left_topic, bindings.joint_state_type, self._cb_jsl, queue_size=1, tcp_nodelay=True
+            ),
+            self._ros.Subscriber(
+                joint_right_topic, bindings.joint_state_type, self._cb_jsr, queue_size=1, tcp_nodelay=True
+            ),
         ]
 
-        self._pub_left  = rospy.Publisher(cmd_left_topic,  JointState, queue_size=10)
-        self._pub_right = rospy.Publisher(cmd_right_topic, JointState, queue_size=10)
+        self._pub_left = self._ros.Publisher(cmd_left_topic, bindings.joint_state_type, queue_size=10)
+        self._pub_right = self._ros.Publisher(cmd_right_topic, bindings.joint_state_type, queue_size=10)
         self._publishers = [self._pub_left, self._pub_right]
 
-        rospy.loginfo("[PiperRealEnv] Waiting for all topics (timeout=%.0fs)...", topic_wait_timeout)
+        self._ros.loginfo("[PiperRealEnv] Waiting for all topics (timeout=%.0fs)...", topic_wait_timeout)
         try:
             self._wait_for_topics(timeout=topic_wait_timeout)
         except Exception:
             self.close()
             raise
-        rospy.loginfo("[PiperRealEnv] All topics ready.")
+        self._ros.loginfo("[PiperRealEnv] All topics ready.")
 
     # ------------------------------------------------------------------ #
     # ROS callbacks
     # ------------------------------------------------------------------ #
 
-    def _cb_img_high(self, msg: Image) -> None:
+    def _cb_img_high(self, msg: Any) -> None:
         with self._lock:
             self._img_high = self._bridge.imgmsg_to_cv2(msg, "rgb8")
 
-    def _cb_img_left(self, msg: Image) -> None:
+    def _cb_img_left(self, msg: Any) -> None:
         with self._lock:
             self._img_left = self._bridge.imgmsg_to_cv2(msg, "rgb8")
 
-    def _cb_img_right(self, msg: Image) -> None:
+    def _cb_img_right(self, msg: Any) -> None:
         with self._lock:
             self._img_right = self._bridge.imgmsg_to_cv2(msg, "rgb8")
 
-    def _cb_jsl(self, msg: JointState) -> None:
+    def _cb_jsl(self, msg: Any) -> None:
         with self._lock:
             self._js_left = msg
 
-    def _cb_jsr(self, msg: JointState) -> None:
+    def _cb_jsr(self, msg: Any) -> None:
         with self._lock:
             self._js_right = msg
 
@@ -160,12 +319,18 @@ class PiperRealEnv:
     # ------------------------------------------------------------------ #
 
     def _all_ready(self) -> bool:
-        return all(x is not None for x in (
-            self._img_high, self._img_left, self._img_right,
-            self._js_left, self._js_right,
-        ))
+        return all(
+            x is not None
+            for x in (
+                self._img_high,
+                self._img_left,
+                self._img_right,
+                self._js_left,
+                self._js_right,
+            )
+        )
 
-    def _missing_topics(self) -> List[str]:
+    def _missing_topics(self) -> list[str]:
         with self._lock:
             missing = []
             if self._img_high is None:
@@ -182,7 +347,7 @@ class PiperRealEnv:
 
     def _wait_for_topics(self, timeout: float = 120.0) -> None:
         deadline = time.time() + timeout
-        while not rospy.is_shutdown():
+        while not self._ros.is_shutdown():
             if self._all_ready():
                 return
             if time.time() > deadline:
@@ -199,50 +364,59 @@ class PiperRealEnv:
 
     def close(self) -> None:
         for sub in self._subscribers:
-            try:
+            with contextlib.suppress(Exception):
                 sub.unregister()
-            except Exception:
-                pass
         self._subscribers = []
         for pub in self._publishers:
-            try:
+            with contextlib.suppress(Exception):
                 pub.unregister()
-            except Exception:
-                pass
         self._publishers = []
 
-    def _snapshot(self):
+    def _snapshot(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float], list[float], list[float], list[float]]:
         """Atomically copy all sensor data to avoid cross-field timestamp skew."""
         with self._lock:
-            high  = self._img_high.copy()
-            left  = self._img_left.copy()
+            high = self._img_high.copy()
+            left = self._img_left.copy()
             right = self._img_right.copy()
             jsl_pos = list(self._js_left.position)
             jsr_pos = list(self._js_right.position)
-            jsl_vel = list(self._js_left.velocity)  if self._js_left.velocity  else []
+            jsl_vel = list(self._js_left.velocity) if self._js_left.velocity else []
             jsr_vel = list(self._js_right.velocity) if self._js_right.velocity else []
         return high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel
 
     # Piper joint names expected by the arm driver
-    _JOINT_NAMES: list = ["joint0", "joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
+    _JOINT_NAMES: ClassVar[list[str]] = [
+        "joint0",
+        "joint1",
+        "joint2",
+        "joint3",
+        "joint4",
+        "joint5",
+        "joint6",
+    ]
 
     def _publish_cmd(self, left_cmd: np.ndarray, right_cmd: np.ndarray) -> None:
-        """Publish 7-dim (arm×6 + gripper×1) JointState to both arms."""
-        for pub, cmd in ((self._pub_left, left_cmd), (self._pub_right, right_cmd)):
-            msg = JointState()
-            msg.header.stamp = rospy.Time.now()
+        """Publish two validated ``[J1..J6 rad, gripper m]`` commands."""
+        left = _validate_side_command(left_cmd, name="left command")
+        right = _validate_side_command(right_cmd, name="right command")
+        if self._dry_run:
+            self._ros.logdebug("[PiperRealEnv] dry_run: suppressed command publish.")
+            return
+        for pub, cmd in ((self._pub_left, left), (self._pub_right, right)):
+            msg = self._joint_state_type()
+            msg.header.stamp = self._ros.Time.now()
             msg.name = self._JOINT_NAMES
             msg.position = cmd.tolist()
             pub.publish(msg)
 
     @staticmethod
     def _build_state14(pos_l: list, pos_r: list) -> np.ndarray:
-        """Pack left/right JointState positions into 14-dim state vector."""
-        left_arm  = pos_l[:6]
-        left_grip = [pos_l[6]] if len(pos_l) > 6 else [0.0]
-        right_arm  = pos_r[:6]
-        right_grip = [pos_r[6]] if len(pos_r) > 6 else [0.0]
-        return np.array(left_arm + left_grip + right_arm + right_grip, dtype=np.float32)
+        """Pack exact 7-dim left/right feedback without changing units."""
+        left = _validate_side_feedback(pos_l, name="left feedback")
+        right = _validate_side_feedback(pos_r, name="right feedback")
+        return np.concatenate((left, right), dtype=np.float32)
 
     @staticmethod
     def _build_vel14(vel_l: list, vel_r: list) -> np.ndarray:
@@ -258,11 +432,11 @@ class PiperRealEnv:
     def get_observation(self) -> dict:
         high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel = self._snapshot()
         obs = collections.OrderedDict()
-        obs["qpos"]   = self._build_state14(jsl_pos, jsr_pos)
-        obs["qvel"]   = self._build_vel14(jsl_vel, jsr_vel)
+        obs["qpos"] = self._build_state14(jsl_pos, jsr_pos)
+        obs["qvel"] = self._build_vel14(jsl_vel, jsr_vel)
         obs["images"] = {
-            "cam_high":        high,
-            "cam_left_wrist":  left,
+            "cam_high": high,
+            "cam_left_wrist": left,
             "cam_right_wrist": right,
         }
         return obs
@@ -276,7 +450,7 @@ class PiperRealEnv:
 
     def _move_to_position(
         self,
-        target_arm: List[float],
+        target_arm: list[float],
         gripper_val: float,
         move_time: float,
     ) -> None:
@@ -284,27 +458,28 @@ class PiperRealEnv:
         _, _, _, jsl_pos, jsr_pos, _, _ = self._snapshot()
         curr_qpos = self._build_state14(jsl_pos, jsr_pos)
 
-        curr_left_arm   = curr_qpos[0:6]
-        curr_left_grip  = float(curr_qpos[6])
-        curr_right_arm  = curr_qpos[7:13]
-        curr_right_grip = float(curr_qpos[13])
+        curr_left_arm = curr_qpos[LEFT_ARM_SLICE]
+        curr_left_grip = float(np.clip(curr_qpos[LEFT_GRIPPER_INDEX], PIPER_GRIPPER_MIN_M, PIPER_GRIPPER_MAX_M))
+        curr_right_arm = curr_qpos[RIGHT_ARM_SLICE]
+        curr_right_grip = float(np.clip(curr_qpos[RIGHT_GRIPPER_INDEX], PIPER_GRIPPER_MIN_M, PIPER_GRIPPER_MAX_M))
 
         n = max(1, int(move_time * _RESET_HZ))
-        target = np.asarray(target_arm, dtype=np.float32)
+        target = _validate_arm_vector(target_arm, name="reset target")
+        gripper_val = _validate_gripper_value(gripper_val, name="reset gripper")
 
-        left_arm_traj   = np.linspace(curr_left_arm,   target, n)
-        right_arm_traj  = np.linspace(curr_right_arm,  target, n)
-        left_grip_traj  = np.linspace(curr_left_grip,  gripper_val, n)
+        left_arm_traj = np.linspace(curr_left_arm, target, n)
+        right_arm_traj = np.linspace(curr_right_arm, target, n)
+        left_grip_traj = np.linspace(curr_left_grip, gripper_val, n)
         right_grip_traj = np.linspace(curr_right_grip, gripper_val, n)
 
         for i in range(n):
-            left_cmd  = np.concatenate([left_arm_traj[i],  [left_grip_traj[i]]]).astype(np.float32)
+            left_cmd = np.concatenate([left_arm_traj[i], [left_grip_traj[i]]]).astype(np.float32)
             right_cmd = np.concatenate([right_arm_traj[i], [right_grip_traj[i]]]).astype(np.float32)
             self._publish_cmd(left_cmd, right_cmd)
             time.sleep(_RESET_DT)
 
     def reset(self, *, fake: bool = False) -> dm_env.TimeStep:
-        if not fake:
+        if not fake and not self._dry_run:
             self._move_to_position(
                 self._reset_position,
                 self._gripper_open,
@@ -325,16 +500,14 @@ class PiperRealEnv:
         """
         Apply a 14-dim absolute joint action and return the next timestep.
 
-        action layout: [left_arm(6), left_grip(1), right_arm(6), right_grip(1)]
+        action layout and units:
+          [left_arm(6 rad), left_grip(1 m), right_arm(6 rad), right_grip(1 m)]
 
         The openpi server-side AbsoluteActions transform has already converted
         delta actions to absolute targets before this is called.
         """
-        action = np.asarray(action, dtype=np.float32)
-        if not self._dry_run:
-            self._publish_cmd(action[0:7], action[7:14])
-        else:
-            rospy.logdebug("[PiperRealEnv] dry_run: suppressed command publish.")
+        action = validate_action14(action)
+        self._publish_cmd(action[:SIDE_COMMAND_DIM], action[SIDE_COMMAND_DIM:])
         return dm_env.TimeStep(
             step_type=dm_env.StepType.MID,
             reward=self.get_reward(),
@@ -344,9 +517,9 @@ class PiperRealEnv:
 
 
 def make_real_env(
-    init_node: bool,
+    init_node: bool,  # noqa: FBT001 - retained for callers shared with Aloha RealEnv
     *,
-    reset_position: Optional[List[float]] = None,
+    reset_position: list[float] | None = None,
     **kwargs,
 ) -> PiperRealEnv:
     """Factory matching the signature used by AlohaRealEnvironment in env.py."""
