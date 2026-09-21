@@ -1,0 +1,473 @@
+"""CPU-only tests for the Piper bridge safety core."""
+
+# Numeric safety limits are intentionally asserted as literals in this test.
+# ruff: noqa: E402, I001, PLR2004
+
+import math
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from core import PHASE_ALIGNING
+from core import PHASE_CLOSED
+from core import PHASE_FAULT
+from core import PHASE_HUMAN
+from core import PHASE_POLICY
+from core import PHASE_READY_FOR_COMMIT
+from core import PHASE_STANDBY
+from core import PHASE_WAITING_OPERATOR_CONFIRMATION
+from core import PHASE_WAITING_TEACH
+from core import PROTOCOL_VERSION
+from core import BridgeConfig
+from core import BridgeCore
+from core import MasterFeedback
+from core import PuppetFeedback
+
+
+SERVO_PERIOD = 0.01
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class CpuFakeRig:
+    """Feedback producer whose puppet can perfectly execute core intents."""
+
+    def __init__(self, active_sides=("right",)) -> None:
+        self.active_sides = tuple(active_sides)
+        self.master_joints = {side: [0.0] * 6 for side in self.active_sides}
+        self.master_grippers = dict.fromkeys(self.active_sides, 0.0)
+        self.puppet_joints = {side: [0.0] * 6 for side in self.active_sides}
+        self.puppet_grippers = dict.fromkeys(self.active_sides, 0.0)
+        self.ctrl_modes = dict.fromkeys(self.active_sides, 0)
+        self.teach_statuses = dict.fromkeys(self.active_sides, 0)
+        self.master_rates = dict.fromkeys(self.active_sides, 100.0)
+        self.puppet_rates = dict.fromkeys(self.active_sides, 100.0)
+
+    def publish(self, core: BridgeCore, clock: FakeClock) -> None:
+        for side in self.active_sides:
+            core.update_master_feedback(
+                side,
+                MasterFeedback(
+                    joints_rad=tuple(self.master_joints[side]),
+                    gripper_m=self.master_grippers[side],
+                    timestamp=clock(),
+                    feedback_rate_hz=self.master_rates[side],
+                    ctrl_mode=self.ctrl_modes[side],
+                    teach_status=self.teach_statuses[side],
+                ),
+            )
+            core.update_puppet_feedback(
+                side,
+                PuppetFeedback(
+                    joints_rad=tuple(self.puppet_joints[side]),
+                    gripper_m=self.puppet_grippers[side],
+                    timestamp=clock(),
+                    feedback_rate_hz=self.puppet_rates[side],
+                ),
+            )
+
+    def apply_servo(self, action) -> None:
+        if action is None:
+            return
+        for side in self.active_sides:
+            offset = 0 if side == "left" else 7
+            self.puppet_joints[side] = list(action[offset : offset + 6])
+            self.puppet_grippers[side] = action[offset + 6]
+
+    def enter_teach(self) -> None:
+        for side in self.active_sides:
+            self.ctrl_modes[side] = 2
+            self.teach_statuses[side] = 1
+
+
+def request_payload(message_type, request_id=7, target_state="human", active_sides=("right",)):
+    return {
+        "protocol_version": PROTOCOL_VERSION,
+        "message_type": message_type,
+        "request_id": request_id,
+        "attempt_number": 1,
+        "target_state": target_state,
+        "requested_command_seq": 42,
+        "active_sides": list(active_sides),
+    }
+
+
+def run_until_phase(core, clock, rig, expected_phase, *, follow_servo=False, timeout_seconds=3.0):
+    steps = math.ceil(timeout_seconds / SERVO_PERIOD) + 1
+    latest = None
+    for _ in range(steps):
+        rig.publish(core, clock)
+        latest = core.tick()
+        if follow_servo and latest.servo_intent is not None:
+            rig.apply_servo(latest.servo_intent.action)
+        if core.phase == expected_phase:
+            return latest
+        clock.advance(SERVO_PERIOD)
+    raise AssertionError(f"phase did not reach {expected_phase!r}; current={core.phase!r}")
+
+
+def make_core(active_sides=("right",)):
+    clock = FakeClock()
+    core = BridgeCore(BridgeConfig(active_sides=tuple(active_sides)), clock=clock)
+    rig = CpuFakeRig(active_sides)
+    return core, clock, rig
+
+
+def reach_waiting_operator(core, clock, rig, policy_action=None):
+    if policy_action is None:
+        policy_action = (0.0,) * 14
+    core.set_policy_action(policy_action)
+    rig.publish(core, clock)
+    status = core.handle_client_message(request_payload("prepare", active_sides=rig.active_sides))
+    assert status["phase"] == PHASE_STANDBY
+
+    first_tick = core.tick()
+    assert first_tick.standby_sides == tuple(side for side in ("left", "right") if side in rig.active_sides)
+    run_until_phase(core, clock, rig, PHASE_WAITING_TEACH)
+    rig.enter_teach()
+    run_until_phase(core, clock, rig, PHASE_WAITING_OPERATOR_CONFIRMATION)
+
+
+def reach_ready(core, clock, rig, policy_action=None):
+    reach_waiting_operator(core, clock, rig, policy_action)
+    status = core.handle_client_message(request_payload("operator_confirm", active_sides=rig.active_sides))
+    assert status["phase"] == PHASE_ALIGNING
+    run_until_phase(core, clock, rig, PHASE_READY_FOR_COMMIT, follow_servo=True)
+
+
+def reach_human(core, clock, rig, policy_action=None):
+    reach_ready(core, clock, rig, policy_action)
+    status = core.handle_client_message(request_payload("commit", active_sides=rig.active_sides))
+    assert status["phase"] == PHASE_HUMAN
+
+
+def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
+    core, clock, rig = make_core()
+    frozen_left = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.02)
+    policy_action = frozen_left + (0.0,) * 7
+    rig.master_joints["right"] = [0.04, -0.03, 0.02, -0.01, 0.03, -0.02]
+    rig.master_grippers["right"] = 0.004
+
+    reach_waiting_operator(core, clock, rig, policy_action)
+    confirm_status = core.handle_client_message(request_payload("operator_confirm"))
+    assert confirm_status["phase"] == PHASE_ALIGNING
+
+    precommit_messages = []
+    while core.phase != PHASE_READY_FOR_COMMIT:
+        rig.publish(core, clock)
+        result = core.tick()
+        precommit_messages.extend(result.outbound_messages)
+        if result.servo_intent is not None:
+            assert result.servo_intent.source == "alignment"
+            rig.apply_servo(result.servo_intent.action)
+        clock.advance(SERVO_PERIOD)
+    assert not any(message["message_type"] == "human_command" for message in precommit_messages)
+
+    commit_status = core.handle_client_message(request_payload("commit"))
+    assert commit_status["phase"] == PHASE_HUMAN
+    clock.advance(SERVO_PERIOD)
+    rig.master_joints["right"] = [0.05, -0.02, 0.01, 0.0, 0.02, -0.01]
+    rig.master_grippers["right"] = 0.005
+    rig.publish(core, clock)
+    result = core.tick()
+
+    assert result.servo_intent is not None
+    assert result.servo_intent.source == "human"
+    assert result.servo_intent.action[:7] == frozen_left
+    assert result.servo_intent.action[7:13] == tuple(rig.master_joints["right"])
+    assert result.servo_intent.action[13] == rig.master_grippers["right"]
+    human = [message for message in result.outbound_messages if message["message_type"] == "human_command"]
+    assert len(human) == 1
+    assert human[0]["action"] == list(result.servo_intent.action)
+    assert human[0]["sequence"] == 1
+    assert human[0]["servo_rate_hz"] == 100.0
+    assert human[0]["master_feedback_timestamps"] == {"right": clock()}
+
+
+def test_both_sides_are_checked_and_emitted_left_first() -> None:
+    core, clock, rig = make_core(("right", "left"))
+    rig.master_joints["left"] = [0.01] * 6
+    rig.master_joints["right"] = [-0.02] * 6
+    rig.master_grippers["left"] = 0.001
+    rig.master_grippers["right"] = 0.002
+    rig.puppet_joints["left"] = list(rig.master_joints["left"])
+    rig.puppet_joints["right"] = list(rig.master_joints["right"])
+    rig.puppet_grippers.update(rig.master_grippers)
+
+    reach_human(core, clock, rig)
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    result = core.tick()
+
+    assert core.config.active_sides == ("left", "right")
+    assert result.servo_intent is not None
+    assert result.servo_intent.action == (
+        *tuple(rig.master_joints["left"]),
+        rig.master_grippers["left"],
+        *tuple(rig.master_joints["right"]),
+        rig.master_grippers["right"],
+    )
+
+
+def test_teach_requires_ctrl_mode_two_and_teach_status_one() -> None:
+    core, clock, rig = make_core()
+    core.set_policy_action((0.0,) * 14)
+    rig.publish(core, clock)
+    core.handle_client_message(request_payload("prepare"))
+    run_until_phase(core, clock, rig, PHASE_WAITING_TEACH)
+
+    rig.ctrl_modes["right"] = 2
+    rig.teach_statuses["right"] = 0
+    for _ in range(40):
+        clock.advance(SERVO_PERIOD)
+        rig.publish(core, clock)
+        core.tick()
+    assert core.phase == PHASE_WAITING_TEACH
+
+    rig.ctrl_modes["right"] = 0
+    rig.teach_statuses["right"] = 1
+    for _ in range(40):
+        clock.advance(SERVO_PERIOD)
+        rig.publish(core, clock)
+        core.tick()
+    assert core.phase == PHASE_WAITING_TEACH
+
+    rig.enter_teach()
+    run_until_phase(core, clock, rig, PHASE_WAITING_OPERATOR_CONFIRMATION)
+
+
+def test_alignment_is_rate_limited_and_requires_settled_puppet_feedback() -> None:
+    core, clock, rig = make_core()
+    rig.master_joints["right"] = [math.radians(5.0)] * 6
+    rig.master_grippers["right"] = 0.01
+    reach_waiting_operator(core, clock, rig)
+    core.handle_client_message(request_payload("operator_confirm"))
+
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    result = core.tick()
+    assert result.servo_intent is not None
+    assert result.servo_intent.source == "alignment"
+    maximum_joint_step = math.radians(8.0) / 100.0
+    assert result.servo_intent.action[7:13] == pytest.approx((maximum_joint_step,) * 6)
+    assert result.servo_intent.action[13] == pytest.approx(0.02 / 100.0)
+
+    for _ in range(40):
+        clock.advance(SERVO_PERIOD)
+        rig.publish(core, clock)
+        core.tick()
+    assert core.phase == PHASE_ALIGNING
+
+    run_until_phase(core, clock, rig, PHASE_READY_FOR_COMMIT, follow_servo=True)
+
+
+def test_alignment_rejects_large_start_error_and_master_motion() -> None:
+    core, clock, rig = make_core()
+    rig.master_joints["right"][0] = math.radians(31.0)
+    reach_waiting_operator(core, clock, rig)
+    status = core.handle_client_message(request_payload("operator_confirm"))
+    assert status["phase"] == PHASE_FAULT
+    assert "30.0 deg" in status["fault"]
+
+    core, clock, rig = make_core()
+    rig.master_joints["right"][0] = math.radians(5.0)
+    reach_waiting_operator(core, clock, rig)
+    core.handle_client_message(request_payload("operator_confirm"))
+    rig.master_joints["right"][0] = math.radians(15.1)
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    result = core.tick()
+    assert result.phase == PHASE_FAULT
+    assert result.servo_intent is not None
+    assert result.servo_intent.fail_closed
+
+
+def test_feedback_must_be_fresh_and_strictly_faster_than_sixty_hz() -> None:
+    core, clock, rig = make_core()
+    core.set_policy_action((0.0,) * 14)
+    rig.master_rates["right"] = 60.0
+    rig.publish(core, clock)
+    status = core.handle_client_message(request_payload("prepare"))
+    assert status["phase"] == PHASE_FAULT
+    assert "not > 60.0 Hz" in status["fault"]
+
+    core, clock, rig = make_core()
+    core.set_policy_action((0.0,) * 14)
+    rig.publish(core, clock)
+    core.handle_client_message(request_payload("prepare"))
+    clock.advance(core.config.feedback_timeout_seconds + 0.001)
+    result = core.tick()
+    assert result.phase == PHASE_FAULT
+    assert result.servo_intent is not None
+    assert result.servo_intent.fail_closed
+    assert "stale" in core.fault
+
+
+def test_human_follow_error_above_sixty_degrees_faults_closed() -> None:
+    core, clock, rig = make_core()
+    reach_human(core, clock, rig)
+    clock.advance(SERVO_PERIOD)
+    rig.master_joints["right"][0] = math.radians(60.1)
+    rig.publish(core, clock)
+    result = core.tick()
+
+    assert result.phase == PHASE_FAULT
+    assert result.servo_intent is not None
+    assert result.servo_intent.source == "fail_closed"
+    assert result.servo_intent.fail_closed
+
+
+def test_servo_intents_are_throttled_to_one_hundred_hz() -> None:
+    core, clock, rig = make_core()
+    core.set_policy_action((0.0,) * 14)
+    rig.publish(core, clock)
+    assert core.tick().servo_intent is not None
+
+    clock.advance(0.005)
+    core.set_policy_action((0.1,) * 14)
+    rig.publish(core, clock)
+    assert core.tick().servo_intent is None
+
+    clock.advance(0.005)
+    rig.publish(core, clock)
+    intent = core.tick().servo_intent
+    assert intent is not None
+    assert intent.action == (0.1,) * 14
+
+
+def test_policy_servo_requires_fresh_fast_master_and_puppet_feedback() -> None:
+    core, _, _ = make_core()
+    core.set_policy_action((0.1,) * 14)
+    result = core.tick()
+    assert result.phase == PHASE_FAULT
+    assert result.servo_intent is not None
+    assert result.servo_intent.source == "fail_closed"
+    assert result.servo_intent.action is None
+    assert result.servo_intent.fail_closed
+    assert "feedback is missing" in core.fault
+
+    core, clock, rig = make_core()
+    core.set_policy_action((0.1,) * 14)
+    rig.puppet_rates["right"] = 60.0
+    rig.publish(core, clock)
+    result = core.tick()
+    assert result.phase == PHASE_FAULT
+    assert "not > 60.0 Hz" in core.fault
+
+    core, clock, rig = make_core()
+    core.set_policy_action((0.1,) * 14)
+    rig.publish(core, clock)
+    clock.advance(core.config.feedback_timeout_seconds + 0.001)
+    result = core.tick()
+    assert result.phase == PHASE_FAULT
+    assert "stale" in core.fault
+
+
+def test_status_advertises_topic_contract_and_config_prevents_loops() -> None:
+    core, clock, _ = make_core()
+    status = core.status_message()
+    assert status["topics"] == {
+        "policy_target_left": "/tailrl/policy_target_left",
+        "policy_target_right": "/tailrl/policy_target_right",
+        "puppet_command_left": "/master/joint_left",
+        "puppet_command_right": "/master/joint_right",
+    }
+    assert status["phase"] == PHASE_POLICY
+    assert status["status_timestamp"] == clock()
+
+    with pytest.raises(ValueError, match="must differ"):
+        BridgeConfig(policy_target_right="/same", puppet_command_right="/same")
+    with pytest.raises(ValueError, match="non-empty"):
+        BridgeConfig(policy_target_left="")
+    with pytest.raises(ValueError, match="absolute ROS topic"):
+        BridgeConfig(policy_target_left="tailrl/policy_target_left")
+    with pytest.raises(ValueError, match="globally distinct"):
+        BridgeConfig(policy_target_left="/shared", puppet_command_right="/shared")
+
+
+@pytest.mark.parametrize(("message_type", "expected_phase"), [("hold", PHASE_FAULT), ("client_close", PHASE_CLOSED)])
+def test_hold_and_close_are_fail_closed(message_type, expected_phase) -> None:
+    core, clock, rig = make_core()
+    core.set_policy_action((0.2,) * 14)
+    rig.publish(core, clock)
+    assert core.tick().servo_intent is not None
+    payload = {"protocol_version": PROTOCOL_VERSION, "message_type": message_type}
+    if message_type == "hold":
+        payload["reason"] = "pause"
+    status = core.handle_client_message(payload)
+    result = core.tick()
+
+    assert status["phase"] == expected_phase
+    assert result.servo_intent is not None
+    assert result.servo_intent.action == (0.2,) * 14
+    assert result.servo_intent.source == "fail_closed"
+    assert result.servo_intent.fail_closed
+    assert result.standby_sides == ("right",)
+
+
+def test_policy_return_is_disabled_by_default() -> None:
+    core, clock, rig = make_core()
+    reach_human(core, clock, rig)
+    payload = request_payload("prepare", request_id=8, target_state="policy")
+    status = core.handle_client_message(payload)
+    assert status["phase"] == PHASE_FAULT
+    assert "disabled" in status["fault"]
+
+
+def test_request_identity_and_active_sides_are_fail_closed() -> None:
+    core, clock, rig = make_core()
+    reach_waiting_operator(core, clock, rig)
+    wrong_request = request_payload("operator_confirm", request_id=999)
+    status = core.handle_client_message(wrong_request)
+    assert status["phase"] == PHASE_FAULT
+
+    core, clock, rig = make_core()
+    core.set_policy_action((0.0,) * 14)
+    rig.publish(core, clock)
+    mismatched_sides = request_payload("prepare", active_sides=("left",))
+    status = core.handle_client_message(mismatched_sides)
+    assert status["phase"] == PHASE_FAULT
+
+
+def test_feedback_fault_and_timestamp_regression_are_fail_closed() -> None:
+    core, clock, rig = make_core()
+    rig.publish(core, clock)
+    core.update_puppet_feedback(
+        "right",
+        PuppetFeedback(
+            joints_rad=(0.0,) * 6,
+            gripper_m=0.0,
+            timestamp=clock(),
+            feedback_rate_hz=100.0,
+            healthy=False,
+            fault="motor error",
+        ),
+    )
+    assert core.phase == PHASE_FAULT
+
+    core, clock, rig = make_core()
+    rig.publish(core, clock)
+    core.update_master_feedback(
+        "right",
+        MasterFeedback(
+            joints_rad=(0.0,) * 6,
+            gripper_m=0.0,
+            timestamp=clock() - 0.01,
+            feedback_rate_hz=100.0,
+            ctrl_mode=0,
+            teach_status=0,
+        ),
+    )
+    assert core.phase == PHASE_FAULT

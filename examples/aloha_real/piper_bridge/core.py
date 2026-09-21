@@ -1,0 +1,886 @@
+"""Hardware-independent safety state machine for the TailRL Piper bridge.
+
+This module deliberately depends only on the Python 3.8 standard library.  A
+ROS/Piper SDK process supplies timestamped feedback, forwards JSON messages to
+``handle_client_message``, and consumes the pure-data result of ``tick``.
+
+All action vectors use the openpi Piper layout::
+
+    left joint[0:6], left gripper metres,
+    right joint[0:6], right gripper metres
+
+Feedback timestamps must use the same monotonic clock as ``BridgeCore``.
+"""
+
+# ``typing.Tuple``/``Optional`` are intentional: this file must import on
+# Python 3.8, including when annotations are inspected at runtime.
+# ruff: noqa: UP006, UP007, UP035, UP038
+
+from dataclasses import dataclass
+import math
+import threading
+import time
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+
+PROTOCOL_VERSION = "tailrl_piper_bridge_v1"
+ACTION_DIM = 14
+SIDE_ORDER = ("left", "right")
+
+PHASE_POLICY = "policy"
+PHASE_STANDBY = "standby"
+PHASE_WAITING_TEACH = "waiting_teach"
+PHASE_WAITING_OPERATOR_CONFIRMATION = "waiting_operator_confirmation"
+PHASE_ALIGNING = "aligning"
+PHASE_READY_FOR_COMMIT = "ready_for_commit"
+PHASE_HUMAN = "human"
+PHASE_FAULT = "fault"
+PHASE_CLOSED = "closed"
+
+
+def _is_finite_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+
+def _validate_vector(values: Sequence[float], length: int, name: str) -> Tuple[float, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError(f"{name} must be a sequence")
+    converted = tuple(float(value) for value in values)
+    if len(converted) != length or not all(math.isfinite(value) for value in converted):
+        raise ValueError(f"{name} must contain {length} finite values")
+    return converted
+
+
+def _validate_positive(value: float, name: str, *, allow_zero: bool = False) -> None:
+    valid = _is_finite_number(value) and (value >= 0 if allow_zero else value > 0)
+    if not valid:
+        qualifier = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be finite and {qualifier}")
+
+
+@dataclass(frozen=True)
+class BridgeConfig:
+    """Timing and safety limits for one bridge instance."""
+
+    active_sides: Tuple[str, ...] = ("right",)
+    policy_target_left: str = "/tailrl/policy_target_left"
+    policy_target_right: str = "/tailrl/policy_target_right"
+    puppet_command_left: str = "/master/joint_left"
+    puppet_command_right: str = "/master/joint_right"
+    servo_rate_hz: float = 100.0
+    minimum_feedback_hz: float = 60.0
+    feedback_timeout_seconds: float = 0.1
+    standby_stable_seconds: float = 0.2
+    teach_stable_seconds: float = 0.3
+    heartbeat_period_seconds: float = 0.1
+    alignment_settle_seconds: float = 0.2
+    alignment_start_joint_error_rad: float = math.radians(30.0)
+    alignment_joint_speed_rad_per_second: float = math.radians(8.0)
+    alignment_gripper_speed_m_per_second: float = 0.02
+    alignment_master_motion_joint_rad: float = math.radians(10.0)
+    alignment_master_motion_gripper_m: float = 0.003
+    alignment_settle_joint_error_rad: float = math.radians(1.0)
+    alignment_settle_gripper_error_m: float = 0.003
+    human_follow_joint_error_rad: float = math.radians(60.0)
+    allow_policy_return: bool = False
+
+    def __post_init__(self) -> None:
+        sides = tuple(self.active_sides)
+        if not sides or len(sides) != len(set(sides)) or not set(sides).issubset(set(SIDE_ORDER)):
+            raise ValueError("active_sides must contain one or two unique values from ('left', 'right')")
+        object.__setattr__(self, "active_sides", tuple(side for side in SIDE_ORDER if side in sides))
+
+        topic_names = (
+            "policy_target_left",
+            "policy_target_right",
+            "puppet_command_left",
+            "puppet_command_right",
+        )
+        for name in topic_names:
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty topic name")
+            if not value.startswith("/"):
+                raise ValueError(f"{name} must be an absolute ROS topic beginning with '/'")
+        for side in SIDE_ORDER:
+            if getattr(self, f"policy_target_{side}") == getattr(self, f"puppet_command_{side}"):
+                raise ValueError(f"{side} policy input and puppet command topics must differ")
+        if len({getattr(self, name) for name in topic_names}) != len(topic_names):
+            raise ValueError("all four policy input and puppet command topics must be globally distinct")
+
+        _validate_positive(self.servo_rate_hz, "servo_rate_hz")
+        if not math.isclose(self.servo_rate_hz, 100.0, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError("the validated Piper servo contract requires exactly 100 Hz")
+        _validate_positive(self.minimum_feedback_hz, "minimum_feedback_hz", allow_zero=True)
+        if self.minimum_feedback_hz < 60.0:
+            raise ValueError("minimum_feedback_hz must be at least 60; observed feedback must be strictly faster")
+
+        positive_names = (
+            "feedback_timeout_seconds",
+            "standby_stable_seconds",
+            "teach_stable_seconds",
+            "heartbeat_period_seconds",
+            "alignment_settle_seconds",
+            "alignment_start_joint_error_rad",
+            "alignment_joint_speed_rad_per_second",
+            "alignment_gripper_speed_m_per_second",
+            "alignment_master_motion_joint_rad",
+            "alignment_master_motion_gripper_m",
+            "alignment_settle_joint_error_rad",
+            "alignment_settle_gripper_error_m",
+            "human_follow_joint_error_rad",
+        )
+        for name in positive_names:
+            _validate_positive(getattr(self, name), name)
+        if not isinstance(self.allow_policy_return, bool):
+            raise ValueError("allow_policy_return must be bool")
+
+
+@dataclass(frozen=True)
+class MasterFeedback:
+    """One master arm sample, stamped on receipt with the bridge clock."""
+
+    joints_rad: Tuple[float, ...]
+    gripper_m: float
+    timestamp: float
+    feedback_rate_hz: float
+    ctrl_mode: int
+    teach_status: int
+    healthy: bool = True
+    fault: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "joints_rad", _validate_vector(self.joints_rad, 6, "master joints_rad"))
+        for name in ("gripper_m", "timestamp", "feedback_rate_hz"):
+            value = getattr(self, name)
+            if not _is_finite_number(value):
+                raise ValueError(f"master {name} must be finite")
+            object.__setattr__(self, name, float(value))
+        if self.feedback_rate_hz < 0:
+            raise ValueError("master feedback_rate_hz must be non-negative")
+        if isinstance(self.ctrl_mode, bool) or not isinstance(self.ctrl_mode, int):
+            raise ValueError("master ctrl_mode must be int")
+        if isinstance(self.teach_status, bool) or not isinstance(self.teach_status, int):
+            raise ValueError("master teach_status must be int")
+        if not isinstance(self.healthy, bool) or not isinstance(self.fault, str):
+            raise ValueError("master healthy/fault fields have invalid types")
+
+
+@dataclass(frozen=True)
+class PuppetFeedback:
+    """One commanded (puppet) arm sample, stamped on receipt."""
+
+    joints_rad: Tuple[float, ...]
+    gripper_m: float
+    timestamp: float
+    feedback_rate_hz: float
+    healthy: bool = True
+    fault: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "joints_rad", _validate_vector(self.joints_rad, 6, "puppet joints_rad"))
+        for name in ("gripper_m", "timestamp", "feedback_rate_hz"):
+            value = getattr(self, name)
+            if not _is_finite_number(value):
+                raise ValueError(f"puppet {name} must be finite")
+            object.__setattr__(self, name, float(value))
+        if self.feedback_rate_hz < 0:
+            raise ValueError("puppet feedback_rate_hz must be non-negative")
+        if not isinstance(self.healthy, bool) or not isinstance(self.fault, str):
+            raise ValueError("puppet healthy/fault fields have invalid types")
+
+
+@dataclass(frozen=True)
+class ServoIntent:
+    """A 14-D command for the hardware process to send at this tick."""
+
+    action: Optional[Tuple[float, ...]]
+    source: str
+    timestamp: float
+    fail_closed: bool = False
+
+
+@dataclass(frozen=True)
+class TickResult:
+    """Pure-data output from one state-machine/servo tick."""
+
+    phase: str
+    servo_intent: Optional[ServoIntent]
+    standby_sides: Tuple[str, ...]
+    outbound_messages: Tuple[Dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class _PendingRequest:
+    request_id: int
+    attempt_number: int
+    target_state: str
+    requested_command_seq: int
+
+
+class BridgeCore:
+    """Thread-safe, hardware-independent Piper bridge state machine."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._config = config
+        self._clock = clock
+        self._lock = threading.RLock()
+
+        self._phase = PHASE_POLICY
+        self._detail = "policy servo enabled"
+        self._fault = ""
+        self._pending: Optional[_PendingRequest] = None
+
+        self._master_feedback: Dict[str, MasterFeedback] = {}
+        self._puppet_feedback: Dict[str, PuppetFeedback] = {}
+        self._policy_action: Optional[Tuple[float, ...]] = None
+        self._policy_action_timestamp: Optional[float] = None
+        self._hold_action: Optional[Tuple[float, ...]] = None
+        self._last_servo_action: Optional[Tuple[float, ...]] = None
+
+        self._standby_stable_since: Optional[float] = None
+        self._teach_stable_since: Optional[float] = None
+        self._alignment_settled_since: Optional[float] = None
+        self._alignment_anchor_master: Optional[Tuple[float, ...]] = None
+        self._alignment_command: Optional[Tuple[float, ...]] = None
+
+        self._pending_standby_sides: Tuple[str, ...] = ()
+        self._next_servo_at: Optional[float] = None
+        self._force_servo = False
+        self._last_status_at: Optional[float] = None
+        self._status_dirty = True
+        self._human_sequence = 0
+
+    @property
+    def config(self) -> BridgeConfig:
+        return self._config
+
+    @property
+    def phase(self) -> str:
+        with self._lock:
+            return self._phase
+
+    @property
+    def fault(self) -> str:
+        with self._lock:
+            return self._fault
+
+    def set_policy_action(self, action: Sequence[float], timestamp: Optional[float] = None) -> None:
+        """Record the latest 14-D policy target.
+
+        The target is frozen at HUMAN prepare time.  Later policy updates do
+        not move either arm while takeover is pending or committed.
+        """
+
+        now = self._resolve_time(timestamp)
+        try:
+            converted = _validate_vector(action, ACTION_DIM, "policy action")
+        except (TypeError, ValueError) as exc:
+            with self._lock:
+                self._enter_fault(f"invalid policy action: {exc}")
+            raise
+        with self._lock:
+            if self._phase in (PHASE_FAULT, PHASE_CLOSED):
+                return
+            self._policy_action = converted
+            self._policy_action_timestamp = now
+
+    def update_master_feedback(self, side: str, feedback: MasterFeedback) -> None:
+        """Store one master feedback sample; out-of-order data faults closed."""
+
+        self._validate_side(side)
+        if not isinstance(feedback, MasterFeedback):
+            raise TypeError("feedback must be MasterFeedback")
+        with self._lock:
+            previous = self._master_feedback.get(side)
+            if previous is not None and feedback.timestamp < previous.timestamp:
+                self._enter_fault(f"{side} master feedback timestamp moved backwards")
+                return
+            self._master_feedback[side] = feedback
+            if side in self._config.active_sides and (not feedback.healthy or feedback.fault):
+                reason = feedback.fault or "unhealthy feedback"
+                self._enter_fault(f"{side} master fault: {reason}")
+
+    def update_puppet_feedback(self, side: str, feedback: PuppetFeedback) -> None:
+        """Store one puppet feedback sample; out-of-order data faults closed."""
+
+        self._validate_side(side)
+        if not isinstance(feedback, PuppetFeedback):
+            raise TypeError("feedback must be PuppetFeedback")
+        with self._lock:
+            previous = self._puppet_feedback.get(side)
+            if previous is not None and feedback.timestamp < previous.timestamp:
+                self._enter_fault(f"{side} puppet feedback timestamp moved backwards")
+                return
+            self._puppet_feedback[side] = feedback
+            if side in self._config.active_sides and (not feedback.healthy or feedback.fault):
+                reason = feedback.fault or "unhealthy feedback"
+                self._enter_fault(f"{side} puppet fault: {reason}")
+
+    def handle_client_message(self, payload: Mapping[str, Any], now: Optional[float] = None) -> Dict[str, Any]:
+        """Apply one decoded JSON object and return an immediate status reply.
+
+        Protocol errors never escape into the socket loop: they transition the
+        bridge to ``fault`` so the next tick carries a fail-closed intent.
+        """
+
+        current_time = self._resolve_time(now)
+        with self._lock:
+            if self._phase in (PHASE_FAULT, PHASE_CLOSED):
+                return self._emit_status(current_time)
+            try:
+                self._handle_client_message(payload, current_time)
+            except (KeyError, TypeError, ValueError) as exc:
+                self._enter_fault(f"protocol error: {exc}")
+            return self._emit_status(current_time)
+
+    def status_message(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """Build a status snapshot without changing heartbeat scheduling."""
+
+        current_time = self._resolve_time(now)
+        with self._lock:
+            return self._build_status(current_time)
+
+    def report_fault(self, reason: str, now: Optional[float] = None) -> Dict[str, Any]:
+        """Let the hardware process fail closed after an SDK/transport error."""
+
+        current_time = self._resolve_time(now)
+        with self._lock:
+            self._enter_fault(str(reason).strip() or "unspecified hardware fault")
+            return self._emit_status(current_time)
+
+    def close(self, reason: str = "bridge closed", now: Optional[float] = None) -> Dict[str, Any]:
+        """Permanently close this core and request fail-closed hardware handling."""
+
+        current_time = self._resolve_time(now)
+        with self._lock:
+            self._enter_closed(str(reason).strip() or "bridge closed")
+            return self._emit_status(current_time)
+
+    def tick(self, now: Optional[float] = None) -> TickResult:
+        """Advance safety state and, when due, produce one 100 Hz servo intent."""
+
+        current_time = self._resolve_time(now)
+        with self._lock:
+            self._advance_state(current_time)
+
+            standby_sides = self._pending_standby_sides
+            self._pending_standby_sides = ()
+
+            servo_intent = None
+            if self._force_servo or self._servo_due(current_time):
+                servo_intent = self._make_servo_intent(current_time)
+                self._force_servo = False
+                self._next_servo_at = current_time + 1.0 / self._config.servo_rate_hz
+
+            messages = []
+            heartbeat_due = (
+                self._last_status_at is None
+                or current_time - self._last_status_at >= self._config.heartbeat_period_seconds
+            )
+            if self._status_dirty or heartbeat_due:
+                messages.append(self._emit_status(current_time))
+            if servo_intent is not None and servo_intent.source == "human":
+                messages.append(self._human_command_message(servo_intent))
+
+            return TickResult(
+                phase=self._phase,
+                servo_intent=servo_intent,
+                standby_sides=standby_sides,
+                outbound_messages=tuple(messages),
+            )
+
+    def _handle_client_message(self, payload: Mapping[str, Any], now: float) -> None:
+        if not isinstance(payload, Mapping):
+            raise TypeError("client message must be a JSON object")
+        if payload.get("protocol_version") != PROTOCOL_VERSION:
+            raise ValueError("protocol_version mismatch")
+        message_type = payload.get("message_type")
+        if not isinstance(message_type, str):
+            raise ValueError("message_type must be a string")
+        if message_type == "client_close":
+            self._enter_closed("client requested close")
+            return
+        if message_type == "hold":
+            if "active_sides" in payload:
+                self._validate_active_sides(payload.get("active_sides"))
+            reason = payload.get("reason", "client requested hold")
+            if not isinstance(reason, str):
+                raise ValueError("hold reason must be a string")
+            self._enter_fault("client hold: {}".format(reason.strip() or "no reason supplied"))
+            return
+
+        self._validate_active_sides(payload.get("active_sides"))
+        request = self._request_from_payload(payload)
+        if message_type == "prepare":
+            self._handle_prepare(request, now)
+        elif message_type == "operator_confirm":
+            self._handle_operator_confirm(request, now)
+        elif message_type == "commit":
+            self._handle_commit(request, now)
+        else:
+            raise ValueError(f"unsupported message_type {message_type!r}")
+
+    def _handle_prepare(self, request: _PendingRequest, now: float) -> None:
+        if self._pending is not None:
+            raise ValueError("a control request is already pending")
+        if request.target_state == PHASE_HUMAN:
+            if self._phase != PHASE_POLICY:
+                raise ValueError("HUMAN prepare is only valid from policy")
+            if self._policy_action is None:
+                raise ValueError("no finite policy action is available to freeze")
+            problem = self._feedback_problem(now)
+            if problem:
+                raise ValueError(problem)
+            self._pending = request
+            self._hold_action = self._policy_action
+            self._standby_stable_since = None
+            self._teach_stable_since = None
+            self._alignment_settled_since = None
+            self._alignment_anchor_master = None
+            self._alignment_command = None
+            self._pending_standby_sides = self._config.active_sides
+            self._set_phase(PHASE_STANDBY, "requested active masters enter standby")
+            return
+
+        if request.target_state != PHASE_POLICY:
+            raise ValueError("target_state must be 'human' or 'policy'")
+        if not self._config.allow_policy_return:
+            raise ValueError("HUMAN -> POLICY is disabled until the physical return sequence is validated")
+        if self._phase != PHASE_HUMAN:
+            raise ValueError("POLICY prepare is only valid from human")
+        self._pending = request
+        self._hold_action = self._last_servo_action
+        self._set_phase(PHASE_READY_FOR_COMMIT, "opt-in POLICY return is ready for commit")
+
+    def _handle_operator_confirm(self, request: _PendingRequest, now: float) -> None:
+        self._require_matching_request(request)
+        if request.target_state != PHASE_HUMAN:
+            raise ValueError("operator_confirm is only valid for HUMAN takeover")
+        if self._phase != PHASE_WAITING_OPERATOR_CONFIRMATION:
+            raise ValueError("operator_confirm requires waiting_operator_confirmation")
+        problem = self._feedback_problem(now)
+        if problem:
+            raise ValueError(problem)
+        if not self._all_teach_active():
+            raise ValueError("active master is not in exact teach state ctrl_mode=2 and teach_status=1")
+        start_problem = self._alignment_start_problem()
+        if start_problem:
+            raise ValueError(start_problem)
+
+        self._alignment_anchor_master = self._master_target_action()
+        self._alignment_command = self._puppet_pose_action()
+        self._alignment_settled_since = None
+        self._set_phase(PHASE_ALIGNING, "operator confirmed; rate-limited puppet alignment in progress")
+
+    def _handle_commit(self, request: _PendingRequest, now: float) -> None:
+        self._require_matching_request(request)
+        if self._phase != PHASE_READY_FOR_COMMIT:
+            raise ValueError("commit requires ready_for_commit")
+        if request.target_state == PHASE_HUMAN:
+            problem = self._precommit_problem(now)
+            if problem:
+                raise ValueError(problem)
+            self._set_phase(PHASE_HUMAN, "HUMAN servo committed at 100 Hz")
+            self._human_sequence = 0
+        elif request.target_state == PHASE_POLICY and self._config.allow_policy_return:
+            self._set_phase(PHASE_POLICY, "POLICY servo committed")
+            self._hold_action = None
+        else:
+            raise ValueError("unsupported commit target")
+        self._pending = None
+
+    def _advance_state(self, now: float) -> None:
+        if self._phase == PHASE_POLICY:
+            if self._policy_action is not None:
+                problem = self._feedback_problem(now)
+                if problem:
+                    self._enter_fault(problem)
+            return
+        if self._phase in (PHASE_FAULT, PHASE_CLOSED):
+            return
+        if (
+            self._phase == PHASE_READY_FOR_COMMIT
+            and self._pending is not None
+            and self._pending.target_state == PHASE_POLICY
+        ):
+            return
+
+        problem = self._feedback_problem(now)
+        if problem:
+            self._enter_fault(problem)
+            return
+
+        if self._phase == PHASE_STANDBY:
+            if self._all_standby():
+                if self._standby_stable_since is None:
+                    self._standby_stable_since = now
+                elif now - self._standby_stable_since >= self._config.standby_stable_seconds:
+                    self._teach_stable_since = None
+                    self._set_phase(PHASE_WAITING_TEACH, "standby stable; waiting for exact active teach feedback")
+            else:
+                self._standby_stable_since = None
+            return
+
+        if self._phase == PHASE_WAITING_TEACH:
+            if self._all_teach_active():
+                if self._teach_stable_since is None:
+                    self._teach_stable_since = now
+                elif now - self._teach_stable_since >= self._config.teach_stable_seconds:
+                    self._set_phase(
+                        PHASE_WAITING_OPERATOR_CONFIRMATION,
+                        "teach feedback stable; explicit operator confirmation required",
+                    )
+            else:
+                self._teach_stable_since = None
+            return
+
+        if not self._all_teach_active():
+            self._enter_fault("active master left exact teach state ctrl_mode=2 and teach_status=1")
+            return
+
+        if self._phase == PHASE_WAITING_OPERATOR_CONFIRMATION:
+            return
+
+        if self._phase in (PHASE_ALIGNING, PHASE_READY_FOR_COMMIT):
+            movement_problem = self._alignment_master_motion_problem()
+            if movement_problem:
+                self._enter_fault(movement_problem)
+                return
+            if self._is_alignment_settled():
+                if self._alignment_settled_since is None:
+                    self._alignment_settled_since = now
+                elif now - self._alignment_settled_since >= self._config.alignment_settle_seconds:
+                    self._set_phase(PHASE_READY_FOR_COMMIT, "puppet alignment settled; awaiting client commit")
+            else:
+                self._alignment_settled_since = None
+                if self._phase == PHASE_READY_FOR_COMMIT:
+                    self._set_phase(PHASE_ALIGNING, "alignment moved outside settle tolerance")
+            return
+
+        if self._phase == PHASE_HUMAN:
+            follow_problem = self._human_follow_problem()
+            if follow_problem:
+                self._enter_fault(follow_problem)
+
+    def _make_servo_intent(self, now: float) -> Optional[ServoIntent]:
+        if self._phase == PHASE_POLICY:
+            action = self._policy_action
+            source = "policy"
+            fail_closed = False
+        elif self._phase in (
+            PHASE_STANDBY,
+            PHASE_WAITING_TEACH,
+            PHASE_WAITING_OPERATOR_CONFIRMATION,
+        ):
+            action = self._hold_action
+            source = "hold"
+            fail_closed = False
+        elif self._phase in (PHASE_ALIGNING, PHASE_READY_FOR_COMMIT):
+            action = self._next_alignment_action()
+            source = "alignment"
+            fail_closed = False
+        elif self._phase == PHASE_HUMAN:
+            action = self._master_target_action()
+            source = "human"
+            fail_closed = False
+        else:
+            # Never turn a merely received policy target into a command while
+            # failing closed.  Only an already-issued target (or a takeover
+            # hold frozen after healthy feedback checks) is safe to retain.
+            action = self._last_servo_action or self._hold_action
+            source = "fail_closed"
+            fail_closed = True
+
+        if action is None and not fail_closed:
+            return None
+        if action is not None:
+            self._last_servo_action = action
+        return ServoIntent(action=action, source=source, timestamp=now, fail_closed=fail_closed)
+
+    def _next_alignment_action(self) -> Tuple[float, ...]:
+        current = self._alignment_command
+        if current is None:
+            current = self._puppet_pose_action()
+        target = self._master_target_action()
+        result = list(current)
+        max_joint_step = self._config.alignment_joint_speed_rad_per_second / self._config.servo_rate_hz
+        max_gripper_step = self._config.alignment_gripper_speed_m_per_second / self._config.servo_rate_hz
+        for side in self._config.active_sides:
+            offset = self._side_offset(side)
+            for index in range(6):
+                result[offset + index] = self._step_toward(
+                    current[offset + index],
+                    target[offset + index],
+                    max_joint_step,
+                )
+            result[offset + 6] = self._step_toward(
+                current[offset + 6],
+                target[offset + 6],
+                max_gripper_step,
+            )
+        self._alignment_command = tuple(result)
+        return self._alignment_command
+
+    def _feedback_problem(self, now: float) -> str:
+        for side in self._config.active_sides:
+            master = self._master_feedback.get(side)
+            puppet = self._puppet_feedback.get(side)
+            if master is None:
+                return f"{side} master feedback is missing"
+            if puppet is None:
+                return f"{side} puppet feedback is missing"
+            for kind, feedback in (("master", master), ("puppet", puppet)):
+                if not feedback.healthy or feedback.fault:
+                    return "{} {} feedback reports fault: {}".format(
+                        side,
+                        kind,
+                        feedback.fault or "unhealthy",
+                    )
+                age = now - feedback.timestamp
+                if age < -1e-6:
+                    return f"{side} {kind} feedback timestamp is in the future"
+                if age > self._config.feedback_timeout_seconds:
+                    return f"{side} {kind} feedback is stale ({age:.3f}s)"
+                if feedback.feedback_rate_hz <= self._config.minimum_feedback_hz:
+                    return f"{side} {kind} feedback rate {feedback.feedback_rate_hz:.1f} Hz is not > {self._config.minimum_feedback_hz:.1f} Hz"
+        return ""
+
+    def _precommit_problem(self, now: float) -> str:
+        problem = self._feedback_problem(now)
+        if problem:
+            return problem
+        if not self._all_teach_active():
+            return "active master is not in exact teach state ctrl_mode=2 and teach_status=1"
+        problem = self._alignment_master_motion_problem()
+        if problem:
+            return problem
+        if not self._is_alignment_settled():
+            return "puppet is outside alignment settle tolerance"
+        return ""
+
+    def _alignment_start_problem(self) -> str:
+        for side in self._config.active_sides:
+            master = self._master_feedback[side]
+            puppet = self._puppet_feedback[side]
+            maximum_error = max(abs(master.joints_rad[index] - puppet.joints_rad[index]) for index in range(6))
+            if maximum_error > self._config.alignment_start_joint_error_rad:
+                return f"{side} alignment start error {math.degrees(maximum_error):.1f} deg exceeds {math.degrees(self._config.alignment_start_joint_error_rad):.1f} deg"
+        return ""
+
+    def _alignment_master_motion_problem(self) -> str:
+        anchor = self._alignment_anchor_master
+        if anchor is None:
+            return "alignment master anchor is missing"
+        current = self._master_target_action()
+        for side in self._config.active_sides:
+            offset = self._side_offset(side)
+            maximum_joint_motion = max(abs(current[offset + index] - anchor[offset + index]) for index in range(6))
+            if maximum_joint_motion > self._config.alignment_master_motion_joint_rad:
+                return f"{side} master moved {math.degrees(maximum_joint_motion):.1f} deg during alignment (limit {math.degrees(self._config.alignment_master_motion_joint_rad):.1f} deg)"
+            gripper_motion = abs(current[offset + 6] - anchor[offset + 6])
+            if gripper_motion > self._config.alignment_master_motion_gripper_m:
+                return f"{side} master gripper moved {gripper_motion:.4f} m during alignment (limit {self._config.alignment_master_motion_gripper_m:.4f} m)"
+        return ""
+
+    def _is_alignment_settled(self) -> bool:
+        for side in self._config.active_sides:
+            master = self._master_feedback[side]
+            puppet = self._puppet_feedback[side]
+            if any(
+                abs(master.joints_rad[index] - puppet.joints_rad[index]) > self._config.alignment_settle_joint_error_rad
+                for index in range(6)
+            ):
+                return False
+            if abs(master.gripper_m - puppet.gripper_m) > self._config.alignment_settle_gripper_error_m:
+                return False
+        return True
+
+    def _human_follow_problem(self) -> str:
+        for side in self._config.active_sides:
+            master = self._master_feedback[side]
+            puppet = self._puppet_feedback[side]
+            maximum_error = max(abs(master.joints_rad[index] - puppet.joints_rad[index]) for index in range(6))
+            if maximum_error > self._config.human_follow_joint_error_rad:
+                return f"{side} HUMAN follow error {math.degrees(maximum_error):.1f} deg exceeds {math.degrees(self._config.human_follow_joint_error_rad):.1f} deg"
+        return ""
+
+    def _master_target_action(self) -> Tuple[float, ...]:
+        base = self._hold_action or self._last_servo_action or self._policy_action
+        if base is None:
+            raise RuntimeError("no base action is available")
+        result = list(base)
+        for side in self._config.active_sides:
+            feedback = self._master_feedback[side]
+            offset = self._side_offset(side)
+            result[offset : offset + 6] = feedback.joints_rad
+            result[offset + 6] = feedback.gripper_m
+        return tuple(result)
+
+    def _puppet_pose_action(self) -> Tuple[float, ...]:
+        base = self._hold_action or self._last_servo_action or self._policy_action
+        if base is None:
+            raise RuntimeError("no base action is available")
+        result = list(base)
+        for side in self._config.active_sides:
+            feedback = self._puppet_feedback[side]
+            offset = self._side_offset(side)
+            result[offset : offset + 6] = feedback.joints_rad
+            result[offset + 6] = feedback.gripper_m
+        return tuple(result)
+
+    def _all_standby(self) -> bool:
+        return all(self._master_feedback[side].ctrl_mode == 0 for side in self._config.active_sides)
+
+    def _all_teach_active(self) -> bool:
+        return all(
+            self._master_feedback[side].ctrl_mode == 2 and self._master_feedback[side].teach_status == 1
+            for side in self._config.active_sides
+        )
+
+    def _human_command_message(self, intent: ServoIntent) -> Dict[str, Any]:
+        if intent.action is None:
+            raise RuntimeError("HUMAN intent must contain an action")
+        self._human_sequence += 1
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "human_command",
+            "action": list(intent.action),
+            "hardware_command_timestamp": intent.timestamp,
+            "sequence": self._human_sequence,
+            "servo_rate_hz": self._config.servo_rate_hz,
+            "master_feedback_timestamps": {
+                side: self._master_feedback[side].timestamp for side in self._config.active_sides
+            },
+            "active_sides": list(self._config.active_sides),
+        }
+
+    def _build_status(self, now: float) -> Dict[str, Any]:
+        message = {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "status",
+            "active_sides": list(self._config.active_sides),
+            "topics": {
+                "policy_target_left": self._config.policy_target_left,
+                "policy_target_right": self._config.policy_target_right,
+                "puppet_command_left": self._config.puppet_command_left,
+                "puppet_command_right": self._config.puppet_command_right,
+            },
+            "phase": self._phase,
+            "detail": self._detail,
+            "status_timestamp": now,
+            "servo_rate_hz": self._config.servo_rate_hz,
+        }
+        if self._fault:
+            message["fault"] = self._fault
+        if self._pending is not None:
+            message.update(
+                {
+                    "request_id": self._pending.request_id,
+                    "attempt_number": self._pending.attempt_number,
+                    "target_state": self._pending.target_state,
+                    "requested_command_seq": self._pending.requested_command_seq,
+                }
+            )
+        return message
+
+    def _emit_status(self, now: float) -> Dict[str, Any]:
+        message = self._build_status(now)
+        self._last_status_at = now
+        self._status_dirty = False
+        return message
+
+    def _request_from_payload(self, payload: Mapping[str, Any]) -> _PendingRequest:
+        values = {}
+        for name in ("request_id", "attempt_number", "requested_command_seq"):
+            value = payload.get(name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+            values[name] = value
+        target_state = payload.get("target_state")
+        if target_state not in (PHASE_HUMAN, PHASE_POLICY):
+            raise ValueError("target_state must be 'human' or 'policy'")
+        return _PendingRequest(target_state=target_state, **values)
+
+    def _require_matching_request(self, request: _PendingRequest) -> None:
+        if self._pending is None or request != self._pending:
+            raise ValueError("message does not match the pending request")
+
+    def _validate_active_sides(self, value: Any) -> None:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise ValueError("active_sides must be a JSON list")
+        sides = tuple(value)
+        if len(sides) != len(set(sides)) or set(sides) != set(self._config.active_sides):
+            raise ValueError("active_sides do not match bridge configuration")
+
+    @staticmethod
+    def _validate_side(side: str) -> None:
+        if side not in SIDE_ORDER:
+            raise ValueError("side must be 'left' or 'right'")
+
+    @staticmethod
+    def _side_offset(side: str) -> int:
+        return 0 if side == "left" else 7
+
+    @staticmethod
+    def _step_toward(current: float, target: float, maximum_delta: float) -> float:
+        delta = target - current
+        if abs(delta) <= maximum_delta:
+            return target
+        return current + math.copysign(maximum_delta, delta)
+
+    def _servo_due(self, now: float) -> bool:
+        return self._next_servo_at is None or now + 1e-12 >= self._next_servo_at
+
+    def _set_phase(self, phase: str, detail: str) -> None:
+        if phase != self._phase or detail != self._detail:
+            self._phase = phase
+            self._detail = detail
+            self._status_dirty = True
+
+    def _enter_fault(self, reason: str) -> None:
+        if self._phase == PHASE_CLOSED:
+            return
+        if self._phase != PHASE_FAULT:
+            self._fault = reason
+            self._pending = None
+            self._set_phase(PHASE_FAULT, f"fail-closed: {reason}")
+            self._pending_standby_sides = self._config.active_sides
+            self._force_servo = True
+
+    def _enter_closed(self, reason: str) -> None:
+        self._fault = reason
+        self._pending = None
+        self._set_phase(PHASE_CLOSED, f"fail-closed: {reason}")
+        self._pending_standby_sides = self._config.active_sides
+        self._force_servo = True
+
+    def _resolve_time(self, value: Optional[float]) -> float:
+        timestamp = self._clock() if value is None else value
+        if not _is_finite_number(timestamp):
+            raise ValueError("time must be finite")
+        return float(timestamp)
+
+
+__all__ = [
+    "ACTION_DIM",
+    "PHASE_ALIGNING",
+    "PHASE_CLOSED",
+    "PHASE_FAULT",
+    "PHASE_HUMAN",
+    "PHASE_POLICY",
+    "PHASE_READY_FOR_COMMIT",
+    "PHASE_STANDBY",
+    "PHASE_WAITING_OPERATOR_CONFIRMATION",
+    "PHASE_WAITING_TEACH",
+    "PROTOCOL_VERSION",
+    "BridgeConfig",
+    "BridgeCore",
+    "MasterFeedback",
+    "PuppetFeedback",
+    "ServoIntent",
+    "TickResult",
+]
