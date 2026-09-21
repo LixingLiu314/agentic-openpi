@@ -55,11 +55,13 @@ bridge 必须是两个 `/master/joint_*` 物理命令 topic 的唯一 publisher�
 
 ## 2. 每个终端的环境变量
 
-先在仓库内执行以下公共设置。`PIPER_ROS_WORKSPACE` 指向部署机上的 `Piper_ros_tailrl-ros-noetic`，`CAMERA_ROS_WORKSPACE` 指向包含 `astra_camera/multi_camera.launch` 的 catkin 工作区。两个 Python 必须分开：`OPENPI_PYTHON` 是仓库的 Python >=3.11 venv，用于 openpi server 和 GUI；该 venv 还必须安装 `PyQt5`、`rospkg`，并在 source ROS/overlay 后能够 import `cv_bridge`、`rospy`。`PIPER_BRIDGE_PYTHON` 则必须是包含 `piper_sdk` 的 ROS Noetic Python 3.8 环境（部署机现有的 `aloha` conda 环境属于这一类），不能用它运行要求 Python >=3.11 的 openpi。`PIPER_DEPLOY_PYTHON` 使用同一个 Python 3.8 解释器，puppet launcher 会用它直接启动两个仓库 driver，不依赖 shebang 或外部 slave 脚本。
+先 `cd` 到复制或 clone 后的仓库根目录，再执行以下公共设置。这里刻意不依赖 `.git`，因此直接复制整个目录到 AgileX 后也能使用。`PIPER_ROS_WORKSPACE` 指向部署机上的 `Piper_ros_tailrl-ros-noetic`，`CAMERA_ROS_WORKSPACE` 指向包含 `astra_camera/multi_camera.launch` 的 catkin 工作区。两个 Python 必须分开：`OPENPI_PYTHON` 是仓库的 Python >=3.11 venv，用于 openpi server 和 GUI；该 venv 还必须安装 `PyQt5`、`rospkg`，并在 source ROS/overlay 后能够 import `cv_bridge`、`rospy`。`PIPER_BRIDGE_PYTHON` 则必须是包含 `piper_sdk` 的 ROS Noetic Python 3.8 环境（部署机现有的 `aloha` conda 环境属于这一类），不能用它运行要求 Python >=3.11 的 openpi。`PIPER_DEPLOY_PYTHON` 使用同一个 Python 3.8 解释器，puppet launcher 会用它直接启动两个仓库 driver，不依赖 shebang 或外部 slave 脚本。
 
 ```bash
-export OPENPI_RL_ROOT="$(git rev-parse --show-toplevel)"
-cd "$OPENPI_RL_ROOT"
+# 先手动 cd 到复制或 clone 后的 openpi-RL 根目录。
+export OPENPI_RL_ROOT="$PWD"
+test -f "$OPENPI_RL_ROOT/pyproject.toml"
+test -f "$OPENPI_RL_ROOT/scripts/start_tailrl_piper_bridge.sh"
 
 : "${PIPER_ROS_WORKSPACE:?set PIPER_ROS_WORKSPACE to the Piper ROS catkin workspace}"
 : "${CAMERA_ROS_WORKSPACE:?set CAMERA_ROS_WORKSPACE to the camera catkin workspace}"
@@ -345,7 +347,22 @@ export COLLECTION_JSONL="${COLLECTION_JSONL:?set COLLECTION_JSONL from the GUI s
 
 puppet launcher 会先发 SIGTERM 并等待 driver 的有界清理；若最新四类反馈仍 fresh/healthy，driver 在断开 CAN 前只写一次当前实测六关节和夹爪开度的 HOLD。反馈 stale/fault 时退出路径不从缓存制造 HOLD，也不会调用 `DisableArm`；超时后 launcher 才使用 SIGKILL。
 
-重启前确认机械臂状态和工作区安全，清掉旧进程，再完整重跑第 3 节 dry-run。不要在 HUMAN session 中点 reset 后继续，也不要绕过 serial、topic graph、freshness 或 operator-confirmation 检查。已经写出的 JSONL/NPZ/manifest 保留作故障审计；不完整 round 不参与训练。
+重启前确认机械臂状态和工作区安全，清掉旧进程。此处必须区分两种恢复方式：
+
+- **只重启 bridge/GUI，两个 supervised puppet driver 仍健康运行：**不要重新运行 CAN helper，也不要把接口 down。退出实体 teach、按第 3 节重跑只读 resolver/bridge dry-run，确认 topic ownership 和 master/puppet 对齐后，只重启终端 5、6。
+- **完整 puppet + bridge stack 都已退出：**`DisconnectPort()` 不会自动把 Linux CAN interface 变回 DOWN，而外部 `can_config_tailrl_four_arm.sh --apply --up` 会有意拒绝任何仍为 UP 的接口。先确认没有 bridge、puppet、Piper、ROS launch、`candump` 或 `cansend` 进程占用四臂 CAN；再按 immutable serial 解析当次接口并逐个 down，绝不能沿用旧的 `canN`：
+
+```bash
+cd "$OPENPI_RL_ROOT"
+while IFS=$'\t' read -r role iface serial; do
+  printf 'bringing down %-13s serial=%s interface=%s\n' "$role" "$serial" "$iface"
+  sudo ip link set dev "$iface" down
+done < <("$PIPER_DEPLOY_PYTHON" scripts/resolve_tailrl_piper_can.py --format tsv)
+```
+
+down 完成后重新执行第 3 节所有 dry-run，再按第 4 节从终端 2 开始完整启动。任何进程仍可能持有 CAN 时都禁止执行上述 down 命令；auxiliary adapter 不在 resolver 输出中，也不得修改。
+
+不要在 HUMAN session 中点 reset 后继续，也不要绕过 serial、topic graph、freshness 或 operator-confirmation 检查。已经写出的 JSONL/NPZ/manifest 保留作故障审计；不完整 round 不参与训练。
 
 ## 10. 当前安全限制
 
