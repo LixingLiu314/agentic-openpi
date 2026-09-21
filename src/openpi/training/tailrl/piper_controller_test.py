@@ -33,6 +33,9 @@ class _Transport:
         self.sent: list[dict] = []
         self.status = None
         self.command = None
+        self.commit_ack = None
+        self.auto_lifecycle_ack = True
+        self.auto_commit_ack = True
         self.topics = PiperControllerConfig().topic_contract
 
     @property
@@ -45,6 +48,33 @@ class _Transport:
 
     def send(self, payload: Mapping) -> None:
         self.sent.append(dict(payload))
+        if payload.get("message_type") == "policy_pause" and self.auto_lifecycle_ack:
+            generation = payload["pause_generation"]
+            current = self.status.payload.get("policy_action_generation", 1)
+            self.set_status(
+                "policy_paused",
+                policy_action_generation=current,
+                policy_pause_generation=generation,
+                policy_pause_action_generation=current,
+            )
+        elif payload.get("message_type") == "policy_resume" and self.auto_lifecycle_ack:
+            generation = payload["pause_generation"]
+            current = self.status.payload.get("policy_action_generation", 1)
+            self.set_status(
+                "policy",
+                policy_action_generation=current,
+                policy_pause_generation=generation,
+                last_resumed_policy_pause_generation=generation,
+            )
+        elif payload.get("message_type") == "commit" and self.auto_commit_ack:
+            self.set_status("human", request_id=payload["request_id"], target_state="human")
+            self.set_command(
+                [0.0] * 14,
+                sequence=1,
+                commit_request_id=payload["request_id"],
+                commit_requested_command_seq=payload["requested_command_seq"],
+            )
+            self.set_commit_ack(payload)
 
     def latest_status(self):
         return self.status
@@ -52,10 +82,16 @@ class _Transport:
     def latest_human_command(self):
         return self.command
 
+    def latest_commit_ack(self):
+        return self.commit_ack
+
     def close(self) -> None:
         self.is_connected = False
 
     def set_status(self, phase: str, **extra) -> None:
+        policy_action_generation = extra.pop("policy_action_generation", 1)
+        policy_pause_generation = extra.pop("policy_pause_generation", 0)
+        last_resumed = extra.pop("last_resumed_policy_pause_generation", 0)
         self.status = ReceivedBridgeMessage(
             {
                 "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
@@ -63,6 +99,26 @@ class _Transport:
                 "active_sides": ["right"],
                 "phase": phase,
                 "topics": dict(self.topics),
+                "policy_action_generation": policy_action_generation,
+                "policy_pause_generation": policy_pause_generation,
+                "last_resumed_policy_pause_generation": last_resumed,
+                **extra,
+            },
+            self.clock(),
+        )
+
+    def set_commit_ack(self, request: Mapping, **extra) -> None:
+        self.commit_ack = ReceivedBridgeMessage(
+            {
+                "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+                "message_type": "commit_ack",
+                "request_id": request["request_id"],
+                "attempt_number": request["attempt_number"],
+                "target_state": request["target_state"],
+                "requested_command_seq": request["requested_command_seq"],
+                "hardware_command_timestamp": self.clock(),
+                "human_sequence": 1,
+                "active_sides": ["right"],
                 **extra,
             },
             self.clock(),
@@ -125,7 +181,7 @@ def _adapter(clock: _Clock, transport: _Transport, **overrides) -> PiperBridgeCo
         config,
         transport=transport,
         clock=clock,
-        sleep=lambda _: None,
+        sleep=lambda duration: clock.advance(duration),
     )
 
 
@@ -163,6 +219,69 @@ def test_takeover_requires_teach_and_explicit_operator_confirmation():
     adapter.confirmation_applied(ready)
     assert transport.sent[-1]["message_type"] == "commit"
     assert adapter.poll_confirmation() is None
+
+
+def test_policy_pause_and_resume_require_generation_ack_and_post_pause_seed():
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+
+    adapter.assert_policy_ready()
+    adapter.pause_policy("operator paused")
+
+    assert adapter.policy_paused
+    assert transport.sent[-1]["message_type"] == "policy_pause"
+    assert transport.sent[-1]["pause_generation"] == 1
+    adapter.assert_policy_paused()
+
+    transport.set_status(
+        "policy_paused",
+        policy_action_generation=2,
+        policy_pause_generation=1,
+        policy_pause_action_generation=1,
+    )
+    adapter.resume_policy()
+
+    assert not adapter.policy_paused
+    assert transport.sent[-1]["message_type"] == "policy_resume"
+    assert transport.sent[-1]["pause_generation"] == 1
+    adapter.assert_policy_ready()
+
+
+def test_policy_pause_timeout_sends_irreversible_hold():
+    clock = _Clock()
+    transport = _Transport(clock)
+    transport.auto_lifecycle_ack = False
+    adapter = _adapter(clock, transport, status_timeout_seconds=0.03)
+
+    with pytest.raises(ControllerUnavailableError, match="POLICY pause failed"):
+        adapter.pause_policy("operator paused")
+
+    assert transport.sent[-1]["message_type"] == "hold"
+    assert not adapter.available
+    with pytest.raises(ControllerUnavailableError, match="fail-closed hold"):
+        adapter.assert_policy_ready()
+
+
+def test_human_commit_waits_for_matching_applied_ack_and_fails_closed_on_timeout():
+    clock = _Clock()
+    transport = _Transport(clock)
+    transport.auto_commit_ack = False
+    adapter = _adapter(clock, transport, status_timeout_seconds=0.03)
+    request = _request(ControlState.HUMAN)
+    adapter.request_state_change(request)
+    transport.set_status(
+        "ready_for_commit",
+        request_id=request.request_id,
+        target_state="human",
+    )
+    ready = adapter.poll_confirmation()
+    assert ready is not None
+
+    with pytest.raises(ControllerUnavailableError, match="HUMAN commit failed"):
+        adapter.confirmation_applied(ready)
+
+    assert [item["message_type"] for item in transport.sent[-2:]] == ["commit", "hold"]
 
 
 def test_policy_return_is_fail_closed_until_enabled():
@@ -275,6 +394,21 @@ def test_stale_status_fails_closed():
     clock.advance(0.6)
 
     assert not adapter.available
+
+
+def test_strict_policy_ready_rejects_disconnect_and_fault_phase():
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+
+    transport.is_connected = False
+    with pytest.raises(ControllerUnavailableError, match="not connected"):
+        adapter.assert_policy_ready()
+
+    transport.is_connected = True
+    transport.set_status("fault", fault="hardware write failed")
+    with pytest.raises(ControllerUnavailableError, match="hardware write failed"):
+        adapter.assert_policy_ready()
 
 
 def test_bridge_side_contract_must_match_configuration():

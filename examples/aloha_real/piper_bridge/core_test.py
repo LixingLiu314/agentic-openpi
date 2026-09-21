@@ -16,6 +16,7 @@ from core import PHASE_CLOSED
 from core import PHASE_FAULT
 from core import PHASE_HUMAN
 from core import PHASE_POLICY
+from core import PHASE_POLICY_PAUSED
 from core import PHASE_READY_FOR_COMMIT
 from core import PHASE_STANDBY
 from core import PHASE_WAITING_OPERATOR_CONFIRMATION
@@ -104,6 +105,18 @@ def request_payload(message_type, request_id=7, target_state="human", active_sid
     }
 
 
+def policy_lifecycle_payload(message_type, generation=1, active_sides=("right",)):
+    payload = {
+        "protocol_version": PROTOCOL_VERSION,
+        "message_type": message_type,
+        "pause_generation": generation,
+        "active_sides": list(active_sides),
+    }
+    if message_type == "policy_pause":
+        payload["reason"] = "operator pause"
+    return payload
+
+
 def run_until_phase(core, clock, rig, expected_phase, *, follow_servo=False, timeout_seconds=3.0):
     steps = math.ceil(timeout_seconds / SERVO_PERIOD) + 1
     latest = None
@@ -130,6 +143,9 @@ def reach_waiting_operator(core, clock, rig, policy_action=None):
         policy_action = (0.0,) * 14
     core.set_policy_action(policy_action)
     rig.publish(core, clock)
+    applied = core.tick()
+    assert applied.servo_intent is not None
+    assert applied.servo_intent.source == "policy"
     status = core.handle_client_message(request_payload("prepare", active_sides=rig.active_sides))
     assert status["phase"] == PHASE_STANDBY
 
@@ -138,6 +154,32 @@ def reach_waiting_operator(core, clock, rig, policy_action=None):
     run_until_phase(core, clock, rig, PHASE_WAITING_TEACH)
     rig.enter_teach()
     run_until_phase(core, clock, rig, PHASE_WAITING_OPERATOR_CONFIRMATION)
+
+
+def test_prepare_freezes_last_applied_policy_target_not_new_unapplied_target() -> None:
+    core, clock, rig = make_core()
+    applied_action = (0.01,) * 14
+    received_only_action = (0.02,) * 14
+
+    core.set_policy_action(applied_action)
+    rig.publish(core, clock)
+    applied = core.tick()
+    assert applied.servo_intent is not None
+    assert applied.servo_intent.action == applied_action
+    rig.apply_servo(applied.servo_intent.action)
+
+    # Simulate a ROS callback racing ahead of the next hardware tick.  The
+    # prepare boundary must keep the command that hardware already received.
+    core.set_policy_action(received_only_action)
+    status = core.handle_client_message(request_payload("prepare"))
+    assert status["phase"] == PHASE_STANDBY
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    frozen = core.tick()
+
+    assert frozen.servo_intent is not None
+    assert frozen.servo_intent.source == "hold"
+    assert frozen.servo_intent.action == applied_action
 
 
 def reach_ready(core, clock, rig, policy_action=None):
@@ -189,6 +231,20 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
     assert result.servo_intent.action[7:13] == tuple(rig.master_joints["right"])
     assert result.servo_intent.action[13] == rig.master_grippers["right"]
     human = [message for message in result.outbound_messages if message["message_type"] == "human_command"]
+    commit_ack = [message for message in result.outbound_messages if message["message_type"] == "commit_ack"]
+    assert commit_ack == [
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "commit_ack",
+            "request_id": 7,
+            "attempt_number": 1,
+            "target_state": "human",
+            "requested_command_seq": 42,
+            "hardware_command_timestamp": clock(),
+            "human_sequence": 1,
+            "active_sides": ["right"],
+        }
+    ]
     assert len(human) == 1
     assert human[0]["action"] == list(result.servo_intent.action)
     assert human[0]["raw_master_action"] == list(result.servo_intent.action)
@@ -205,6 +261,74 @@ def test_right_only_two_phase_takeover_and_left_first_human_command() -> None:
     assert human[0]["sequence"] == 1
     assert human[0]["servo_rate_hz"] == 100.0
     assert human[0]["master_feedback_timestamps"] == {"right": clock()}
+    assert human[0]["commit_request_id"] == 7
+    assert human[0]["commit_requested_command_seq"] == 42
+
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    later = core.tick()
+    assert not any(message["message_type"] == "commit_ack" for message in later.outbound_messages)
+    later_human = next(message for message in later.outbound_messages if message["message_type"] == "human_command")
+    assert "commit_request_id" not in later_human
+
+
+def test_policy_pause_holds_last_applied_target_and_requires_post_pause_seed() -> None:
+    core, clock, rig = make_core()
+    first = (0.02,) * 14
+    core.set_policy_action(first)
+    rig.publish(core, clock)
+    applied = core.tick()
+    assert applied.servo_intent is not None
+    assert applied.servo_intent.source == "policy"
+
+    status = core.handle_client_message(policy_lifecycle_payload("policy_pause"))
+    assert status["phase"] == PHASE_POLICY_PAUSED
+    assert status["policy_pause_generation"] == 1
+    assert status["policy_pause_action_generation"] == 1
+
+    for _ in range(3):
+        clock.advance(SERVO_PERIOD)
+        rig.publish(core, clock)
+        held = core.tick()
+        assert held.servo_intent is not None
+        assert held.servo_intent.source == "hold"
+        assert held.servo_intent.action == first
+
+    # A resume without a target received after the pause is a protocol fault,
+    # never an optimistic return to POLICY.
+    status = core.handle_client_message(policy_lifecycle_payload("policy_resume"))
+    assert status["phase"] == PHASE_FAULT
+    assert "new ROS policy target" in status["fault"]
+
+    core, clock, rig = make_core()
+    core.set_policy_action(first)
+    rig.publish(core, clock)
+    core.tick()
+    core.handle_client_message(policy_lifecycle_payload("policy_pause"))
+    seed = tuple(0.03 if index not in (6, 13) else 0.1 for index in range(14))
+    core.set_policy_action(seed)
+    seeded = core.status_message()
+    assert seeded["policy_action_generation"] == 2
+    status = core.handle_client_message(policy_lifecycle_payload("policy_resume"))
+    assert status["phase"] == PHASE_POLICY
+    assert status["last_resumed_policy_pause_generation"] == 1
+    clock.advance(SERVO_PERIOD)
+    rig.publish(core, clock)
+    resumed = core.tick()
+    assert resumed.servo_intent is not None
+    assert resumed.servo_intent.source == "policy"
+    assert resumed.servo_intent.action == seed
+
+
+def test_policy_pause_generation_and_phase_mismatches_fail_closed() -> None:
+    core, clock, rig = make_core()
+    core.set_policy_action((0.0,) * 14)
+    rig.publish(core, clock)
+    core.tick()
+
+    status = core.handle_client_message(policy_lifecycle_payload("policy_pause", generation=2))
+    assert status["phase"] == PHASE_FAULT
+    assert "advance exactly once" in status["fault"]
 
 
 def test_human_gripper_feedback_is_saturated_before_alignment_and_apply() -> None:
@@ -282,6 +406,7 @@ def test_teach_requires_ctrl_mode_two_and_teach_status_one() -> None:
     core, clock, rig = make_core()
     core.set_policy_action((0.0,) * 14)
     rig.publish(core, clock)
+    core.tick()
     core.handle_client_message(request_payload("prepare"))
     run_until_phase(core, clock, rig, PHASE_WAITING_TEACH)
 
@@ -363,6 +488,7 @@ def test_feedback_must_be_fresh_and_strictly_faster_than_sixty_hz() -> None:
     core, clock, rig = make_core()
     core.set_policy_action((0.0,) * 14)
     rig.publish(core, clock)
+    core.tick()
     core.handle_client_message(request_payload("prepare"))
     clock.advance(core.config.feedback_timeout_seconds + 0.001)
     result = core.tick()

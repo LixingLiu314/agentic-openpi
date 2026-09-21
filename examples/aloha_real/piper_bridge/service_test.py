@@ -163,6 +163,12 @@ class _CoreWithHumanTick:
             standby_sides=(),
             outbound_messages=(
                 {
+                    "message_type": "commit_ack",
+                    "request_id": 7,
+                    "requested_command_seq": 42,
+                    "hardware_command_timestamp": now,
+                },
+                {
                     "message_type": "human_command",
                     "action": list(action),
                     "hardware_command_timestamp": now,
@@ -190,7 +196,11 @@ def test_human_message_is_sent_only_after_hardware_apply() -> None:
 
     service.step()
 
-    assert events == [("refresh",), ("apply", "human"), ("send", ("human_command",))]
+    assert events == [
+        ("refresh",),
+        ("apply", "human"),
+        ("send", ("commit_ack", "human_command")),
+    ]
 
 
 def test_failed_hardware_apply_never_emits_human_command() -> None:
@@ -207,7 +217,7 @@ def test_failed_hardware_apply_never_emits_human_command() -> None:
     with pytest.raises(BridgeServiceError, match="bridge cycle failed"):
         service.step()
 
-    assert not any(message["message_type"] == "human_command" for message in client.sent)
+    assert not any(message["message_type"] in ("commit_ack", "human_command") for message in client.sent)
     assert events[0:2] == [("refresh",), ("apply", "human")]
     assert events[2][0] == "fail_closed"
 

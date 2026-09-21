@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
-PROTOCOL_VERSION = "tailrl_piper_bridge_v1"
+PROTOCOL_VERSION = "tailrl_piper_bridge_v2"
 ACTION_DIM = 14
 SIDE_ORDER = ("left", "right")
 GRIPPER_INDICES = (6, 13)
@@ -32,6 +32,7 @@ GRIPPER_FEEDBACK_MAX_M = 0.12
 GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
 
 PHASE_POLICY = "policy"
+PHASE_POLICY_PAUSED = "policy_paused"
 PHASE_STANDBY = "standby"
 PHASE_WAITING_TEACH = "waiting_teach"
 PHASE_WAITING_OPERATOR_CONFIRMATION = "waiting_operator_confirmation"
@@ -277,8 +278,13 @@ class BridgeCore:
         self._puppet_feedback: Dict[str, PuppetFeedback] = {}
         self._policy_action: Optional[Tuple[float, ...]] = None
         self._policy_action_timestamp: Optional[float] = None
+        self._policy_action_generation = 0
         self._hold_action: Optional[Tuple[float, ...]] = None
         self._last_servo_action: Optional[Tuple[float, ...]] = None
+        self._policy_pause_generation = 0
+        self._policy_pause_action_generation: Optional[int] = None
+        self._last_resumed_policy_pause_generation = 0
+        self._pending_human_commit: Optional[_PendingRequest] = None
 
         self._standby_stable_since: Optional[float] = None
         self._teach_stable_since: Optional[float] = None
@@ -326,6 +332,10 @@ class BridgeCore:
                 return
             self._policy_action = converted
             self._policy_action_timestamp = now
+            self._policy_action_generation += 1
+            if self._phase == PHASE_POLICY_PAUSED:
+                # Publish a prompt status ACK for a post-pause no-motion seed.
+                self._status_dirty = True
 
     def update_master_feedback(self, side: str, feedback: MasterFeedback) -> None:
         """Store one master feedback sample; out-of-order data faults closed."""
@@ -423,7 +433,14 @@ class BridgeCore:
             if self._status_dirty or heartbeat_due:
                 messages.append(self._emit_status(current_time))
             if servo_intent is not None and servo_intent.source == "human":
-                messages.append(self._human_command_message(servo_intent))
+                human_message = self._human_command_message(servo_intent)
+                pending_commit = self._pending_human_commit
+                if pending_commit is not None:
+                    messages.append(self._human_commit_ack_message(pending_commit, servo_intent))
+                    human_message["commit_request_id"] = pending_commit.request_id
+                    human_message["commit_requested_command_seq"] = pending_commit.requested_command_seq
+                    self._pending_human_commit = None
+                messages.append(human_message)
 
             return TickResult(
                 phase=self._phase,
@@ -452,6 +469,20 @@ class BridgeCore:
             self._enter_fault("client hold: {}".format(reason.strip() or "no reason supplied"))
             return
 
+        if message_type in ("policy_pause", "policy_resume"):
+            self._validate_active_sides(payload.get("active_sides"))
+            generation = payload.get("pause_generation")
+            if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+                raise ValueError("pause_generation must be a positive integer")
+            if message_type == "policy_pause":
+                reason = payload.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("policy_pause reason must be a non-empty string")
+                self._handle_policy_pause(generation, reason.strip(), now)
+            else:
+                self._handle_policy_resume(generation, now)
+            return
+
         self._validate_active_sides(payload.get("active_sides"))
         request = self._request_from_payload(payload)
         if message_type == "prepare":
@@ -463,19 +494,64 @@ class BridgeCore:
         else:
             raise ValueError(f"unsupported message_type {message_type!r}")
 
+    def _handle_policy_pause(self, generation: int, reason: str, now: float) -> None:
+        if self._pending is not None or self._pending_human_commit is not None:
+            raise ValueError("policy_pause is invalid while a control request is pending")
+        if self._phase != PHASE_POLICY:
+            raise ValueError("policy_pause is only valid from policy")
+        if generation != self._policy_pause_generation + 1:
+            raise ValueError(
+                f"pause_generation must advance exactly once from {self._policy_pause_generation} "
+                f"to {self._policy_pause_generation + 1}"
+            )
+        if self._last_servo_action is None:
+            raise ValueError("policy_pause requires an already-issued policy command")
+        problem = self._feedback_problem(now)
+        if problem:
+            raise ValueError(problem)
+        self._policy_pause_generation = generation
+        self._policy_pause_action_generation = self._policy_action_generation
+        self._hold_action = self._last_servo_action
+        self._set_phase(PHASE_POLICY_PAUSED, f"POLICY paused at an applied command boundary: {reason}")
+
+    def _handle_policy_resume(self, generation: int, now: float) -> None:
+        if self._pending is not None or self._pending_human_commit is not None:
+            raise ValueError("policy_resume is invalid while a control request is pending")
+        if self._phase != PHASE_POLICY_PAUSED:
+            raise ValueError("policy_resume is only valid from policy_paused")
+        if generation != self._policy_pause_generation:
+            raise ValueError("policy_resume pause_generation does not match the active pause")
+        baseline = self._policy_pause_action_generation
+        if baseline is None or self._policy_action_generation <= baseline:
+            raise ValueError("policy_resume requires a new ROS policy target received after policy_pause")
+        if self._policy_action is None:
+            raise ValueError("policy_resume has no finite policy target")
+        problem = self._feedback_problem(now)
+        if problem:
+            raise ValueError(problem)
+        self._last_resumed_policy_pause_generation = generation
+        self._policy_pause_action_generation = None
+        self._hold_action = None
+        self._set_phase(PHASE_POLICY, "POLICY resumed after a fresh no-motion seed")
+
     def _handle_prepare(self, request: _PendingRequest, now: float) -> None:
         if self._pending is not None:
             raise ValueError("a control request is already pending")
         if request.target_state == PHASE_HUMAN:
             if self._phase != PHASE_POLICY:
                 raise ValueError("HUMAN prepare is only valid from policy")
-            if self._policy_action is None:
-                raise ValueError("no finite policy action is available to freeze")
             problem = self._feedback_problem(now)
             if problem:
                 raise ValueError(problem)
+            if self._last_servo_action is None:
+                raise ValueError("no previously applied policy action is available to freeze")
             self._pending = request
-            self._hold_action = self._policy_action
+            # A ROS callback may have received the next target after the last
+            # 100 Hz hardware tick.  Freeze the target that actually crossed
+            # that tick, never the merely received target, so prepare cannot
+            # jump one unaccounted POLICY command ahead of the runner's
+            # durable boundary.
+            self._hold_action = self._last_servo_action
             self._standby_stable_since = None
             self._teach_stable_since = None
             self._alignment_settled_since = None
@@ -527,6 +603,7 @@ class BridgeCore:
                 raise ValueError(problem)
             self._set_phase(PHASE_HUMAN, "HUMAN servo committed at 100 Hz")
             self._human_sequence = 0
+            self._pending_human_commit = request
         elif request.target_state == PHASE_POLICY and self._config.allow_policy_return:
             self._set_phase(PHASE_POLICY, "POLICY servo committed")
             self._hold_action = None
@@ -553,6 +630,9 @@ class BridgeCore:
         problem = self._feedback_problem(now)
         if problem:
             self._enter_fault(problem)
+            return
+
+        if self._phase == PHASE_POLICY_PAUSED:
             return
 
         if self._phase == PHASE_STANDBY:
@@ -613,6 +693,7 @@ class BridgeCore:
             source = "policy"
             fail_closed = False
         elif self._phase in (
+            PHASE_POLICY_PAUSED,
             PHASE_STANDBY,
             PHASE_WAITING_TEACH,
             PHASE_WAITING_OPERATOR_CONFIRMATION,
@@ -812,6 +893,25 @@ class BridgeCore:
             "active_sides": list(self._config.active_sides),
         }
 
+    def _human_commit_ack_message(
+        self,
+        request: _PendingRequest,
+        intent: ServoIntent,
+    ) -> Dict[str, Any]:
+        """Build the ACK that service sends only after this intent is applied."""
+
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "commit_ack",
+            "request_id": request.request_id,
+            "attempt_number": request.attempt_number,
+            "target_state": request.target_state,
+            "requested_command_seq": request.requested_command_seq,
+            "hardware_command_timestamp": intent.timestamp,
+            "human_sequence": self._human_sequence,
+            "active_sides": list(self._config.active_sides),
+        }
+
     def _build_status(self, now: float) -> Dict[str, Any]:
         message = {
             "protocol_version": PROTOCOL_VERSION,
@@ -827,7 +927,12 @@ class BridgeCore:
             "detail": self._detail,
             "status_timestamp": now,
             "servo_rate_hz": self._config.servo_rate_hz,
+            "policy_action_generation": self._policy_action_generation,
+            "policy_pause_generation": self._policy_pause_generation,
+            "last_resumed_policy_pause_generation": self._last_resumed_policy_pause_generation,
         }
+        if self._policy_pause_action_generation is not None:
+            message["policy_pause_action_generation"] = self._policy_pause_action_generation
         if self._fault:
             message["fault"] = self._fault
         if self._pending is not None:
@@ -901,6 +1006,7 @@ class BridgeCore:
         if self._phase != PHASE_FAULT:
             self._fault = reason
             self._pending = None
+            self._pending_human_commit = None
             self._set_phase(PHASE_FAULT, f"fail-closed: {reason}")
             self._pending_standby_sides = self._config.active_sides
             self._force_servo = True
@@ -908,6 +1014,7 @@ class BridgeCore:
     def _enter_closed(self, reason: str) -> None:
         self._fault = reason
         self._pending = None
+        self._pending_human_commit = None
         self._set_phase(PHASE_CLOSED, f"fail-closed: {reason}")
         self._pending_standby_sides = self._config.active_sides
         self._force_servo = True
@@ -926,6 +1033,7 @@ __all__ = [
     "PHASE_FAULT",
     "PHASE_HUMAN",
     "PHASE_POLICY",
+    "PHASE_POLICY_PAUSED",
     "PHASE_READY_FOR_COMMIT",
     "PHASE_STANDBY",
     "PHASE_WAITING_OPERATOR_CONFIRMATION",

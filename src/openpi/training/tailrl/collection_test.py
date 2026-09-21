@@ -301,6 +301,32 @@ def test_first_human_ack_requires_boundary_observation_before_becoming_effective
     assert controller.poll_confirmation() is None
 
 
+def test_human_control_is_not_effective_or_logged_before_hardware_commit_ack(tmp_path):
+    class _CommitFailsController(MockControllerAdapter):
+        def confirmation_applied(self, confirmation):
+            del confirmation
+            raise ControllerUnavailableError("first HUMAN hardware command ACK timed out")
+
+    clock = _Clock()
+    controller = _CommitFailsController(clock=clock)
+    session, _ = _session(tmp_path, controller, clock)
+    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    session.request_takeover(timestamp=clock.advance())
+    ready = controller.acknowledge_next(
+        effective_at=clock.advance(),
+        effective_command_seq=session.state_machine.next_command_id,
+    )
+
+    with pytest.raises(ControllerUnavailableError, match="hardware command ACK"):
+        session.poll_controller(boundary_observation_provider=lambda: _observation_ref(boundary=True))
+
+    assert session.snapshot().state is ControlState.TRANSITION
+    assert session.snapshot().stable_state is ControlState.POLICY
+    assert session.state_machine.autonomous_boundary is None
+    assert controller.poll_confirmation() == ready
+    assert not any(record["record_type"] == "control_effective" for record in _records(tmp_path))
+
+
 def test_takeover_boundary_is_frozen_before_hardware_request_and_reused_at_ack(tmp_path):
     clock = _Clock()
     controller = MockControllerAdapter(clock=clock)

@@ -124,7 +124,7 @@ class ControllerAdapter(Protocol):
         ...
 
     def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
-        """Commit an acknowledgement after the collection boundary is durable."""
+        """Commit hardware and return only after its command-boundary ACK."""
 
         ...
 
@@ -855,6 +855,11 @@ class TailRLCollectionSession:
             generation = self._control_generation_by_request.get(confirmation.request_id)
             if generation is None:  # pragma: no cover - internal request invariant
                 raise RuntimeError(f"controller request {confirmation.request_id} has no broker generation")
+            # The boundary artifact above is already durable, but HUMAN is not
+            # locally effective until the bridge proves that its first command
+            # reached hardware.  A failed/timeout commit therefore cannot emit
+            # a misleading control_effective event.
+            self._controller.confirmation_applied(confirmation)
             change = self._machine.confirm_state_change(
                 confirmation.request_id,
                 effective_at=confirmation.effective_at,
@@ -873,7 +878,6 @@ class TailRLCollectionSession:
                 monotonic_timestamp=confirmation.effective_at,
                 wall_timestamp=self._wall_clock(),
             )
-            self._controller.confirmation_applied(confirmation)
             self._control_generation_by_request.pop(confirmation.request_id, None)
             self._boundary_observation_by_request.pop(confirmation.request_id, None)
             return confirmation
