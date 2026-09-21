@@ -161,7 +161,14 @@ class _SignalRelay:
 
 
 class _MasterRoleLocks:
-    """Own non-blocking process locks before any master CAN is opened."""
+    """Own the bridge topology and active master roles before opening CAN.
+
+    Every bridge publishes both puppet command topics, even when only one
+    master side is active.  A single topology lock therefore has to precede
+    the per-master locks; otherwise a right-only and a left-only process could
+    each own a different master while racing as dual publishers to both
+    puppets.
+    """
 
     def __init__(self, active_sides: Sequence[str]) -> None:
         # This path is part of the immutable physical-role identity.  Do not
@@ -172,31 +179,43 @@ class _MasterRoleLocks:
             raise RuntimeError(f"Piper bridge lock directory does not exist: {lock_root}")
         self._handles: list[Any] = []
         try:
+            self._acquire(
+                os.path.join(lock_root, "openpi_tailrl_piper_bridge_topology.lock"),
+                owner="bridge puppet-command topology",
+                contents=f"pid={os.getpid()} topology=puppet_command_left_right\n",
+            )
             for side in active_sides:
                 serial = _MASTER_SERIAL_BY_SIDE[side]
                 path = os.path.join(lock_root, f"openpi_tailrl_piper_master_{serial}.lock")
-                flags = os.O_CREAT | os.O_RDWR
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                descriptor = os.open(path, flags, 0o600)
-                metadata = os.fstat(descriptor)
-                if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022:
-                    os.close(descriptor)
-                    raise RuntimeError(f"unsafe immutable master role lock file: {path}")
-                handle = os.fdopen(descriptor, "r+")
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except (BlockingIOError, OSError) as exc:
-                    handle.close()
-                    raise RuntimeError(f"master {side} ({serial}) is already owned by another TailRL bridge") from exc
-                handle.seek(0)
-                handle.truncate()
-                handle.write(f"pid={os.getpid()} side={side} serial={serial}\n")
-                handle.flush()
-                self._handles.append(handle)
+                self._acquire(
+                    path,
+                    owner=f"master {side} ({serial})",
+                    contents=f"pid={os.getpid()} side={side} serial={serial}\n",
+                )
         except Exception:
             self.close()
             raise
+
+    def _acquire(self, path: str, *, owner: str, contents: str) -> None:
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags, 0o600)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022:
+            os.close(descriptor)
+            raise RuntimeError(f"unsafe immutable Piper bridge lock file: {path}")
+        handle = os.fdopen(descriptor, "r+")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError) as exc:
+            handle.close()
+            raise RuntimeError(f"{owner} is already owned by another TailRL bridge") from exc
+        handle.seek(0)
+        handle.truncate()
+        handle.write(contents)
+        handle.flush()
+        self._handles.append(handle)
 
     def close(self) -> None:
         while self._handles:
@@ -449,6 +468,11 @@ def run_node(config: NodeConfig, dependencies: Optional[RuntimeDependencies] = N
         # fails with zero CAN opens and zero robot writes.
         role_locks = deps.master_role_lock_factory(config.hardware.active_sides)
         client = deps.accept_client(config.socket)
+        # ``accept_one`` may wait for minutes.  Re-resolve the immutable USB
+        # identities immediately before HardwareBackend opens CAN so a USB
+        # unplug/replug during that wait cannot make a stale canN name target
+        # a different arm.
+        deps.verify_master_can_mapping(config.hardware)
         # Construction is deliberately below the --execute gate.  It opens
         # ROS and only the active masters' CAN interfaces.
         hardware = deps.hardware_factory(config.hardware)

@@ -264,6 +264,15 @@ def test_master_role_lock_rejects_duplicate_process_before_hardware(monkeypatch,
     assert list(tmp_path.iterdir()) == []
 
 
+def test_master_role_lock_serializes_right_only_and_left_only_topologies():
+    right_owner = node._MasterRoleLocks(("right",))
+    try:
+        with pytest.raises(RuntimeError, match="puppet-command topology.*already owned"):
+            node._MasterRoleLocks(("left",))
+    finally:
+        right_owner.close()
+
+
 def test_role_lock_failure_opens_neither_socket_nor_hardware():
     events = []
     dependencies = _dependencies(events)
@@ -299,11 +308,12 @@ def test_execute_locks_and_accepts_before_opening_hardware():
 
     assert node.run_node(config, _dependencies(events)) == 0
 
-    assert events[:11] == [
+    assert events[:12] == [
         "signals.install",
         ("mapping.verify", {"right": "can_master_right"}),
         ("locks.acquire", ("right",)),
         ("client.accept", "127.0.0.1", 8765),
+        ("mapping.verify", {"right": "can_master_right"}),
         ("hardware.construct", ("right",)),
         ("hardware.preflight", 5.0),
         ("hardware.initialize", 3.5),
@@ -312,7 +322,37 @@ def test_execute_locks_and_accepts_before_opening_hardware():
         "signals.attach",
         "service.run",
     ]
-    assert events[11:] == ["signals.restore", "service.close", "locks.close"]
+    assert events[12:] == ["signals.restore", "service.close", "locks.close"]
+
+
+def test_mapping_is_reverified_after_accept_and_before_hardware_open():
+    events = []
+    dependencies = _dependencies(events)
+    calls = 0
+
+    def mapping_changes_while_waiting(config):
+        nonlocal calls
+        calls += 1
+        events.append(("mapping.verify", calls, dict(config.master_can_names)))
+        if calls == 2:
+            raise RuntimeError("master USB mapping changed while waiting for the GUI")
+
+    dependencies = node.RuntimeDependencies(
+        hardware_factory=dependencies.hardware_factory,
+        accept_client=dependencies.accept_client,
+        core_factory=dependencies.core_factory,
+        service_factory=dependencies.service_factory,
+        signal_relay_factory=dependencies.signal_relay_factory,
+        master_role_lock_factory=dependencies.master_role_lock_factory,
+        verify_master_can_mapping=mapping_changes_while_waiting,
+    )
+
+    with pytest.raises(RuntimeError, match="mapping changed"):
+        node.run_node(node.parse_config(["--execute"]), dependencies)
+
+    assert ("client.accept", "127.0.0.1", 8765) in events
+    assert not any(isinstance(event, tuple) and event[0] == "hardware.construct" for event in events)
+    assert events[-3:] == ["signals.restore", "client.close", "locks.close"]
 
 
 def test_puppet_preflight_failure_prevents_master_initialization() -> None:
