@@ -1,0 +1,444 @@
+"""Portable client adapter for the out-of-process TailRL Piper bridge.
+
+The physical bridge intentionally runs in the ROS Noetic / Piper SDK Python
+environment, while openpi may run under a newer Python.  This module contains
+no ROS or Piper SDK import; it speaks a small newline-delimited JSON protocol
+over localhost TCP and implements the generic collection ``ControllerAdapter``
+contract.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import contextlib
+from dataclasses import dataclass
+import json
+import math
+import socket
+import threading
+import time
+from typing import Any, Protocol
+
+from openpi.training.tailrl.collection import ControllerCommand
+from openpi.training.tailrl.collection import ControllerConfirmation
+from openpi.training.tailrl.collection import ControllerUnavailableError
+from openpi.training.tailrl.intervention import ControlState
+from openpi.training.tailrl.intervention import StateChangeRequest
+
+PIPER_BRIDGE_PROTOCOL_VERSION = "tailrl_piper_bridge_v1"
+PIPER_ACTION_DIM = 14
+PIPER_SIDES = frozenset({"left", "right"})
+
+
+class PiperBridgeProtocolError(RuntimeError):
+    """The bridge violated the versioned IPC contract."""
+
+
+@dataclass(frozen=True)
+class PiperControllerConfig:
+    """Connection and fail-closed timing for one bridge client."""
+
+    host: str = "127.0.0.1"
+    port: int = 8765
+    active_sides: tuple[str, ...] = ("right",)
+    connect_timeout_seconds: float = 5.0
+    status_timeout_seconds: float = 0.5
+    human_command_timeout_seconds: float = 0.1
+    allow_policy_return: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.host.strip():
+            raise ValueError("Piper bridge host must be non-empty")
+        if isinstance(self.port, bool) or not 1 <= self.port <= 65535:
+            raise ValueError("Piper bridge port must be in [1, 65535]")
+        if not self.active_sides or len(set(self.active_sides)) != len(self.active_sides):
+            raise ValueError("active_sides must contain one or two unique sides")
+        if not set(self.active_sides) <= PIPER_SIDES:
+            raise ValueError(f"active_sides must be a subset of {sorted(PIPER_SIDES)}")
+        for name in (
+            "connect_timeout_seconds",
+            "status_timeout_seconds",
+            "human_command_timeout_seconds",
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+
+
+@dataclass(frozen=True)
+class ReceivedBridgeMessage:
+    payload: Mapping[str, Any]
+    received_at: float
+
+
+class PiperBridgeTransport(Protocol):
+    """Injectable transport used by the adapter and its CPU-only tests."""
+
+    @property
+    def connected(self) -> bool: ...
+
+    def connect(self, *, timeout_seconds: float) -> None: ...
+
+    def send(self, payload: Mapping[str, Any]) -> None: ...
+
+    def latest_status(self) -> ReceivedBridgeMessage | None: ...
+
+    def latest_human_command(self) -> ReceivedBridgeMessage | None: ...
+
+    def close(self) -> None: ...
+
+
+class JsonSocketPiperBridgeTransport:
+    """Thread-safe newline-delimited JSON client for the local bridge."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        clock=time.monotonic,
+    ) -> None:
+        self._host = str(host)
+        self._port = int(port)
+        self._clock = clock
+        self._socket: socket.socket | None = None
+        self._reader: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._send_lock = threading.Lock()
+        self._message_lock = threading.Lock()
+        self._status: ReceivedBridgeMessage | None = None
+        self._human_command: ReceivedBridgeMessage | None = None
+        self._reader_error: BaseException | None = None
+
+    @property
+    def connected(self) -> bool:
+        reader = self._reader
+        return (
+            self._socket is not None
+            and reader is not None
+            and reader.is_alive()
+            and self._reader_error is None
+            and not self._stop.is_set()
+        )
+
+    def connect(self, *, timeout_seconds: float) -> None:
+        if self._socket is not None:
+            raise RuntimeError("Piper bridge transport is already connected")
+        sock = socket.create_connection((self._host, self._port), timeout=timeout_seconds)
+        sock.settimeout(0.25)
+        self._socket = sock
+        self._stop.clear()
+        self._reader_error = None
+        self._reader = threading.Thread(
+            target=self._read_loop,
+            daemon=True,
+            name="tailrl-piper-bridge-reader",
+        )
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        sock = self._socket
+        if sock is None:  # pragma: no cover - thread construction invariant
+            return
+        buffer = bytearray()
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = sock.recv(65536)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    raise ConnectionError("Piper bridge closed the connection")
+                buffer.extend(chunk)
+                while b"\n" in buffer:
+                    raw, _, remainder = buffer.partition(b"\n")
+                    buffer = bytearray(remainder)
+                    if not raw.strip():
+                        continue
+                    decoded = json.loads(raw)
+                    if not isinstance(decoded, dict):
+                        raise PiperBridgeProtocolError("bridge messages must be JSON objects")
+                    message = ReceivedBridgeMessage(decoded, self._clock())
+                    message_type = decoded.get("message_type")
+                    with self._message_lock:
+                        if message_type == "status":
+                            self._status = message
+                        elif message_type == "human_command":
+                            self._human_command = message
+                        else:
+                            raise PiperBridgeProtocolError(f"unknown bridge message_type {message_type!r}")
+        except Exception as exc:
+            if not self._stop.is_set():
+                self._reader_error = exc
+
+    def send(self, payload: Mapping[str, Any]) -> None:
+        if self._reader_error is not None:
+            raise ConnectionError("Piper bridge reader failed") from self._reader_error
+        sock = self._socket
+        if sock is None or not self.connected:
+            raise ConnectionError("Piper bridge is not connected")
+        encoded = json.dumps(dict(payload), allow_nan=False, separators=(",", ":")).encode() + b"\n"
+        with self._send_lock:
+            sock.sendall(encoded)
+
+    def latest_status(self) -> ReceivedBridgeMessage | None:
+        with self._message_lock:
+            return self._status
+
+    def latest_human_command(self) -> ReceivedBridgeMessage | None:
+        with self._message_lock:
+            return self._human_command
+
+    def close(self) -> None:
+        self._stop.set()
+        sock = self._socket
+        self._socket = None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+        reader = self._reader
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=1.0)
+        self._reader = None
+
+
+class PiperBridgeControllerAdapter:
+    """Two-phase collection adapter backed by the physical Piper bridge."""
+
+    def __init__(
+        self,
+        config: PiperControllerConfig,
+        *,
+        transport: PiperBridgeTransport | None = None,
+        clock=time.monotonic,
+        sleep=time.sleep,
+    ) -> None:
+        self._config = config
+        self._clock = clock
+        self._sleep = sleep
+        self._transport = transport or JsonSocketPiperBridgeTransport(
+            config.host,
+            config.port,
+            clock=clock,
+        )
+        self._lock = threading.RLock()
+        self._pending_request: StateChangeRequest | None = None
+        self._ready_confirmation: ControllerConfirmation | None = None
+        self._connected = False
+
+    @property
+    def executes_human_commands(self) -> bool:
+        """The bridge, not the 30 Hz GUI loop, owns HUMAN command transport."""
+
+        return True
+
+    def connect(self) -> None:
+        self._transport.connect(timeout_seconds=self._config.connect_timeout_seconds)
+        deadline = self._clock() + self._config.connect_timeout_seconds
+        while self._clock() < deadline:
+            if self.available:
+                self._connected = True
+                return
+            self._sleep(0.01)
+        self._transport.close()
+        raise ControllerUnavailableError(
+            f"Piper bridge at {self._config.host}:{self._config.port} did not publish a valid heartbeat"
+        )
+
+    def _validated_status(self, *, require_fresh: bool) -> ReceivedBridgeMessage | None:
+        message = self._transport.latest_status()
+        if message is None:
+            return None
+        payload = message.payload
+        if payload.get("protocol_version") != PIPER_BRIDGE_PROTOCOL_VERSION:
+            raise PiperBridgeProtocolError(
+                f"bridge protocol {payload.get('protocol_version')!r} does not match {PIPER_BRIDGE_PROTOCOL_VERSION!r}"
+            )
+        sides = payload.get("active_sides")
+        if not isinstance(sides, list) or set(sides) != set(self._config.active_sides):
+            raise PiperBridgeProtocolError(
+                f"bridge active_sides {sides!r} do not match configured {list(self._config.active_sides)!r}"
+            )
+        if require_fresh and self._clock() - message.received_at > self._config.status_timeout_seconds:
+            raise ControllerUnavailableError("Piper bridge heartbeat is stale")
+        if payload.get("phase") == "fault":
+            raise ControllerUnavailableError(f"Piper bridge fault: {payload.get('fault', 'unknown fault')}")
+        return message
+
+    @property
+    def available(self) -> bool:
+        if not self._transport.connected:
+            return False
+        try:
+            return self._validated_status(require_fresh=True) is not None
+        except (ControllerUnavailableError, PiperBridgeProtocolError):
+            return False
+
+    @property
+    def status(self) -> str:
+        try:
+            message = self._validated_status(require_fresh=False)
+        except (ControllerUnavailableError, PiperBridgeProtocolError) as exc:
+            return str(exc)
+        if message is None:
+            return f"Piper bridge {self._config.host}:{self._config.port}: no heartbeat"
+        payload = message.payload
+        phase = payload.get("phase", "unknown")
+        detail = payload.get("detail")
+        return f"Piper bridge phase={phase}" + (f" ({detail})" if detail else "")
+
+    @property
+    def waiting_for_operator_confirmation(self) -> bool:
+        try:
+            message = self._validated_status(require_fresh=True)
+        except (ControllerUnavailableError, PiperBridgeProtocolError):
+            return False
+        if message is None or self._pending_request is None:
+            return False
+        return (
+            self._pending_request.target_state is ControlState.HUMAN
+            and message.payload.get("request_id") == self._pending_request.request_id
+            and message.payload.get("phase") == "waiting_operator_confirmation"
+        )
+
+    def request_state_change(self, request: StateChangeRequest) -> None:
+        with self._lock:
+            if not self.available:
+                raise ControllerUnavailableError(self.status)
+            if self._pending_request is not None:
+                raise RuntimeError("a Piper bridge control request is already pending")
+            if request.target_state not in (ControlState.HUMAN, ControlState.POLICY):
+                raise ValueError("Piper bridge only supports POLICY/HUMAN state changes")
+            if request.target_state is ControlState.POLICY and not self._config.allow_policy_return:
+                raise ControllerUnavailableError(
+                    "HUMAN -> POLICY is disabled until the physical return sequence is validated"
+                )
+            self._transport.send(self._request_payload("prepare", request))
+            self._pending_request = request
+            self._ready_confirmation = None
+
+    def confirm_master_is_light(self) -> None:
+        """Operator's explicit equivalent of the validated test program's F key."""
+
+        with self._lock:
+            request = self._pending_request
+            if request is None or request.target_state is not ControlState.HUMAN:
+                raise RuntimeError("no HUMAN takeover is waiting for operator confirmation")
+            if not self.waiting_for_operator_confirmation:
+                raise RuntimeError("master teach feedback is not ready for operator confirmation")
+            self._transport.send(self._request_payload("operator_confirm", request))
+
+    def poll_confirmation(self) -> ControllerConfirmation | None:
+        with self._lock:
+            if self._ready_confirmation is not None:
+                return self._ready_confirmation
+            request = self._pending_request
+            if request is None:
+                return None
+            message = self._validated_status(require_fresh=True)
+            if message is None:
+                return None
+            payload = message.payload
+            if payload.get("request_id") != request.request_id:
+                return None
+            if payload.get("target_state") != request.target_state.value:
+                raise PiperBridgeProtocolError("bridge ready target differs from the pending request")
+            if payload.get("phase") != "ready_for_commit":
+                return None
+            self._ready_confirmation = ControllerConfirmation(
+                request_id=request.request_id,
+                target_state=request.target_state,
+                effective_at=max(request.requested_at, message.received_at),
+                # EvalRunner freezes all commands as soon as the request is
+                # accepted, so the request sequence is also the commit boundary.
+                effective_command_seq=request.requested_command_seq,
+            )
+            return self._ready_confirmation
+
+    def confirmation_applied(self, confirmation: ControllerConfirmation) -> None:
+        with self._lock:
+            if confirmation != self._ready_confirmation or self._pending_request is None:
+                raise ValueError("Piper bridge confirmation is not the pending ready confirmation")
+            request = self._pending_request
+            self._transport.send(self._request_payload("commit", request))
+            self._pending_request = None
+            self._ready_confirmation = None
+
+    def read_human_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
+        del observation
+        status = self._validated_status(require_fresh=True)
+        if status is None or status.payload.get("phase") != "human":
+            phase = None if status is None else status.payload.get("phase")
+            raise ControllerUnavailableError(f"Piper bridge is not in the committed HUMAN phase (phase={phase!r})")
+        message = self._transport.latest_human_command()
+        if message is None:
+            raise ControllerUnavailableError("Piper bridge has not published a HUMAN command")
+        age = self._clock() - message.received_at
+        if age > self._config.human_command_timeout_seconds:
+            raise ControllerUnavailableError(f"Piper HUMAN command is stale ({age:.3f}s)")
+        payload = message.payload
+        if payload.get("protocol_version") != PIPER_BRIDGE_PROTOCOL_VERSION:
+            raise PiperBridgeProtocolError("HUMAN command protocol version mismatch")
+        values = payload.get("action")
+        if not isinstance(values, Sequence) or isinstance(values, str | bytes):
+            raise PiperBridgeProtocolError("Piper HUMAN action must be a sequence")
+        action = tuple(float(value) for value in values)
+        if len(action) != PIPER_ACTION_DIM or not all(math.isfinite(value) for value in action):
+            raise PiperBridgeProtocolError("Piper HUMAN action must contain 14 finite values")
+        command_timestamp = payload.get("hardware_command_timestamp")
+        if not isinstance(command_timestamp, int | float) or not math.isfinite(command_timestamp):
+            raise PiperBridgeProtocolError("Piper HUMAN command timestamp must be finite")
+        conversion = {
+            "name": "piper_absolute_joint_and_gripper",
+            "layout": "left_joints_6_gripper_m_right_joints_6_gripper_m",
+            "joint_units": "rad",
+            "gripper_units": "m",
+            "bridge_sequence": payload.get("sequence"),
+            "servo_rate_hz": payload.get("servo_rate_hz"),
+            "master_feedback_timestamps": payload.get("master_feedback_timestamps"),
+            "active_sides": list(self._config.active_sides),
+        }
+        return ControllerCommand(
+            action=action,
+            command_timestamp=float(command_timestamp),
+            conversion=conversion,
+        )
+
+    def _request_payload(self, message_type: str, request: StateChangeRequest) -> dict[str, Any]:
+        return {
+            "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+            "message_type": message_type,
+            "request_id": request.request_id,
+            "attempt_number": request.attempt_number,
+            "target_state": request.target_state.value,
+            "requested_command_seq": request.requested_command_seq,
+            "active_sides": list(self._config.active_sides),
+        }
+
+    def close(self) -> None:
+        if self._transport.connected:
+            with contextlib.suppress(Exception):
+                self._transport.send(
+                    {
+                        "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+                        "message_type": "client_close",
+                    }
+                )
+        self._transport.close()
+        with self._lock:
+            self._connected = False
+            self._pending_request = None
+            self._ready_confirmation = None
+
+
+__all__ = [
+    "PIPER_ACTION_DIM",
+    "PIPER_BRIDGE_PROTOCOL_VERSION",
+    "JsonSocketPiperBridgeTransport",
+    "PiperBridgeControllerAdapter",
+    "PiperBridgeProtocolError",
+    "PiperBridgeTransport",
+    "PiperControllerConfig",
+    "ReceivedBridgeMessage",
+]
