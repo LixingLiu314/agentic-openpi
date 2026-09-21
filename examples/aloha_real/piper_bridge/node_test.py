@@ -394,3 +394,31 @@ def test_execute_launcher_rejects_manual_master_can_arguments(tmp_path, argument
 
     assert result.returncode == 2
     assert "immutable USB serial mapping is authoritative" in result.stderr
+
+
+def test_execute_launcher_rejects_external_can_owner_before_resolving(tmp_path):
+    launcher = Path(__file__).parents[3] / "scripts" / "start_tailrl_piper_bridge.sh"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ps = fake_bin / "ps"
+    fake_ps.write_text("#!/usr/bin/env bash\nprintf '%s\\n' '4242 python piper_tailrl_right_pair_takeover_test.py'\n")
+    fake_ps.chmod(0o755)
+    fake_python = tmp_path / "must-not-run"
+    fake_python.write_text("#!/usr/bin/env bash\nexit 99\n")
+    fake_python.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(launcher), "--execute"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "PIPER_BRIDGE_PYTHON": str(fake_python),
+        },
+    )
+
+    assert result.returncode == 4
+    assert "interactive takeover test owns master and puppet CAN" in result.stderr

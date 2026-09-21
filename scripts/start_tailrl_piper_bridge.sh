@@ -17,6 +17,42 @@ repo_root="$(cd -- "${script_dir}/.." && pwd)"
 bridge_python="${PIPER_BRIDGE_PYTHON:-python3}"
 resolver="${repo_root}/scripts/resolve_tailrl_piper_can.py"
 
+check_conflicting_processes() {
+    local pid args reason
+    local -a conflicts=()
+    while read -r pid args; do
+        [[ -n "${pid}" ]] || continue
+        [[ "${pid}" == "$$" ]] && continue
+        reason=""
+        case "${args}" in
+            *piper_tailrl_right_pair_takeover_test.py*)
+                reason="interactive takeover test owns master and puppet CAN"
+                ;;
+            *start_tailrl_four_arm_readonly.launch* | *piper_tailrl_readonly_node.py*)
+                reason="four-arm readonly stack owns the same CAN adapters"
+                ;;
+            *piper_start_master_node.py* | *piper_read_master_node.py*)
+                reason="legacy master ROS node owns master CAN"
+                ;;
+            *start_ms_piper.launch* | *piper_start_ms_node.py*)
+                reason="MIT puppet stack conflicts with the TailRL topology"
+                ;;
+            *start_slave_aloha.launch*)
+                reason="legacy puppet stack conflicts with the TailRL topology"
+                ;;
+        esac
+        if [[ -n "${reason}" ]]; then
+            conflicts+=("pid=${pid} ${reason}: ${args}")
+        fi
+    done < <(ps -eo pid=,args=)
+
+    if ((${#conflicts[@]})); then
+        echo "Refusing to open Piper CAN while an incompatible process is running:" >&2
+        printf '  %s\n' "${conflicts[@]}" >&2
+        return 1
+    fi
+}
+
 # Kernel CAN names may change after a USB reconnect.  Resolve the immutable
 # adapter serials only for an explicitly executing launch; the default
 # validation-only command remains usable on a machine with no robot attached.
@@ -41,6 +77,11 @@ if ${execute_requested}; then
         echo "Missing immutable CAN resolver: ${resolver}" >&2
         exit 2
     }
+    command -v ps >/dev/null 2>&1 || {
+        echo "Required process-inspection command is missing: ps" >&2
+        exit 2
+    }
+    check_conflicting_processes || exit 4
     mapping="$("${bridge_python}" "${resolver}" --format tsv)" || exit $?
     resolved_master_left="$(awk -F '\t' '$1 == "master_left" {print $2}' <<<"${mapping}")"
     resolved_master_right="$(awk -F '\t' '$1 == "master_right" {print $2}' <<<"${mapping}")"
