@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 from dataclasses import dataclass
+import fcntl
 import json
 import math
 import os
 import signal
 import sys
+import tempfile
 from types import FrameType
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
@@ -41,6 +43,11 @@ ORDINARY_SLAVE_TOPOLOGY = (
     "piper_start_slave_node.py MoveJ position/velocity (0x00) subscriber. "
     "Do not run start_ms_piper.launch / MIT mode (0xAD)."
 )
+
+_MASTER_SERIAL_BY_SIDE = {
+    "left": "0038002A5631511920313857",
+    "right": "0022002F5443571620393433",
+}
 
 
 @dataclass(frozen=True)
@@ -143,6 +150,46 @@ class _SignalRelay:
         self._service.request_stop()
 
 
+class _MasterRoleLocks:
+    """Own non-blocking process locks before any master CAN is opened."""
+
+    def __init__(self, active_sides: Sequence[str]) -> None:
+        lock_root = os.environ.get("PIPER_BRIDGE_LOCK_DIR", tempfile.gettempdir())
+        if not os.path.isdir(lock_root):
+            raise RuntimeError(f"Piper bridge lock directory does not exist: {lock_root}")
+        self._handles: list[Any] = []
+        try:
+            for side in active_sides:
+                serial = _MASTER_SERIAL_BY_SIDE[side]
+                path = os.path.join(lock_root, f"openpi_tailrl_piper_master_{serial}.lock")
+                flags = os.O_CREAT | os.O_RDWR
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                descriptor = os.open(path, flags, 0o600)
+                handle = os.fdopen(descriptor, "r+")
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except (BlockingIOError, OSError) as exc:
+                    handle.close()
+                    raise RuntimeError(f"master {side} ({serial}) is already owned by another TailRL bridge") from exc
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"pid={os.getpid()} side={side} serial={serial}\n")
+                handle.flush()
+                self._handles.append(handle)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        while self._handles:
+            handle = self._handles.pop()
+            with contextlib.suppress(Exception):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(Exception):
+                handle.close()
+
+
 @dataclass(frozen=True)
 class RuntimeDependencies:
     """Injectable production constructors used by CPU-only node tests."""
@@ -152,6 +199,7 @@ class RuntimeDependencies:
     core_factory: Callable[[BridgeConfig], BridgeCore] = BridgeCore
     service_factory: Callable[..., BridgeService] = BridgeService
     signal_relay_factory: Callable[[], _SignalRelay] = _SignalRelay
+    master_role_lock_factory: Callable[[Sequence[str]], Any] = _MasterRoleLocks
 
 
 def _env(name: str, fallback: str) -> str:
@@ -353,15 +401,20 @@ def run_node(config: NodeConfig, dependencies: Optional[RuntimeDependencies] = N
     hardware: Optional[HardwareBackendProtocol] = None
     client: Optional[ClientTransport] = None
     service: Optional[BridgeService] = None
+    role_locks: Optional[Any] = None
     try:
         relay.install()
+        # Lock immutable master roles and bind/accept the singleton socket
+        # before constructing HardwareBackend. A duplicate process therefore
+        # fails with zero CAN opens and zero robot writes.
+        role_locks = deps.master_role_lock_factory(config.hardware.active_sides)
+        client = deps.accept_client(config.socket)
         # Construction is deliberately below the --execute gate.  It opens
         # ROS and only the active masters' CAN interfaces.
         hardware = deps.hardware_factory(config.hardware)
         # Explicit initialization latches each master's current six joints,
         # enters normal MoveJ policy mode, and never commands its gripper.
         hardware.initialize_policy_masters(config.master_init_timeout_seconds)
-        client = deps.accept_client(config.socket)
         core = deps.core_factory(config.bridge)
         service = deps.service_factory(core, hardware, client, config=config.service)
         relay.attach(service)
@@ -392,6 +445,8 @@ def run_node(config: NodeConfig, dependencies: Optional[RuntimeDependencies] = N
                     hardware.fail_closed("standalone Piper bridge stopped before service startup")
                 finally:
                     hardware.close()
+        if role_locks is not None:
+            role_locks.close()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

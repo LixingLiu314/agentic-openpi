@@ -78,6 +78,15 @@ class _Service:
         self.events.append("service.close")
 
 
+class _RoleLocks:
+    def __init__(self, events, sides):
+        self.events = events
+        self.events.append(("locks.acquire", tuple(sides)))
+
+    def close(self):
+        self.events.append("locks.close")
+
+
 def _dependencies(events, *, init_error=None, run_error=None, run_hook=None, relay=None, client_close_error=None):
     hardware = _Hardware(events, init_error=init_error)
     client = _Client(events, close_error=client_close_error)
@@ -107,6 +116,7 @@ def _dependencies(events, *, init_error=None, run_error=None, run_hook=None, rel
         core_factory=core_factory,
         service_factory=service_factory,
         signal_relay_factory=lambda: relay,
+        master_role_lock_factory=lambda sides: _RoleLocks(events, sides),
     )
 
 
@@ -167,22 +177,61 @@ def test_validation_mode_never_constructs_hardware_or_accepts_client():
     assert events == []
 
 
-def test_execute_orders_initialization_before_accept_and_service():
+def test_master_role_lock_rejects_duplicate_process_before_hardware(monkeypatch, tmp_path):
+    monkeypatch.setenv("PIPER_BRIDGE_LOCK_DIR", str(tmp_path))
+    first = node._MasterRoleLocks(("right",))
+    try:
+        with pytest.raises(RuntimeError, match="already owned"):
+            node._MasterRoleLocks(("right",))
+    finally:
+        first.close()
+
+    # Releasing the first process lock permits a later clean restart.
+    restarted = node._MasterRoleLocks(("right",))
+    restarted.close()
+
+
+def test_role_lock_failure_opens_neither_socket_nor_hardware():
+    events = []
+    dependencies = _dependencies(events)
+
+    def lock_failure(sides):
+        events.append(("locks.acquire", tuple(sides)))
+        raise RuntimeError("role is already owned")
+
+    dependencies = node.RuntimeDependencies(
+        hardware_factory=dependencies.hardware_factory,
+        accept_client=dependencies.accept_client,
+        core_factory=dependencies.core_factory,
+        service_factory=dependencies.service_factory,
+        signal_relay_factory=dependencies.signal_relay_factory,
+        master_role_lock_factory=lock_failure,
+    )
+
+    with pytest.raises(RuntimeError, match="already owned"):
+        node.run_node(node.parse_config(["--execute"]), dependencies)
+
+    assert events == ["signals.install", ("locks.acquire", ("right",)), "signals.restore"]
+
+
+def test_execute_locks_and_accepts_before_opening_hardware():
     events = []
     config = node.parse_config(["--execute", "--master-init-timeout-seconds", "3.5"])
 
     assert node.run_node(config, _dependencies(events)) == 0
 
-    assert events[:7] == [
+    assert events[:9] == [
         "signals.install",
+        ("locks.acquire", ("right",)),
+        ("client.accept", "127.0.0.1", 8765),
         ("hardware.construct", ("right",)),
         ("hardware.initialize", 3.5),
-        ("client.accept", "127.0.0.1", 8765),
         ("core.construct", ("right",)),
         ("service.construct", 5.0),
         "signals.attach",
+        "service.run",
     ]
-    assert events[7:] == ["service.run", "signals.restore", "service.close"]
+    assert events[9:] == ["signals.restore", "service.close", "locks.close"]
 
 
 def test_initialization_failure_is_failed_closed_and_closed():
@@ -192,9 +241,10 @@ def test_initialization_failure_is_failed_closed_and_closed():
     with pytest.raises(RuntimeError, match="initialization failed"):
         node.run_node(config, _dependencies(events, init_error=RuntimeError("initialization failed")))
 
-    assert not any(event[0] == "client.accept" for event in events if isinstance(event, tuple))
+    assert ("client.accept", "127.0.0.1", 8765) in events
+    assert "client.close" in events
     assert any(isinstance(event, tuple) and event[0] == "hardware.fail_closed" for event in events)
-    assert events[-1] == "hardware.close"
+    assert events[-2:] == ["hardware.close", "locks.close"]
 
 
 def test_service_exception_is_failed_closed_and_service_closed():
@@ -205,7 +255,7 @@ def test_service_exception_is_failed_closed_and_service_closed():
         node.run_node(config, _dependencies(events, run_error=RuntimeError("cycle failed")))
 
     assert any(isinstance(event, tuple) and event[0] == "hardware.fail_closed" for event in events)
-    assert events[-2:] == ["signals.restore", "service.close"]
+    assert events[-3:] == ["signals.restore", "service.close", "locks.close"]
 
 
 def test_client_close_failure_cannot_skip_hardware_close_before_service():
@@ -222,13 +272,14 @@ def test_client_close_failure_cannot_skip_hardware_close_before_service():
         core_factory=fail_during_core,
         service_factory=dependencies.service_factory,
         signal_relay_factory=dependencies.signal_relay_factory,
+        master_role_lock_factory=dependencies.master_role_lock_factory,
     )
 
     with pytest.raises(RuntimeError, match="core failed"):
         node.run_node(config, dependencies)
 
     assert "client.close" in events
-    assert events[-1] == "hardware.close"
+    assert events[-2:] == ["hardware.close", "locks.close"]
 
 
 def test_signal_relay_requests_service_stop_after_attachment():
@@ -265,7 +316,7 @@ def test_running_signal_returns_signal_exit_code_and_closes():
 
     assert result == 128 + signal.SIGTERM
     assert "service.request_stop" in events
-    assert events[-2:] == ["signals.restore", "service.close"]
+    assert events[-3:] == ["signals.restore", "service.close", "locks.close"]
 
 
 def test_launcher_is_checkout_relative_and_has_no_robot_home_path():
