@@ -28,6 +28,12 @@ from openpi.training.tailrl.intervention import StateChangeRequest
 PIPER_BRIDGE_PROTOCOL_VERSION = "tailrl_piper_bridge_v1"
 PIPER_ACTION_DIM = 14
 PIPER_SIDES = frozenset({"left", "right"})
+PIPER_TOPIC_KEYS = (
+    "policy_target_left",
+    "policy_target_right",
+    "puppet_command_left",
+    "puppet_command_right",
+)
 
 
 class PiperBridgeProtocolError(RuntimeError):
@@ -45,6 +51,10 @@ class PiperControllerConfig:
     status_timeout_seconds: float = 0.5
     human_command_timeout_seconds: float = 0.1
     allow_policy_return: bool = False
+    policy_target_left_topic: str = "/tailrl/policy_target_left"
+    policy_target_right_topic: str = "/tailrl/policy_target_right"
+    puppet_command_left_topic: str = "/master/joint_left"
+    puppet_command_right_topic: str = "/master/joint_right"
 
     def __post_init__(self) -> None:
         if not self.host.strip():
@@ -63,6 +73,20 @@ class PiperControllerConfig:
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
+        topics = self.topic_contract
+        if any(not value.strip() or not value.startswith("/") for value in topics.values()):
+            raise ValueError("Piper bridge topics must be non-empty absolute ROS topic names")
+        if len(set(topics.values())) != len(topics):
+            raise ValueError("Piper bridge policy inputs and puppet outputs must be four distinct topics")
+
+    @property
+    def topic_contract(self) -> dict[str, str]:
+        return {
+            "policy_target_left": self.policy_target_left_topic,
+            "policy_target_right": self.policy_target_right_topic,
+            "puppet_command_left": self.puppet_command_left_topic,
+            "puppet_command_right": self.puppet_command_right_topic,
+        }
 
 
 @dataclass(frozen=True)
@@ -225,6 +249,7 @@ class PiperBridgeControllerAdapter:
         self._lock = threading.RLock()
         self._pending_request: StateChangeRequest | None = None
         self._ready_confirmation: ControllerConfirmation | None = None
+        self._operator_confirm_sent_for_request: int | None = None
         self._connected = False
 
     @property
@@ -233,13 +258,19 @@ class PiperBridgeControllerAdapter:
 
         return True
 
+    @property
+    def supports_policy_return(self) -> bool:
+        return self._config.allow_policy_return
+
     def connect(self) -> None:
         self._transport.connect(timeout_seconds=self._config.connect_timeout_seconds)
         deadline = self._clock() + self._config.connect_timeout_seconds
         while self._clock() < deadline:
             if self.available:
-                self._connected = True
-                return
+                status = self._validated_status(require_fresh=True)
+                if status is not None and status.payload.get("phase") == "policy":
+                    self._connected = True
+                    return
             self._sleep(0.01)
         self._transport.close()
         raise ControllerUnavailableError(
@@ -259,6 +290,11 @@ class PiperBridgeControllerAdapter:
         if not isinstance(sides, list) or set(sides) != set(self._config.active_sides):
             raise PiperBridgeProtocolError(
                 f"bridge active_sides {sides!r} do not match configured {list(self._config.active_sides)!r}"
+            )
+        topics = payload.get("topics")
+        if not isinstance(topics, Mapping) or dict(topics) != self._config.topic_contract:
+            raise PiperBridgeProtocolError(
+                f"bridge topics {topics!r} do not match configured {self._config.topic_contract!r}"
             )
         if require_fresh and self._clock() - message.received_at > self._config.status_timeout_seconds:
             raise ControllerUnavailableError("Piper bridge heartbeat is stale")
@@ -317,6 +353,7 @@ class PiperBridgeControllerAdapter:
             self._transport.send(self._request_payload("prepare", request))
             self._pending_request = request
             self._ready_confirmation = None
+            self._operator_confirm_sent_for_request = None
 
     def confirm_master_is_light(self) -> None:
         """Operator's explicit equivalent of the validated test program's F key."""
@@ -327,7 +364,10 @@ class PiperBridgeControllerAdapter:
                 raise RuntimeError("no HUMAN takeover is waiting for operator confirmation")
             if not self.waiting_for_operator_confirmation:
                 raise RuntimeError("master teach feedback is not ready for operator confirmation")
+            if self._operator_confirm_sent_for_request == request.request_id:
+                raise RuntimeError("operator confirmation was already sent for this request")
             self._transport.send(self._request_payload("operator_confirm", request))
+            self._operator_confirm_sent_for_request = request.request_id
 
     def poll_confirmation(self) -> ControllerConfirmation | None:
         with self._lock:
@@ -364,6 +404,7 @@ class PiperBridgeControllerAdapter:
             self._transport.send(self._request_payload("commit", request))
             self._pending_request = None
             self._ready_confirmation = None
+            self._operator_confirm_sent_for_request = None
 
     def read_human_command(self, observation: Mapping[str, Any]) -> ControllerCommand:
         del observation
@@ -430,11 +471,13 @@ class PiperBridgeControllerAdapter:
             self._connected = False
             self._pending_request = None
             self._ready_confirmation = None
+            self._operator_confirm_sent_for_request = None
 
 
 __all__ = [
     "PIPER_ACTION_DIM",
     "PIPER_BRIDGE_PROTOCOL_VERSION",
+    "PIPER_TOPIC_KEYS",
     "JsonSocketPiperBridgeTransport",
     "PiperBridgeControllerAdapter",
     "PiperBridgeProtocolError",

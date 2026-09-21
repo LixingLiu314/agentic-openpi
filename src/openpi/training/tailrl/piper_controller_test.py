@@ -33,6 +33,7 @@ class _Transport:
         self.sent: list[dict] = []
         self.status = None
         self.command = None
+        self.topics = PiperControllerConfig().topic_contract
 
     @property
     def connected(self) -> bool:
@@ -61,6 +62,7 @@ class _Transport:
                 "message_type": "status",
                 "active_sides": ["right"],
                 "phase": phase,
+                "topics": dict(self.topics),
                 **extra,
             },
             self.clock(),
@@ -99,6 +101,7 @@ def _request(target: ControlState, *, request_id: int = 1) -> StateChangeRequest
 def _adapter(clock: _Clock, transport: _Transport, **overrides) -> PiperBridgeControllerAdapter:
     config = PiperControllerConfig(**overrides)
     transport.is_connected = True
+    transport.topics = config.topic_contract
     transport.set_status("policy")
     return PiperBridgeControllerAdapter(
         config,
@@ -126,6 +129,8 @@ def test_takeover_requires_teach_and_explicit_operator_confirmation():
     assert adapter.waiting_for_operator_confirmation
     adapter.confirm_master_is_light()
     assert transport.sent[-1]["message_type"] == "operator_confirm"
+    with pytest.raises(RuntimeError, match="already sent"):
+        adapter.confirm_master_is_light()
 
     transport.set_status(
         "ready_for_commit",
@@ -210,6 +215,24 @@ def test_bridge_side_contract_must_match_configuration():
     assert not adapter.available
     with pytest.raises(ControllerUnavailableError, match="active_sides"):
         adapter.request_state_change(_request(ControlState.HUMAN))
+
+
+def test_bridge_topic_contract_must_match_configuration():
+    clock = _Clock()
+    transport = _Transport(clock)
+    adapter = _adapter(clock, transport)
+    bad_topics = PiperControllerConfig().topic_contract
+    bad_topics["puppet_command_right"] = "/tailrl/policy_target_right"
+    transport.set_status("policy", topics=bad_topics)
+
+    assert not adapter.available
+    with pytest.raises(ControllerUnavailableError, match="topics"):
+        adapter.request_state_change(_request(ControlState.HUMAN))
+
+
+def test_config_rejects_topic_alias_that_would_create_a_control_loop():
+    with pytest.raises(ValueError, match="four distinct topics"):
+        PiperControllerConfig(puppet_command_right_topic="/tailrl/policy_target_right")
 
 
 def test_human_command_is_rejected_before_hardware_commit():
