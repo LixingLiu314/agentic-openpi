@@ -118,6 +118,7 @@ class HardwareConfig:
     puppet_slave_node_prefix_right: str = "tailrl_puppet_right"
     policy_publisher_node_prefix: str = "piper_real_env"
     speed_percent: int = 100
+    master_gripper_effort: int = 1000
     servo_rate_hz: float = SERVO_RATE_HZ
     minimum_feedback_hz: float = 60.0
     minimum_diagnostic_hz: float = 0.0
@@ -192,6 +193,10 @@ class HardwareConfig:
             raise ValueError("speed_percent must be an integer")
         if not 1 <= self.speed_percent <= 100:
             raise ValueError("speed_percent must be in [1, 100]")
+        if isinstance(self.master_gripper_effort, bool) or not isinstance(self.master_gripper_effort, int):
+            raise ValueError("master_gripper_effort must be an integer")
+        if not 0 <= self.master_gripper_effort <= 5000:
+            raise ValueError("master_gripper_effort must be in [0, 5000]")
         if not math.isclose(float(self.servo_rate_hz), SERVO_RATE_HZ, rel_tol=0.0, abs_tol=1e-9):
             raise ValueError("the Piper hardware contract requires exactly 100 Hz")
         if not math.isfinite(float(self.minimum_feedback_hz)) or self.minimum_feedback_hz < 60.0:
@@ -423,11 +428,13 @@ class PiperMasterArm:
         speed_percent: int,
         sdk_factory: Optional[Callable[..., Any]] = None,
         clock: Callable[[], float] = time.monotonic,
+        gripper_effort: int = 1000,
     ) -> None:
         _validate_side(side)
         self.side = side
         self.can_name = can_name
         self._speed_percent = speed_percent
+        self._gripper_effort = gripper_effort
         self._clock = clock
         self._lock = threading.RLock()
         self._last_source_timestamp: Dict[str, float] = {}
@@ -521,17 +528,22 @@ class PiperMasterArm:
             )
             return MasterSample(feedback=feedback, diagnostics=diagnostics)
 
-    def command_policy_joints(self, joints_rad: Sequence[float]) -> None:
-        """Send MoveJ position mode and six joints; never command the gripper."""
+    def command_policy_action(self, joints_rad: Sequence[float], gripper_m: float) -> None:
+        """Send one POLICY/RESET target to all six joints and the gripper."""
 
         raw_joints = radians_to_millidegrees(joints_rad)
+        raw_gripper = metres_to_micrometres(gripper_m)
         with self._lock:
             self._ensure_open()
             if self._standby:
-                raise HardwareIOError(f"{self.side} master is in standby; JointCtrl is blocked")
+                raise HardwareIOError(f"{self.side} master is in standby; policy commands are blocked")
             if not self._policy_control_initialized:
                 raise HardwareIOError(f"{self.side} master policy control was not explicitly initialized")
             self._send_policy_joints(raw_joints)
+            try:
+                self._sdk.GripperCtrl(raw_gripper, self._gripper_effort, 0x01, 0x00)
+            except Exception as exc:
+                raise HardwareIOError(f"{self.side} master gripper policy command failed: {exc}") from exc
 
     def _send_policy_joints(self, raw_joints: Sequence[int]) -> None:
         try:
@@ -1622,6 +1634,7 @@ class HardwareBackend:
                     speed_percent=config.speed_percent,
                     sdk_factory=sdk_factory,
                     clock=clock,
+                    gripper_effort=config.master_gripper_effort,
                 )
         except Exception:
             for master in self._masters.values():
@@ -1955,11 +1968,15 @@ class HardwareBackend:
                 puppet_command_sequence = self._ros.publish_action(action)
 
                 # In HUMAN/alignment/hold the masters are feedback devices.
-                # Only POLICY sends their six arm joints, and never GripperCtrl.
+                # POLICY/RESET drive the active master arm and gripper from the
+                # same left-first 7-D target used by its physical puppet.
                 if intent.source in ("policy", "reset"):
                     for side in self.config.active_sides:
                         offset = 0 if side == "left" else 7
-                        self._masters[side].command_policy_joints(action[offset : offset + 6])
+                        self._masters[side].command_policy_action(
+                            action[offset : offset + 6],
+                            action[offset + 6],
+                        )
 
                 acknowledgements = self._ros.wait_for_command_acks(puppet_command_sequence)
                 self._last_apply_metadata = {

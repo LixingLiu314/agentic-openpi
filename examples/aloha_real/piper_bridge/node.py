@@ -506,7 +506,8 @@ def run_node(config: NodeConfig, dependencies: Optional[RuntimeDependencies] = N
         # policy GUI publisher to exist yet.
         hardware.preflight_puppets(config.service.hardware_ready_timeout_seconds)
         # Explicit initialization latches each master's current six joints,
-        # enters normal MoveJ policy mode, and never commands its gripper.
+        # enters normal MoveJ policy mode. The first validated POLICY/RESET
+        # target then controls both its six joints and gripper.
         hardware.initialize_policy_masters(config.master_init_timeout_seconds)
         core = deps.core_factory(config.bridge)
         service = deps.service_factory(core, hardware, client, config=config.service)

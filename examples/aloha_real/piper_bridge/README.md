@@ -37,7 +37,8 @@ TailRL GUI/env --30 Hz policy target--> /tailrl/policy_target_left/right
                                            v
                     puppet arms + /puppet/joint_left/right feedback
 
-master_right CAN -----------------> standalone bridge (direct piper_sdk)
+master_right CAN -----------------> standalone bridge (direct piper_sdk;
+                                    POLICY/RESET drive joints + gripper)
 master_left CAN ------------------> not opened in right-only deployment
 ```
 
@@ -206,7 +207,7 @@ PIPER_BRIDGE_PYTHON="$PIPER_BRIDGE_PYTHON" \
     --speed-percent 100
 ```
 
-wrapper 会在 `--execute` 边界重新按 serial 解析 master CAN；不要手填 `canN`。bridge 启动时只打开 `master_right`，锁住其当前六关节后进入正常 POLICY 控制，且整个生命周期都不会向 master gripper 发送命令。它等待一个 GUI client，超时或 client 断开即 fail closed。
+wrapper 会在 `--execute` 边界重新按 serial 解析 master CAN；不要手填 `canN`。bridge 启动时只打开 `master_right`，锁住其当前六关节后进入正常 POLICY 控制。启动初始化不移动夹爪；收到首个经过校验的 POLICY/RESET 目标后，active master 与对应 puppet 的六关节和夹爪使用同一 7 维目标。它等待一个 GUI client，超时或 client 断开即 fail closed。
 
 任何 master MotionCtrl/JointCtrl/EnableArm 之前，bridge 会先只读等待两侧 supervised puppet 的唯一 topic 所有权、fresh 真实 CAN feedback 和 healthy 状态。首次 POLICY 写入还有独立门禁：active master 与同侧 puppet 的六个实际关节必须每关节都不超过 10°，并且实体 teach/gravity-compensation 已退出；否则本次零写入拒绝。现有现场日志曾出现最大约 56.416° 的未对齐状态，这会按设计被拒绝。应在安全断能/人工流程中重新对齐，不能通过放宽 10° 门禁绕过。
 
@@ -259,7 +260,7 @@ right-only 模式下按以下顺序操作：
 4. 现在按机械臂实体重力补偿/示教按钮。固件可能需要数秒才真正变轻；不要按固定等待时间猜测，必须等 GUI/bridge 显示 exact teach feedback 已稳定，即 `ctrl_mode=2` 且 `teach_status=1`。
 5. 实际用手确认 master 已变轻，并保持 master 不动；只有此时点击 GUI 的 `确认主臂已变轻`，或按 `Ctrl+Shift+F`。这个明确确认不能省略。
 6. bridge 以限速方式让 puppet 对齐 master。开始对齐时六关节最大差必须不超过 30°；对齐期间 master 任一关节移动超过 10°或夹爪移动超过 3 mm 会 fail closed。对齐达到 1°/3 mm 内并稳定后，GUI 才 commit HUMAN。
-7. 进入 HUMAN 后再拖动 master。bridge 以 100 Hz 读取 right master 六关节和夹爪反馈，并把绝对目标发送给 right puppet；最大跟随误差超过 60°会 fail closed。master gripper 只读、不受程序命令，读取到的夹爪开度会同步给 puppet gripper。
+7. 进入 HUMAN 后再拖动 master。bridge 以 100 Hz 读取 right master 六关节和夹爪反馈，并把绝对目标发送给 right puppet；最大跟随误差超过 60°会 fail closed。此时 master gripper 从 POLICY 驱动切为只读手柄，读取到的夹爪开度会同步给 puppet gripper。
 8. GUI 控制/记录循环仍为 30 Hz。HUMAN 时 GUI 不会额外调用一次 `env.step()`，因此不会与 bridge 的 100 Hz 物理命令竞争；它只采样最近的 master command 和 observation 用于训练记录。
 9. 完成人工 correction 后标记 `Correction eligible`；若不应进入 correction SFT，则填写非空原因并选择排除。随后结束 attempt 并评分。
 
@@ -370,7 +371,7 @@ down 完成后重新执行第 3 节所有 dry-run，再按第 4 节从终端 2 �
 - 仅右侧 POLICY -> HUMAN 原型经过人工动作验证；left takeover 未验证，所以首次部署固定 `--active-sides right` / `--tailrl-piper-active-sides right`。
 - openpi-RL 新 bridge + GUI + Flow-SDE + lossless storage 组合尚未完成端到端真机验证。
 - HUMAN -> POLICY 未验证且默认禁用；不要传 `--tailrl-piper-allow-policy-return`。
-- bridge 从不命令 master gripper；HUMAN 模式只读取 master gripper 并同步到 puppet gripper。
+- POLICY/RESET 会向 active master 和对应 puppet 同步发送夹爪目标；HUMAN 模式不再命令 master gripper，只读取其反馈并同步到 puppet gripper。
 - 50 条旧数据中存在略高于 0.1 米的夹爪读数；物理命令严格限制为 0.1 米，但原始 policy/master 值不会覆盖或伪装成已执行值。TailRL log-prob 始终对应未改写的 policy 样本。
 - 只能使用仓库 supervised MoveJ `0x00` puppet driver，不能使用外部 ordinary slave、MIT `0xAD`、readonly stack 或重复 publisher。
 - 100 Hz 控制不代表 100 Hz 训练存储；训练 observation 按 30 Hz 采样，且是带 monotonic 审计的 latest-sample bundle，不宣称硬件同步。

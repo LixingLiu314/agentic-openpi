@@ -868,7 +868,7 @@ def test_policy_pair_requires_both_new_and_bounded_receipt_and_header_skew() -> 
     io.close()
 
 
-def test_apply_is_left_first_repeats_ros_and_only_moves_active_master_joints() -> None:
+def test_apply_is_left_first_and_moves_active_master_joints_and_gripper() -> None:
     backend, _clock, ros, _factory, sdk, config, _snapshot = _make_ready_backend()
     intent = ServoIntent(action=_action(), source="policy", timestamp=10.011)
 
@@ -883,7 +883,7 @@ def test_apply_is_left_first_repeats_ros_and_only_moves_active_master_joints() -
     assert tuple(right_messages[0].position) == _action()[7:]
     assert sdk.motion_calls == [(0x01, 0x01, 100, 0x00)] * 2
     assert sdk.joint_calls == [hardware.radians_to_millidegrees(_action()[7:13])] * 2
-    assert sdk.gripper_calls == []
+    assert sdk.gripper_calls == [(hardware.metres_to_micrometres(_action()[13]), 1000, 0x01, 0x00)] * 2
     backend.close()
 
 
