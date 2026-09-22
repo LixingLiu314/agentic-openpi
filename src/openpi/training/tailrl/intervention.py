@@ -141,6 +141,73 @@ class CommandRecord:
 
 
 @dataclass(frozen=True)
+class ResetTransaction:
+    """Identity frozen before the first physical RESET command is emitted."""
+
+    reset_transaction_id: str
+    attempt_number: int
+    reset_config_id: str
+    reset_config_hash: str
+    bridge_epoch: str
+    reset_source_session: str
+    started_at: float
+    first_command_id: int
+
+
+@dataclass(frozen=True)
+class ResetCompletion:
+    """Exact final watermark of a successfully applied RESET transaction."""
+
+    transaction: ResetTransaction
+    completed_at: float
+    step_count: int
+    final_command_id: int
+    final_source_sequence: int
+    final_bridge_command_sequence: int
+    final_action: Any
+
+
+@dataclass(frozen=True)
+class ResetFailure:
+    """Terminal failure for a reserved RESET slot; the attempt number is spent."""
+
+    transaction: ResetTransaction
+    failed_at: float
+    error: str
+    step_count: int
+    last_command_id: int | None
+    last_source_sequence: int | None
+    last_bridge_command_sequence: int | None
+
+
+@dataclass(frozen=True)
+class PolicyResumeProof:
+    """Durable proof that POLICY applied the post-RESET no-motion seed."""
+
+    transaction: ResetTransaction
+    recorded_at: float
+    policy_source_session: str
+    policy_source_sequence: int
+    publish_monotonic_seconds: float
+    ack_receipt_monotonic_seconds: float
+    bridge_command_sequence: int
+    policy_apply_ack: Any
+    seed_action: Any
+    pre_seed_qpos: Any
+    pre_seed_observation_ref: Any
+
+
+@dataclass(frozen=True)
+class PolicyResumeFailure:
+    """Terminal post-RESET activation failure; its reserved attempt is spent."""
+
+    transaction: ResetTransaction
+    failed_at: float
+    error: str
+    stage: str
+
+
+@dataclass(frozen=True)
 class EndEvent:
     """A terminal task event, kept separate from handover events."""
 
@@ -261,6 +328,19 @@ class InterventionStateMachine:
 
         self._attempt_number = 0
         self._attempt_active = False
+        self._reserved_attempt_number: int | None = None
+        self._reset_transaction: ResetTransaction | None = None
+        self._reset_completion: ResetCompletion | None = None
+        self._reset_failure: ResetFailure | None = None
+        self._policy_resume_proof: PolicyResumeProof | None = None
+        self._policy_resume_failure: PolicyResumeFailure | None = None
+        self._reset_failure_latched = False
+        self._reset_command_ids: list[int] = []
+        self._reset_transactions: list[ResetTransaction] = []
+        self._reset_completions: list[ResetCompletion] = []
+        self._reset_failures: list[ResetFailure] = []
+        self._policy_resume_proofs: list[PolicyResumeProof] = []
+        self._policy_resume_failures: list[PolicyResumeFailure] = []
         self._ever_intervened = False
         self._autonomous_boundary: AutonomousBoundary | None = None
         self._autonomous_boundaries: list[AutonomousBoundary] = []
@@ -307,6 +387,50 @@ class InterventionStateMachine:
     @property
     def attempt_active(self) -> bool:
         return self._attempt_active
+
+    @property
+    def reserved_attempt_number(self) -> int | None:
+        return self._reserved_attempt_number
+
+    @property
+    def reset_transaction(self) -> ResetTransaction | None:
+        return self._reset_transaction
+
+    @property
+    def reset_completion(self) -> ResetCompletion | None:
+        return self._reset_completion
+
+    @property
+    def reset_failure(self) -> ResetFailure | None:
+        return self._reset_failure
+
+    @property
+    def policy_resume_proof(self) -> PolicyResumeProof | None:
+        return self._policy_resume_proof
+
+    @property
+    def policy_resume_failure(self) -> PolicyResumeFailure | None:
+        return self._policy_resume_failure
+
+    @property
+    def reset_transactions(self) -> tuple[ResetTransaction, ...]:
+        return tuple(self._reset_transactions)
+
+    @property
+    def reset_completions(self) -> tuple[ResetCompletion, ...]:
+        return tuple(self._reset_completions)
+
+    @property
+    def reset_failures(self) -> tuple[ResetFailure, ...]:
+        return tuple(self._reset_failures)
+
+    @property
+    def policy_resume_proofs(self) -> tuple[PolicyResumeProof, ...]:
+        return tuple(self._policy_resume_proofs)
+
+    @property
+    def policy_resume_failures(self) -> tuple[PolicyResumeFailure, ...]:
+        return tuple(self._policy_resume_failures)
 
     @property
     def ever_intervened(self) -> bool:
@@ -379,11 +503,343 @@ class InterventionStateMachine:
         ``ever_intervened`` merely by calling this method again.
         """
 
+        if self._reserved_attempt_number is not None:
+            raise RuntimeError("a reserved attempt must use start_reserved_attempt")
         if self._state is not ControlState.RESET or self._pending_request is not None:
             raise RuntimeError("a new attempt can only start from confirmed RESET")
         when = self._timestamp(timestamp)
         sequence = self._sequence(command_seq)
         self._attempt_number += 1
+        return self._activate_attempt(timestamp=when, command_seq=sequence)
+
+    def reserve_attempt_number(self) -> int:
+        """Spend the next attempt number before RESET I/O can fail.
+
+        Reservation is deliberately irreversible.  A failed RESET clears the
+        pending handle, but the monotonically increasing attempt number is
+        never decremented or reused.
+        """
+
+        if self._attempt_active:
+            raise RuntimeError("cannot reserve an attempt while another attempt is active")
+        if self._reset_failure_latched:
+            raise RuntimeError("RESET failure is latched; a new collection session is required")
+        if self._pending_request is not None:
+            raise RuntimeError("cannot reserve an attempt during a state change")
+        if self._reserved_attempt_number is not None:
+            raise RuntimeError("an attempt number is already reserved")
+        if self._state not in (ControlState.RESET, ControlState.STOPPED):
+            raise RuntimeError("an attempt can only be reserved from RESET or STOPPED")
+        self._attempt_number += 1
+        self._reserved_attempt_number = self._attempt_number
+        self._reset_transaction = None
+        self._reset_completion = None
+        self._reset_failure = None
+        self._policy_resume_proof = None
+        self._policy_resume_failure = None
+        self._reset_command_ids = []
+        self._ever_intervened = False
+        self._autonomous_boundary = None
+        self._active_intervention_id = None
+        self._end_event = None
+        return self._attempt_number
+
+    def begin_reset(
+        self,
+        *,
+        attempt_number: int,
+        reset_transaction_id: str,
+        reset_config_id: str,
+        reset_config_hash: str,
+        bridge_epoch: str,
+        reset_source_session: str,
+        timestamp: float | None = None,
+    ) -> ResetTransaction:
+        """Open the one RESET transaction bound to a reserved attempt."""
+
+        if attempt_number != self._reserved_attempt_number:
+            raise ValueError(f"reserved attempt number is {self._reserved_attempt_number}, got {attempt_number!r}")
+        if self._reset_transaction is not None:
+            raise RuntimeError("the reserved attempt already has a RESET transaction")
+        if self._state not in (ControlState.RESET, ControlState.STOPPED) or self._pending_request is not None:
+            raise RuntimeError("RESET can only begin from a stable RESET or STOPPED state")
+        when = self._timestamp(timestamp)
+        for value, name in (
+            (reset_transaction_id, "reset_transaction_id"),
+            (reset_config_id, "reset_config_id"),
+            (bridge_epoch, "bridge_epoch"),
+            (reset_source_session, "reset_source_session"),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        if (
+            not isinstance(reset_config_hash, str)
+            or len(reset_config_hash) != 64
+            or any(character not in "0123456789abcdef" for character in reset_config_hash)
+        ):
+            raise ValueError("reset_config_hash must be a lowercase SHA-256 hex digest")
+        self._state = ControlState.RESET
+        self._stable_state = ControlState.RESET
+        transaction = ResetTransaction(
+            reset_transaction_id=reset_transaction_id.strip(),
+            attempt_number=attempt_number,
+            reset_config_id=reset_config_id.strip(),
+            reset_config_hash=reset_config_hash,
+            bridge_epoch=bridge_epoch.strip(),
+            reset_source_session=reset_source_session.strip(),
+            started_at=when,
+            first_command_id=self._next_command_id,
+        )
+        self._reset_transaction = transaction
+        self._reset_transactions.append(transaction)
+        return transaction
+
+    def complete_reset(
+        self,
+        transaction: ResetTransaction,
+        *,
+        final_source_sequence: int,
+        final_bridge_command_sequence: int,
+        final_action: Any,
+        completed_at: float | None = None,
+    ) -> ResetCompletion:
+        """Seal RESET at the exact last durable command/ACK watermark."""
+
+        if transaction != self._reset_transaction:
+            raise ValueError("RESET transaction is not the active reserved transaction")
+        if self._reset_completion is not None or self._reset_failure is not None:
+            raise RuntimeError("RESET transaction is already terminal")
+        if not self._reset_command_ids:
+            raise RuntimeError("RESET cannot complete without at least one recorded command")
+        for value, name in (
+            (final_source_sequence, "final_source_sequence"),
+            (final_bridge_command_sequence, "final_bridge_command_sequence"),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        when = self._timestamp(completed_at)
+        last_command = self._commands[-1]
+        if (
+            last_command.command_id != self._reset_command_ids[-1]
+            or last_command.control_source is not ControlSource.RESET
+        ):
+            raise RuntimeError("RESET final watermark is not the most recently recorded command")
+        if when < last_command.command_timestamp:
+            raise ValueError("RESET completion cannot precede its final command ACK")
+        completion = ResetCompletion(
+            transaction=transaction,
+            completed_at=when,
+            step_count=len(self._reset_command_ids),
+            final_command_id=last_command.command_id,
+            final_source_sequence=final_source_sequence,
+            final_bridge_command_sequence=final_bridge_command_sequence,
+            final_action=final_action,
+        )
+        self._reset_completion = completion
+        self._reset_completions.append(completion)
+        return completion
+
+    def fail_reset(
+        self,
+        transaction: ResetTransaction,
+        *,
+        error: str,
+        last_source_sequence: int | None = None,
+        last_bridge_command_sequence: int | None = None,
+        failed_at: float | None = None,
+    ) -> ResetFailure:
+        """Fail RESET terminally while keeping its attempt number spent."""
+
+        if transaction != self._reset_transaction:
+            raise ValueError("RESET transaction is not the active reserved transaction")
+        if self._reset_completion is not None or self._reset_failure is not None:
+            raise RuntimeError("RESET transaction is already terminal")
+        if not isinstance(error, str) or not error.strip():
+            raise ValueError("RESET failure error must be non-empty")
+        for value, name in (
+            (last_source_sequence, "last_source_sequence"),
+            (last_bridge_command_sequence, "last_bridge_command_sequence"),
+        ):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+                raise ValueError(f"{name} must be a positive integer or None")
+        failure = ResetFailure(
+            transaction=transaction,
+            failed_at=self._timestamp(failed_at),
+            error=error.strip(),
+            step_count=len(self._reset_command_ids),
+            last_command_id=self._reset_command_ids[-1] if self._reset_command_ids else None,
+            last_source_sequence=last_source_sequence,
+            last_bridge_command_sequence=last_bridge_command_sequence,
+        )
+        self._reset_failure = failure
+        self._reset_failures.append(failure)
+        self._reserved_attempt_number = None
+        self._reset_failure_latched = True
+        self._state = ControlState.STOPPED
+        self._stable_state = ControlState.STOPPED
+        return failure
+
+    def record_policy_resumed_after_reset(
+        self,
+        transaction: ResetTransaction,
+        *,
+        policy_source_session: str,
+        policy_source_sequence: int,
+        publish_monotonic_seconds: float,
+        ack_receipt_monotonic_seconds: float,
+        bridge_command_sequence: int,
+        policy_apply_ack: Any,
+        seed_action: Any,
+        pre_seed_qpos: Any,
+        pre_seed_observation_ref: Any,
+        recorded_at: float | None = None,
+    ) -> PolicyResumeProof:
+        """Seal the exact POLICY seed applied after RESET and before activation."""
+
+        if transaction != self._reset_transaction:
+            raise ValueError("POLICY resume proof does not belong to the active RESET transaction")
+        if self._reset_completion is None or self._reset_failure is not None:
+            raise RuntimeError("POLICY resume proof requires a successfully completed RESET")
+        if self._policy_resume_proof is not None or self._policy_resume_failure is not None:
+            raise RuntimeError("the post-RESET POLICY resume is already terminal")
+        if not isinstance(policy_source_session, str) or not policy_source_session.strip():
+            raise ValueError("policy_source_session must be a non-empty string")
+        for value, name in (
+            (policy_source_sequence, "policy_source_sequence"),
+            (bridge_command_sequence, "bridge_command_sequence"),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        published = self._timestamp(publish_monotonic_seconds)
+        acknowledged = self._timestamp(ack_receipt_monotonic_seconds)
+        when = self._timestamp(recorded_at)
+        if published < self._reset_completion.completed_at:
+            raise ValueError("POLICY resume seed publication cannot precede RESET completion")
+        if acknowledged < published:
+            raise ValueError("POLICY resume ACK cannot precede seed publication")
+        if when < acknowledged:
+            raise ValueError("POLICY resume proof cannot be recorded before its ACK")
+        if bridge_command_sequence <= self._reset_completion.final_bridge_command_sequence:
+            raise ValueError("POLICY resume bridge command must follow the final RESET command")
+        normalized_vectors: list[tuple[float, ...]] = []
+        for value, name in ((seed_action, "seed_action"), (pre_seed_qpos, "pre_seed_qpos")):
+            if not isinstance(value, Iterable) or isinstance(value, str | bytes | Mapping):
+                raise ValueError(f"{name} must be a finite 14-vector")
+            try:
+                normalized = tuple(float(item) for item in value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a finite 14-vector") from exc
+            if len(normalized) != 14 or not all(math.isfinite(item) for item in normalized):
+                raise ValueError(f"{name} must be a finite 14-vector")
+            normalized_vectors.append(normalized)
+        if not isinstance(pre_seed_observation_ref, Mapping):
+            raise ValueError("pre_seed_observation_ref must be a mapping")
+        proof = PolicyResumeProof(
+            transaction=transaction,
+            recorded_at=when,
+            policy_source_session=policy_source_session.strip(),
+            policy_source_sequence=policy_source_sequence,
+            publish_monotonic_seconds=published,
+            ack_receipt_monotonic_seconds=acknowledged,
+            bridge_command_sequence=bridge_command_sequence,
+            policy_apply_ack=policy_apply_ack,
+            seed_action=normalized_vectors[0],
+            pre_seed_qpos=normalized_vectors[1],
+            pre_seed_observation_ref=dict(pre_seed_observation_ref),
+        )
+        self._policy_resume_proof = proof
+        self._policy_resume_proofs.append(proof)
+        return proof
+
+    def fail_policy_resume_after_reset(
+        self,
+        transaction: ResetTransaction,
+        *,
+        error: str,
+        stage: str = "policy_resume",
+        failed_at: float | None = None,
+    ) -> PolicyResumeFailure:
+        """Consume a completed RESET reservation whose activation failed.
+
+        A failure remains terminal even when the no-motion POLICY proof was
+        already recorded.  The proof establishes that one command reached
+        hardware; it does not make the reserved rollout slot reusable after a
+        later fresh-observation or attempt-activation failure.
+        """
+
+        if transaction != self._reset_transaction:
+            raise ValueError("POLICY resume failure does not belong to the active RESET transaction")
+        if self._reset_completion is None or self._reset_failure is not None:
+            raise RuntimeError("POLICY resume failure requires a successfully completed RESET")
+        if self._policy_resume_failure is not None:
+            raise RuntimeError("the post-RESET activation is already terminal")
+        if not isinstance(error, str) or not error.strip():
+            raise ValueError("POLICY resume failure error must be non-empty")
+        allowed_stages = {
+            "policy_resume",
+            "fresh_observation",
+            "handler_reset",
+            "attempt_activation",
+        }
+        if stage not in allowed_stages:
+            raise ValueError(f"post-RESET activation failure stage must be one of {sorted(allowed_stages)}")
+        when = self._timestamp(failed_at)
+        if when < self._reset_completion.completed_at:
+            raise ValueError("POLICY resume failure cannot precede RESET completion")
+        failure = PolicyResumeFailure(
+            transaction=transaction,
+            failed_at=when,
+            error=error.strip(),
+            stage=stage,
+        )
+        self._policy_resume_failure = failure
+        self._policy_resume_failures.append(failure)
+        self._reserved_attempt_number = None
+        self._reset_failure_latched = True
+        self._state = ControlState.STOPPED
+        self._stable_state = ControlState.STOPPED
+        return failure
+
+    def fail_reserved_attempt(self, attempt_number: int) -> None:
+        """Consume a reservation that failed before RESET began."""
+
+        if attempt_number != self._reserved_attempt_number:
+            raise ValueError(f"reserved attempt number is {self._reserved_attempt_number}, got {attempt_number!r}")
+        if self._reset_transaction is not None:
+            raise RuntimeError("an opened RESET transaction must use fail_reset")
+        self._reserved_attempt_number = None
+        self._reset_failure_latched = True
+        self._state = ControlState.STOPPED
+        self._stable_state = ControlState.STOPPED
+
+    def start_reserved_attempt(
+        self,
+        attempt_number: int,
+        *,
+        timestamp: float | None = None,
+        command_seq: int | None = None,
+    ) -> int:
+        """Activate a reservation only after its RESET completion was sealed."""
+
+        if attempt_number != self._reserved_attempt_number:
+            raise ValueError(f"reserved attempt number is {self._reserved_attempt_number}, got {attempt_number!r}")
+        if self._reset_transaction is None or self._reset_completion is None:
+            raise RuntimeError("a reserved attempt requires a completed RESET transaction")
+        if self._reset_failure is not None:
+            raise RuntimeError("a failed RESET transaction cannot start an attempt")
+        if self._policy_resume_failure is not None:
+            raise RuntimeError("a failed post-RESET POLICY resume cannot start an attempt")
+        if self._policy_resume_proof is None:
+            raise RuntimeError("a reserved attempt requires durable post-RESET POLICY resume proof")
+        if self._state is not ControlState.RESET or self._pending_request is not None:
+            raise RuntimeError("a reserved attempt can only start from stable RESET")
+        when = self._timestamp(timestamp)
+        sequence = self._sequence(command_seq)
+        return self._activate_attempt(timestamp=when, command_seq=sequence)
+
+    def _activate_attempt(self, *, timestamp: float, command_seq: int) -> int:
+        """Enter POLICY without allocating another attempt number."""
+
         self._attempt_active = True
         self._ever_intervened = False
         self._autonomous_boundary = None
@@ -392,8 +848,9 @@ class InterventionStateMachine:
         self._state = ControlState.POLICY
         self._stable_state = ControlState.POLICY
         self._last_toggle_at = None
-        self._invalidate_policy(reason="new_attempt", timestamp=when, command_seq=sequence)
-        self._fresh_observation_not_before = when
+        self._reserved_attempt_number = None
+        self._invalidate_policy(reason="new_attempt", timestamp=timestamp, command_seq=command_seq)
+        self._fresh_observation_not_before = timestamp
         return self._generation_token
 
     def request_toggle(
@@ -725,6 +1182,10 @@ class InterventionStateMachine:
         elif source is ControlSource.TRANSITION:
             correction_valid, exclusion_reason = False, "transition_control"
         elif source is ControlSource.RESET:
+            if self._reset_transaction is None or self._reset_completion is not None or self._reset_failure is not None:
+                raise RuntimeError("RESET commands require an active non-terminal RESET transaction")
+            if actual_command_id < self._reset_transaction.first_command_id:
+                raise ValueError("RESET command precedes its transaction command boundary")
             correction_valid, exclusion_reason = False, "reset_control"
         else:
             correction_valid, exclusion_reason = False, "policy_control"
@@ -748,6 +1209,8 @@ class InterventionStateMachine:
         )
         self._next_command_id = actual_command_id + 1
         self._commands.append(record)
+        if source is ControlSource.RESET:
+            self._reset_command_ids.append(actual_command_id)
         return record
 
     def record_transition_hardware_boundary(
@@ -1028,7 +1491,12 @@ __all__ = [
     "InterventionStateMachine",
     "PolicyChunk",
     "PolicyInferenceTicket",
+    "PolicyResumeFailure",
+    "PolicyResumeProof",
     "QueuedPolicyAction",
     "RejectedPolicyResult",
+    "ResetCompletion",
+    "ResetFailure",
+    "ResetTransaction",
     "StateChangeRequest",
 ]

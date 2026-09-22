@@ -32,6 +32,9 @@ from core import PuppetFeedback
 
 SERVO_PERIOD = 0.01
 POLICY_SOURCE_SESSION = "tailrl_policy_source:test-core"
+RESET_SOURCE_SESSION = "tailrl_reset_source:test-core"
+BRIDGE_SESSION_ID = "a" * 32
+PUPPET_COMMAND_SESSION_ID = f"tailrl_bridge_command:{BRIDGE_SESSION_ID}"
 DRIVER_BOOT_IDS = {"left": "1" * 32, "right": "2" * 32}
 POLICY_ACK_SEMANTICS = "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
 NON_POLICY_ACK_SEMANTICS = (
@@ -147,32 +150,51 @@ def _apply_metadata(core, clock, intent):
     sequence = getattr(core, "_test_bridge_command_sequence", 0) + 1
     core._test_bridge_command_sequence = sequence
     receipts = {"left": clock(), "right": clock()}
-    is_policy = intent.source == "policy"
+    writes_master = intent.source in ("policy", "reset")
     apply_metadata = {
         "source": intent.source,
+        "bridge_session_id": BRIDGE_SESSION_ID,
+        "puppet_command_session_id": PUPPET_COMMAND_SESSION_ID,
         "bridge_command_sequence": sequence,
         "driver_boot_ids": dict(DRIVER_BOOT_IDS),
         "driver_ack_receipt_monotonic": receipts,
-        "active_master_sides": list(core.config.active_sides) if is_policy else [],
-        "master_jointctrl_returned": is_policy,
-        "ack_semantics": POLICY_ACK_SEMANTICS if is_policy else NON_POLICY_ACK_SEMANTICS,
+        "active_master_sides": list(core.config.active_sides) if writes_master else [],
+        "master_jointctrl_returned": writes_master,
+        "ack_semantics": POLICY_ACK_SEMANTICS if writes_master else NON_POLICY_ACK_SEMANTICS,
     }
     policy_metadata = None
-    if is_policy:
+    if intent.source == "policy":
         policy_metadata = {
-            "schema_version": "tailrl_policy_applied_v1",
+            "schema_version": "tailrl_policy_applied_v2",
             "policy_source_session": intent.policy_source_session,
             "policy_source_sequence": intent.policy_source_sequence,
-            "bridge_session_id": "a" * 32,
-            "puppet_command_session_id": f"tailrl_bridge_command:{'a' * 32}",
+            "bridge_session_id": BRIDGE_SESSION_ID,
+            "puppet_command_session_id": PUPPET_COMMAND_SESSION_ID,
             "puppet_command_sequence": sequence,
             "driver_boot_ids": dict(DRIVER_BOOT_IDS),
             "driver_ack_receipt_monotonic": receipts,
             "active_master_sides": list(core.config.active_sides),
             "master_jointctrl_returned": True,
+            "applied_action": list(intent.action),
             "ack_semantics": POLICY_ACK_SEMANTICS,
         }
-    return apply_metadata, policy_metadata
+    reset_metadata = None
+    if intent.source == "reset":
+        reset_metadata = {
+            "schema_version": "tailrl_reset_applied_v1",
+            "reset_source_session": intent.reset_source_session,
+            "reset_transaction_id": intent.reset_transaction_id,
+            "reset_source_sequence": intent.reset_source_sequence,
+            "attempt_number": intent.reset_attempt_number,
+            "reset_config_id": intent.reset_config_id,
+            "reset_config_hash": intent.reset_config_hash,
+            "bridge_epoch": intent.reset_bridge_epoch,
+            "bridge_command_sequence": sequence,
+            "final": intent.reset_final,
+            "applied_action": list(intent.action),
+            "hardware_apply": dict(apply_metadata),
+        }
+    return apply_metadata, policy_metadata, reset_metadata
 
 
 def tick_and_confirm(core, clock, rig=None, *, follow_servo=False):
@@ -182,8 +204,14 @@ def tick_and_confirm(core, clock, rig=None, *, follow_servo=False):
         return result
     if follow_servo and rig is not None:
         rig.apply_servo(intent.action)
-    apply_metadata, policy_metadata = _apply_metadata(core, clock, intent)
-    messages = core.confirm_hardware_apply(intent, apply_metadata, policy_metadata, clock())
+    apply_metadata, policy_metadata, reset_metadata = _apply_metadata(core, clock, intent)
+    messages = core.confirm_hardware_apply(
+        intent,
+        apply_metadata,
+        policy_metadata,
+        clock(),
+        reset_applied_metadata=reset_metadata,
+    )
     return replace(
         result,
         phase=core.phase,
@@ -206,6 +234,7 @@ def run_until_phase(core, clock, rig, expected_phase, *, follow_servo=False, tim
 def make_core(active_sides=("right",)):
     clock = FakeClock()
     core = BridgeCore(BridgeConfig(active_sides=tuple(active_sides)), clock=clock)
+    core.bind_bridge_epoch(BRIDGE_SESSION_ID, PUPPET_COMMAND_SESSION_ID)
     rig = CpuFakeRig(active_sides)
     return core, clock, rig
 
@@ -453,7 +482,7 @@ def test_repeated_policy_token_requires_fresh_driver_ack_but_only_one_source_ack
         rig.publish(core, clock)
         result = core.tick()
         assert result.servo_intent is not None
-        apply_metadata, policy_metadata = _apply_metadata(core, clock, result.servo_intent)
+        apply_metadata, policy_metadata, _ = _apply_metadata(core, clock, result.servo_intent)
         # Hardware publishes source-level evidence once, when a new ROS
         # source token is first applied.  Later 100 Hz repeats only carry the
         # fresh per-write driver acknowledgement.
@@ -724,6 +753,9 @@ def test_status_advertises_topic_contract_and_config_prevents_loops() -> None:
     assert status["topics"] == {
         "policy_target_left": "/tailrl/policy_target_left",
         "policy_target_right": "/tailrl/policy_target_right",
+        "reset_target_left": "/tailrl/reset_target_left",
+        "reset_target_right": "/tailrl/reset_target_right",
+        "reset_applied": "/tailrl/reset_applied",
         "puppet_command_left": "/master/joint_left",
         "puppet_command_right": "/master/joint_right",
     }

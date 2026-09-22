@@ -71,6 +71,7 @@ _PIPER_GRIPPER_COMMAND_MAX_M = 0.1
 _PIPER_GRIPPER_SATURATION_SCHEMA = "piper_gripper_saturation_v1"
 _PIPER_POLICY_ACK_SEMANTICS = "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
 _PIPER_POLICY_SOURCE_PREFIX = "tailrl_policy_source:"
+_PIPER_RESET_SOURCE_PREFIX = "tailrl_reset_source:"
 
 
 class TailRLCollectionProtocolError(RuntimeError):
@@ -89,6 +90,7 @@ def _validated_policy_apply_ack(
     value: Any,
     *,
     expected_active_sides: tuple[str, ...],
+    expected_action: Any,
     previous: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate and detach one exact env/bridge/driver POLICY receipt."""
@@ -141,17 +143,31 @@ def _validated_policy_apply_ack(
         "driver_ack_receipt_monotonic",
         "active_master_sides",
         "master_jointctrl_returned",
+        "applied_action",
         "ack_semantics",
     }
     if (
         not isinstance(bridge, Mapping)
         or set(bridge) != bridge_required
-        or bridge.get("schema_version") != "tailrl_policy_applied_v1"
+        or bridge.get("schema_version") != "tailrl_policy_applied_v2"
         or bridge.get("policy_source_session") != session
         or bridge.get("policy_source_sequence") != sequence
         or bridge.get("ack_semantics") != _PIPER_POLICY_ACK_SEMANTICS
     ):
         raise TailRLCollectionProtocolError("Piper bridge POLICY apply evidence does not match the env token")
+    try:
+        expected = np.asarray(expected_action, dtype=np.float64)
+        applied = np.asarray(bridge.get("applied_action"), dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TailRLCollectionProtocolError("Piper bridge POLICY applied_action must be numeric") from exc
+    if (
+        expected.shape != (14,)
+        or applied.shape != (14,)
+        or not np.isfinite(expected).all()
+        or not np.isfinite(applied).all()
+        or not np.array_equal(applied, expected)
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge POLICY applied_action differs from the published command")
     normalized_sides = tuple(side for side in ("left", "right") if side in expected_active_sides)
     if (
         bridge.get("active_master_sides") != list(normalized_sides)
@@ -198,6 +214,79 @@ def _validated_policy_apply_ack(
         return json.loads(json.dumps(dict(value), allow_nan=False))
     except (TypeError, ValueError) as exc:
         raise TailRLCollectionProtocolError("Piper POLICY apply evidence is not canonical JSON") from exc
+
+
+def _validated_reset_apply_ack(
+    value: Any,
+    *,
+    transaction: Any,
+    expected_active_sides: tuple[str, ...],
+) -> tuple[dict[str, Any], float]:
+    """Validate and retain one exact env/bridge RESET receipt."""
+
+    if not isinstance(value, Mapping):
+        raise TailRLCollectionProtocolError("Piper env did not expose exact RESET apply acknowledgement metadata")
+    required = {
+        "schema_version",
+        "reset_source_session",
+        "reset_transaction_id",
+        "reset_source_sequence",
+        "publish_monotonic_seconds",
+        "ack_receipt_monotonic_seconds",
+        "bridge",
+    }
+    if set(value) != required or value.get("schema_version") != "piper_env_reset_ack_v1":
+        raise TailRLCollectionProtocolError("Piper env RESET apply acknowledgement schema mismatch")
+    if (
+        value.get("reset_source_session") != transaction.reset_source_session
+        or value.get("reset_transaction_id") != transaction.reset_transaction_id
+    ):
+        raise TailRLCollectionProtocolError("Piper env RESET receipt belongs to another transaction")
+    sequence = value.get("reset_source_sequence")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0:
+        raise TailRLCollectionProtocolError("Piper env RESET source sequence is invalid")
+    published = value.get("publish_monotonic_seconds")
+    received = value.get("ack_receipt_monotonic_seconds")
+    if (
+        isinstance(published, bool)
+        or not isinstance(published, int | float)
+        or not math.isfinite(published)
+        or isinstance(received, bool)
+        or not isinstance(received, int | float)
+        or not math.isfinite(received)
+        or received < published
+    ):
+        raise TailRLCollectionProtocolError("Piper env RESET publication/receipt timing is invalid")
+    bridge = value.get("bridge")
+    if not isinstance(bridge, Mapping):
+        raise TailRLCollectionProtocolError("Piper env RESET receipt omitted bridge evidence")
+    hardware = bridge.get("hardware_apply")
+    if not isinstance(hardware, Mapping):
+        raise TailRLCollectionProtocolError("Piper bridge RESET receipt omitted hardware_apply evidence")
+    normalized_sides = tuple(side for side in ("left", "right") if side in expected_active_sides)
+    if (
+        hardware.get("active_master_sides") != list(normalized_sides)
+        or hardware.get("master_jointctrl_returned") is not True
+        or hardware.get("ack_semantics") != _PIPER_POLICY_ACK_SEMANTICS
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge RESET active-master write evidence is invalid")
+    receipts = hardware.get("driver_ack_receipt_monotonic")
+    if not isinstance(receipts, Mapping) or set(receipts) != {"left", "right"}:
+        raise TailRLCollectionProtocolError("Piper bridge RESET driver receipts are invalid")
+    receipt_values = tuple(receipts.values())
+    if any(
+        isinstance(item, bool) or not isinstance(item, int | float) or not math.isfinite(item)
+        for item in receipt_values
+    ):
+        raise TailRLCollectionProtocolError("Piper bridge RESET driver receipt timestamp is invalid")
+    command_timestamp = max(float(item) for item in receipt_values)
+    if received < command_timestamp:
+        raise TailRLCollectionProtocolError("Piper env received RESET ACK before its driver receipts")
+    try:
+        normalized = json.loads(json.dumps(dict(value), allow_nan=False))
+        return normalized, float(received)
+    except (TypeError, ValueError) as exc:
+        raise TailRLCollectionProtocolError("Piper RESET apply evidence is not canonical JSON") from exc
 
 
 def _finite_capture_number(value: Any, *, name: str) -> float:
@@ -437,6 +526,9 @@ class RunnerConfig:
     # publishers competing for the same arm.
     tailrl_policy_target_left_topic: str = "/tailrl/policy_target_left"
     tailrl_policy_target_right_topic: str = "/tailrl/policy_target_right"
+    tailrl_reset_target_left_topic: str = "/tailrl/reset_target_left"
+    tailrl_reset_target_right_topic: str = "/tailrl/reset_target_right"
+    tailrl_reset_applied_topic: str = "/tailrl/reset_applied"
 
 
 def _normalized_controller_backend(cfg: RunnerConfig) -> str:
@@ -487,6 +579,9 @@ def _build_controller_adapter(cfg: RunnerConfig) -> _collection.ControllerAdapte
         allow_policy_return=cfg.tailrl_piper_allow_policy_return,
         policy_target_left_topic=cfg.tailrl_policy_target_left_topic,
         policy_target_right_topic=cfg.tailrl_policy_target_right_topic,
+        reset_target_left_topic=cfg.tailrl_reset_target_left_topic,
+        reset_target_right_topic=cfg.tailrl_reset_target_right_topic,
+        reset_applied_topic=cfg.tailrl_reset_applied_topic,
         puppet_command_left_topic=cfg.cmd_left_topic,
         puppet_command_right_topic=cfg.cmd_right_topic,
     )
@@ -1422,6 +1517,12 @@ class EvalRunner:
                 require_policy_applied_ack=(
                     self._cfg.tailrl_collection and _normalized_controller_backend(self._cfg) == "piper_bridge"
                 ),
+                reset_target_left_topic=self._cfg.tailrl_reset_target_left_topic,
+                reset_target_right_topic=self._cfg.tailrl_reset_target_right_topic,
+                reset_applied_topic=self._cfg.tailrl_reset_applied_topic,
+                require_reset_applied_ack=(
+                    self._cfg.tailrl_collection and _normalized_controller_backend(self._cfg) == "piper_bridge"
+                ),
                 expected_active_master_sides=tuple(self._cfg.tailrl_piper_active_sides),
             )
 
@@ -1506,7 +1607,10 @@ class EvalRunner:
             return
         with self._command_boundary_lock:
             try:
-                self._assert_piper_policy_ready()
+                if self._tailrl_session is not None and not self._tailrl_session.snapshot().attempt_active:
+                    self._assert_piper_reset_ready()
+                else:
+                    self._assert_piper_policy_ready()
             except _TailRLControllerSafetyError:
                 return
             self._stop_evt.clear()
@@ -1749,6 +1853,22 @@ class EvalRunner:
             self._latch_piper_controller_unusable(str(exc))
             raise _TailRLControllerSafetyError(str(exc)) from exc
 
+    def _assert_piper_reset_ready(self) -> None:
+        """Require a fresh bridge phase that can accept a reserved RESET."""
+
+        if not self._uses_piper_bridge_controller():
+            return
+        assert_ready = getattr(self._controller_adapter, "assert_reset_ready", None)
+        if not callable(assert_ready):
+            reason = "configured Piper adapter has no strict RESET readiness check"
+            self._latch_piper_controller_unusable(reason)
+            raise _TailRLControllerSafetyError(reason)
+        try:
+            assert_ready()
+        except Exception as exc:
+            self._latch_piper_controller_unusable(str(exc))
+            raise _TailRLControllerSafetyError(str(exc)) from exc
+
     def _pause_piper_policy(self, reason: str) -> bool:
         """Enter the bridge's recoverable 100 Hz POLICY hold."""
 
@@ -1778,7 +1898,13 @@ class EvalRunner:
         )
         return True
 
-    def _resume_piper_policy_with_current_pose(self, reason: str) -> bool:
+    def _resume_piper_policy_with_current_pose(
+        self,
+        reason: str,
+        *,
+        reset_transaction: Any | None = None,
+        reset_identity: Any | None = None,
+    ) -> bool:
         """Seed the paused bridge without motion, then wait for its resume ACK."""
 
         if not self._uses_piper_bridge_controller():
@@ -1797,7 +1923,16 @@ class EvalRunner:
             assert_paused()
             with self._env_lock:
                 observation = self._env.get_observation()
-                seed, _ = _saturate_policy_grippers_for_execution(observation.get("qpos"))
+                pre_seed_qpos = np.asarray(observation.get("qpos"), dtype=np.float64)
+                seed, _ = _saturate_policy_grippers_for_execution(pre_seed_qpos)
+                pre_seed_observation_ref = None
+                if reset_transaction is not None:
+                    if reset_identity is None:
+                        raise RuntimeError("post-RESET POLICY resume requires the reserved attempt identity")
+                    pre_seed_observation_ref = self._write_policy_resume_observation_artifact(
+                        observation,
+                        reset_identity,
+                    )
                 # In policy_paused the bridge consumes this ROS pair as a
                 # resume seed but continues applying its old 100 Hz hold.  It
                 # is intentionally not a rollout command and is never logged.
@@ -1825,6 +1960,51 @@ class EvalRunner:
                 expected_source_sequence=source_sequence,
             )
             self._assert_piper_policy_ready()
+            if reset_transaction is not None:
+                wait_applied = getattr(self._env, "wait_policy_applied", None)
+                if not callable(wait_applied):
+                    raise RuntimeError("Piper env has no exact-token POLICY seed ACK wait API")
+                with self._env_lock:
+                    raw_ack = wait_applied(token)
+                policy_ack = _validated_policy_apply_ack(
+                    raw_ack,
+                    expected_active_sides=tuple(self._cfg.tailrl_piper_active_sides),
+                    expected_action=seed,
+                )
+                if (
+                    policy_ack["source_session"] != source_session
+                    or policy_ack["source_sequence"] != source_sequence
+                    or policy_ack["publish_monotonic_seconds"] != float(published)
+                ):
+                    raise TailRLCollectionProtocolError(
+                        "post-RESET POLICY receipt does not match the exact resume seed token"
+                    )
+                record_resumed = getattr(
+                    self._require_tailrl_session(),
+                    "record_policy_resumed_after_reset",
+                    None,
+                )
+                if not callable(record_resumed):
+                    raise TailRLCollectionProtocolError(
+                        "TailRL collection session has no durable post-RESET POLICY resume barrier"
+                    )
+                record_resumed(
+                    reset_transaction,
+                    policy_token={
+                        "source_session": source_session,
+                        "source_sequence": source_sequence,
+                        "publish_monotonic_seconds": float(published),
+                    },
+                    policy_ack_metadata=policy_ack,
+                    seed_action=seed.tolist(),
+                    pre_seed_qpos=pre_seed_qpos.tolist(),
+                    pre_seed_observation_ref=pre_seed_observation_ref,
+                    # The env callback receipt is necessarily at or after the
+                    # two driver receipts.  Persisting at the earlier hardware
+                    # boundary would make the durable barrier predate its own
+                    # exact ACK.
+                    timestamp=policy_ack["ack_receipt_monotonic_seconds"],
+                )
         except Exception as exc:
             hold = getattr(self._controller_adapter, "hold", None)
             if callable(hold):
@@ -1838,6 +2018,223 @@ class EvalRunner:
             self._broker.reset()
         self._emit_tailrl_status(f"Piper POLICY resumed from a fresh current-pose seed ({reason}).")
         return True
+
+    def _execute_reserved_tailrl_reset(
+        self,
+        session: _collection.TailRLCollectionSession,
+        identity: Any,
+        *,
+        reset_confirmed: bool,
+        confirmed_by: str,
+    ) -> tuple[int, Mapping[str, Any]]:
+        """Run one identity-bound RESET transaction and activate its attempt.
+
+        The caller holds ``_command_boundary_lock``.  Every physical RESET
+        write is preceded by a durable observation artifact and followed by
+        an exact hardware ACK plus durable control record before the next
+        target can be published.
+        """
+
+        if reset_confirmed is not True:
+            session.fail_reserved_attempt(identity, error="the reset configuration was not explicitly confirmed")
+            raise ValueError("the reset configuration must be explicitly confirmed")
+        if not self._uses_piper_bridge_controller():
+            session.fail_reserved_attempt(identity, error="transactional RESET requires the Piper bridge")
+            raise TailRLCollectionProtocolError("formal TailRL RESET requires the Piper bridge controller")
+
+        reset_config_api = getattr(self._env, "reset_program_config", None)
+        reset_source_session = getattr(self._env, "reset_source_session", None)
+        policy_source_session = getattr(self._env, "policy_source_session", None)
+        bridge_epoch = getattr(self._controller_adapter, "bridge_epoch", None)
+        prepare_reset = getattr(self._controller_adapter, "prepare_reset", None)
+        complete_bridge_reset = getattr(self._controller_adapter, "complete_reset", None)
+        if (
+            not callable(reset_config_api)
+            or not callable(prepare_reset)
+            or not callable(complete_bridge_reset)
+            or not isinstance(reset_source_session, str)
+            or not reset_source_session.startswith(_PIPER_RESET_SOURCE_PREFIX)
+            or not isinstance(policy_source_session, str)
+            or not policy_source_session.startswith(_PIPER_POLICY_SOURCE_PREFIX)
+            or not isinstance(bridge_epoch, str)
+        ):
+            session.fail_reserved_attempt(identity, error="RESET producer/controller API contract is unavailable")
+            raise TailRLCollectionProtocolError("Piper RESET producer/controller API contract is unavailable")
+
+        transaction = None
+        reset_completed = False
+        activation_stage = "policy_resume"
+        try:
+            reset_config = reset_config_api(identity.initial_config_metadata)
+            reset_config_hash = _collection.canonical_reset_config_hash(reset_config)
+            transaction = session.begin_reset(
+                identity,
+                reset_config=reset_config,
+                reset_config_hash=reset_config_hash,
+                bridge_epoch=bridge_epoch,
+                reset_source_session=reset_source_session,
+            )
+            prepare_reset(
+                round_id=identity.round_id,
+                group_id=identity.group_id,
+                episode_id=identity.episode_id,
+                initial_config_id=identity.initial_config_id,
+                member_index=identity.member_index,
+                attempt_number=transaction.attempt_number,
+                reset_transaction_id=transaction.reset_transaction_id,
+                reset_config_hash=transaction.reset_config_hash,
+                reset_source_session=transaction.reset_source_session,
+                policy_source_session=policy_source_session,
+                bridge_epoch=transaction.bridge_epoch,
+            )
+            # RESET itself establishes/owns the recoverable POLICY baseline;
+            # no seed may be published between reservation and reset_prepare.
+            self._piper_policy_paused = False
+            observation_refs: dict[int, dict[str, Any]] = {}
+            last_ack: dict[str, Any] | None = None
+
+            def _before_reset_step(intent: Any) -> None:
+                if (
+                    intent.reset_source_session != transaction.reset_source_session
+                    or intent.reset_transaction_id != transaction.reset_transaction_id
+                ):
+                    raise TailRLCollectionProtocolError("env RESET intent identity differs from its reservation")
+                if intent.sequence in observation_refs:
+                    raise TailRLCollectionProtocolError("env emitted a duplicate RESET source sequence")
+                observation_refs[intent.sequence] = self._write_reset_observation_artifact(
+                    intent.observation,
+                    identity,
+                )
+
+            def _after_reset_step(intent: Any, raw_ack: Mapping[str, Any]) -> None:
+                nonlocal last_ack
+                env_ack, command_timestamp = _validated_reset_apply_ack(
+                    raw_ack,
+                    transaction=transaction,
+                    expected_active_sides=tuple(self._cfg.tailrl_piper_active_sides),
+                )
+                bridge_ack = env_ack["bridge"]
+                if bridge_ack.get("reset_source_sequence") != intent.sequence:
+                    raise TailRLCollectionProtocolError("env RESET ACK sequence differs from its intent")
+                observation_ref = observation_refs.pop(intent.sequence, None)
+                if observation_ref is None:
+                    raise TailRLCollectionProtocolError("RESET ACK has no durable pre-command observation")
+                session.record_reset_step(
+                    transaction,
+                    observation_timestamp=float(intent.observation_timestamp),
+                    command_timestamp=command_timestamp,
+                    action=intent.action,
+                    observation_ref=observation_ref,
+                    reset_ack_metadata=env_ack,
+                    reset_input_conversion=intent.input_conversion,
+                    reset_start_qpos=(intent.observation.get("qpos") if intent.sequence == 1 else None),
+                    reset_step_timing={
+                        "schema_version": "tailrl_reset_step_timing_v1",
+                        "target_control_rate_hz": 50,
+                        "scheduled_publish_monotonic_seconds": intent.scheduled_publish_monotonic_seconds,
+                        "publish_monotonic_seconds": env_ack["publish_monotonic_seconds"],
+                        "ack_receipt_monotonic_seconds": env_ack["ack_receipt_monotonic_seconds"],
+                        "schedule_overrun_seconds": max(
+                            0.0,
+                            env_ack["publish_monotonic_seconds"] - intent.scheduled_publish_monotonic_seconds,
+                        ),
+                    },
+                )
+                last_ack = bridge_ack
+
+            with self._env_lock:
+                self._env.reset(
+                    reset_transaction={
+                        "reset_transaction_id": transaction.reset_transaction_id,
+                        "attempt_number": transaction.attempt_number,
+                        "reset_config_id": transaction.reset_config_id,
+                        "reset_config_hash": transaction.reset_config_hash,
+                        "bridge_epoch": transaction.bridge_epoch,
+                        "reset_source_session": transaction.reset_source_session,
+                    },
+                    before_reset_step=_before_reset_step,
+                    after_reset_step=_after_reset_step,
+                )
+            if observation_refs:
+                raise TailRLCollectionProtocolError("RESET returned with unpublished/unacknowledged observations")
+            if last_ack is None or last_ack.get("final") is not True:
+                raise TailRLCollectionProtocolError("RESET returned without an exact final ACK")
+            final_source_sequence = int(last_ack["reset_source_sequence"])
+            final_bridge_sequence = int(last_ack["bridge_command_sequence"])
+            final_action = last_ack["applied_action"]
+            bridge_completion = complete_bridge_reset(
+                final_reset_source_sequence=final_source_sequence,
+                final_bridge_command_sequence=final_bridge_sequence,
+                final_action=final_action,
+            )
+            self._piper_policy_paused = True
+            completion_timestamp = bridge_completion.get("completed_at")
+            session.complete_reset(
+                transaction,
+                final_source_sequence=final_source_sequence,
+                final_bridge_command_sequence=final_bridge_sequence,
+                final_action=final_action,
+                reset_config_hash=transaction.reset_config_hash,
+                bridge_epoch=transaction.bridge_epoch,
+                timestamp=completion_timestamp,
+            )
+            reset_completed = True
+
+            if not self._resume_piper_policy_with_current_pose(
+                "reserved RESET completed",
+                reset_transaction=transaction,
+                reset_identity=identity,
+            ):
+                raise RuntimeError("Piper bridge could not durably resume after RESET")
+            # This observation is captured only after the exact seed write and
+            # its durable resume proof.  It is the first valid rollout state.
+            activation_stage = "fresh_observation"
+            with self._env_lock:
+                post_ready_observation = self._env.get_observation()
+            activation_stage = "handler_reset"
+            with self._handler_lock:
+                self._handler.reset()
+            activation_stage = "attempt_activation"
+            attempt = session.begin_reserved_attempt(
+                identity,
+                reset_confirmed=True,
+                confirmed_by=confirmed_by,
+            )
+            self._store_latest_obs(post_ready_observation)
+            return attempt, post_ready_observation
+        except Exception as exc:
+            if transaction is None:
+                with contextlib.suppress(Exception):
+                    session.fail_reserved_attempt(identity, error=str(exc))
+            elif reset_completed:
+                fail_activation = getattr(session, "fail_policy_resume_after_reset", None)
+                if callable(fail_activation):
+                    with contextlib.suppress(Exception):
+                        fail_activation(transaction, error=str(exc), stage=activation_stage)
+                hold = getattr(self._controller_adapter, "hold", None)
+                if callable(hold):
+                    with contextlib.suppress(Exception):
+                        hold(f"post-RESET activation failed: {exc}")
+            else:
+                fail_bridge_reset = getattr(self._controller_adapter, "fail_reset", None)
+                bridge_failed_closed = False
+                if callable(fail_bridge_reset):
+                    try:
+                        fail_bridge_reset(str(exc))
+                        bridge_failed_closed = True
+                    except Exception:  # noqa: BLE001 - fall through to connection-level hold
+                        pass
+                if not bridge_failed_closed:
+                    hold = getattr(self._controller_adapter, "hold", None)
+                    if callable(hold):
+                        with contextlib.suppress(Exception):
+                            hold(f"RESET failed: {exc}")
+                with contextlib.suppress(Exception):
+                    session.fail_reset(transaction, error=str(exc))
+            if self._uses_piper_bridge_controller() and not self._controller_held:
+                self._latch_piper_controller_unusable(f"RESET transaction failed: {exc}")
+            self._running.clear()
+            raise
 
     def _independent_controller_may_own_motion(self) -> bool:
         session = self._tailrl_session
@@ -1952,6 +2349,12 @@ class EvalRunner:
     def request_tailrl_takeover(self) -> None:
         session = self._require_tailrl_session()
         with self._command_boundary_lock:
+            if not self._running.is_set():
+                self._on_event(
+                    "error",
+                    {"msg": "Resume the rollout before requesting HUMAN takeover."},
+                )
+                return
             if self._piper_policy_paused:
                 self._on_event(
                     "error",
@@ -2101,8 +2504,6 @@ class EvalRunner:
                 return
         if self._thread is None or not self._thread.is_alive():
             with self._command_boundary_lock:
-                if not self._resume_piper_policy_with_current_pose("new TailRL attempt"):
-                    return
                 self._cfg.tailrl_group_id = group_id
                 self._cfg.tailrl_reset_config_id = reset_config_id
                 self._cfg.tailrl_reset_confirmed = reset_confirmed
@@ -2223,32 +2624,14 @@ class EvalRunner:
                     with self._command_boundary_lock:
                         if session.snapshot().attempt_active:
                             raise RuntimeError("end the active attempt before starting a new one")
-                        if not self._resume_piper_policy_with_current_pose("new TailRL attempt"):
-                            raise RuntimeError("Piper bridge could not safely resume for the new attempt")
-                        self._assert_piper_policy_ready()
+                        self._assert_piper_reset_ready()
                         identity = session.reserve_attempt(
                             group_id=payload["group_id"],
                             initial_config_id=payload["initial_config_id"],
                             initial_config_metadata=payload.get("initial_config_metadata"),
                         )
-                        try:
-                            with self._env_lock:
-                                reset_result = self._env.reset()
-                                reset_obs = getattr(reset_result, "observation", None) or self._env.get_observation()
-                            self._assert_piper_policy_ready()
-                            # Mode handlers carry episode-local trajectory,
-                            # subtask and subgoal state.  Reset it only after
-                            # the physical reset succeeds, before the reserved
-                            # attempt becomes active.
-                            with self._handler_lock:
-                                self._handler.reset()
-                        except Exception as exc:
-                            session.fail_reserved_attempt(identity, error=str(exc))
-                            if self._uses_piper_bridge_controller() and not self._controller_held:
-                                self._pause_piper_policy("new-attempt reset failed")
-                            raise
-                        self._store_latest_obs(reset_obs)
-                        attempt = session.begin_reserved_attempt(
+                        attempt, _ = self._execute_reserved_tailrl_reset(
+                            session,
                             identity,
                             reset_confirmed=payload["reset_confirmed"],
                             confirmed_by=payload["confirmed_by"],
@@ -2320,6 +2703,18 @@ class EvalRunner:
     def request_reset(self) -> None:
         if self._env is None:
             self._on_event("error", {"msg": "Cannot reset: not connected. Click Connect first."})
+            return
+        tailrl_collection_active = bool(
+            getattr(getattr(self, "_cfg", None), "tailrl_collection", False) and self._tailrl_session is not None
+        )
+        if tailrl_collection_active:
+            self._on_event(
+                "error",
+                {
+                    "msg": "Standalone return-to-zero is disabled during TailRL collection. End the attempt, "
+                    "then reserve a new attempt so every RESET command has an identity and durable audit."
+                },
+            )
             return
         running = self._thread is not None and self._thread.is_alive()
         if running:
@@ -2614,6 +3009,60 @@ class EvalRunner:
         )
         return reference.to_dict()
 
+    def _write_reset_observation_artifact(
+        self,
+        raw_obs: Mapping[str, Any],
+        identity: Any,
+    ) -> dict[str, Any]:
+        """Persist the exact pre-command observation for one RESET write."""
+
+        session = self._require_tailrl_session()
+        store = self._tailrl_observation_store
+        if store is None:
+            raise TailRLCollectionProtocolError("TailRL lossless observation store is unavailable during RESET")
+        capture_timing = self._tailrl_capture_timing(raw_obs)
+        with self._handler_lock:
+            payload = self._handler.build_obs(dict(raw_obs), self._runtime)
+        if "capture_timing" in payload:
+            raise TailRLCollectionProtocolError(
+                "capture_timing is audit-only and must not enter the RESET model payload"
+            )
+        reference = store.write(
+            payload,
+            kind=f"reset_control_{identity.episode_id}",
+            inference_index=session.state_machine.next_command_id,
+            identity=identity.log_context(),
+            audit_metadata={"capture_timing": capture_timing},
+        )
+        return reference.to_dict()
+
+    def _write_policy_resume_observation_artifact(
+        self,
+        raw_obs: Mapping[str, Any],
+        identity: Any,
+    ) -> dict[str, Any]:
+        """Persist the current-pose observation used to derive a resume seed."""
+
+        session = self._require_tailrl_session()
+        store = self._tailrl_observation_store
+        if store is None:
+            raise TailRLCollectionProtocolError("TailRL lossless observation store is unavailable during resume")
+        capture_timing = self._tailrl_capture_timing(raw_obs)
+        with self._handler_lock:
+            payload = self._handler.build_obs(dict(raw_obs), self._runtime)
+        if "capture_timing" in payload:
+            raise TailRLCollectionProtocolError(
+                "capture_timing is audit-only and must not enter the resume-seed model payload"
+            )
+        reference = store.write(
+            payload,
+            kind=f"policy_resume_seed_{identity.episode_id}",
+            inference_index=session.state_machine.next_command_id,
+            identity=identity.log_context(),
+            audit_metadata={"capture_timing": capture_timing},
+        )
+        return reference.to_dict()
+
     @staticmethod
     def _boundary_cam_high(payload: Mapping[str, Any]) -> np.ndarray:
         images = payload.get("images")
@@ -2844,6 +3293,7 @@ class EvalRunner:
                 return _validated_policy_apply_ack(
                     ack,
                     expected_active_sides=tuple(self._cfg.tailrl_piper_active_sides),
+                    expected_action=action,
                     previous=previous_ack,
                 )
         return True
@@ -3079,23 +3529,24 @@ class EvalRunner:
                     )
                 try:
                     with self._command_boundary_lock:
-                        self._assert_piper_policy_ready()
-                        with self._env_lock:
-                            self._env.reset()
-                        self._assert_piper_policy_ready()
-                except Exception as exc:
-                    if self._tailrl_session is not None and reserved_identity is not None:
-                        self._tailrl_session.fail_reserved_attempt(
-                            reserved_identity,
-                            error=str(exc),
-                        )
+                        if self._tailrl_session is None:
+                            self._assert_piper_policy_ready()
+                            with self._env_lock:
+                                reset_result = self._env.reset()
+                                reset_obs = getattr(reset_result, "observation", None) or self._env.get_observation()
+                            self._assert_piper_policy_ready()
+                            self._store_latest_obs(reset_obs)
+                        else:
+                            self._assert_piper_reset_ready()
+                            attempt, _ = self._execute_reserved_tailrl_reset(
+                                self._tailrl_session,
+                                reserved_identity,
+                                reset_confirmed=self._cfg.tailrl_reset_confirmed,
+                                confirmed_by=self._cfg.tailrl_reset_confirmed_by,
+                            )
+                except Exception:
                     raise
                 if self._tailrl_session is not None:
-                    attempt = self._tailrl_session.begin_reserved_attempt(
-                        reserved_identity,
-                        reset_confirmed=self._cfg.tailrl_reset_confirmed,
-                        confirmed_by=self._cfg.tailrl_reset_confirmed_by,
-                    )
                     self._emit_tailrl_status(f"Attempt {attempt} started from confirmed reset config.")
                 episode_started = True
                 self._on_event("episode_start", {})
@@ -3151,6 +3602,15 @@ class EvalRunner:
                 if self._reset_evt.is_set():
                     with self._command_boundary_lock:
                         self._reset_evt.clear()
+                        if self._tailrl_session is not None:
+                            self._on_event(
+                                "error",
+                                {
+                                    "msg": "Queued standalone return-to-zero was rejected during TailRL; "
+                                    "start a reserved attempt to run audited RESET."
+                                },
+                            )
+                            continue
                         if self._controller_held or self._independent_controller_may_own_motion():
                             self._hold_independent_controller("queued physical reset reached HUMAN control")
                             self._on_event(

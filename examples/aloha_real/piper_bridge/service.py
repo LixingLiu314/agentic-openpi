@@ -33,11 +33,29 @@ class HardwareSnapshot(Protocol):
     policy_action_timestamp: Optional[float]
     policy_source_sequence: Optional[int]
     policy_source_session: Optional[str]
+    reset_action: Optional[Tuple[float, ...]]
+    reset_action_timestamp: Optional[float]
+    reset_source_sequence: Optional[int]
+    reset_source_session: Optional[str]
+    reset_transaction_id: Optional[str]
+    reset_attempt_number: Optional[int]
+    reset_config_id: Optional[str]
+    reset_config_hash: Optional[str]
+    reset_bridge_epoch: Optional[str]
+    reset_final: Optional[bool]
+    bridge_session_id: str
+    puppet_command_session_id: str
     master_feedback: Mapping[str, MasterFeedback]
     puppet_feedback: Mapping[str, PuppetFeedback]
 
 
 class HardwareBackend(Protocol):
+    @property
+    def bridge_session_id(self) -> str: ...
+
+    @property
+    def puppet_command_session_id(self) -> str: ...
+
     def validate_ready(self, now: Optional[float] = None) -> None: ...
 
     def refresh(self) -> HardwareSnapshot: ...
@@ -51,6 +69,9 @@ class HardwareBackend(Protocol):
 
     @property
     def last_policy_applied_metadata(self) -> Optional[Mapping[str, Any]]: ...
+
+    @property
+    def last_reset_applied_metadata(self) -> Optional[Mapping[str, Any]]: ...
 
     def fail_closed(self, reason: str = "") -> None: ...
 
@@ -126,6 +147,10 @@ class BridgeService:
         try:
             if not self._client.connected:
                 raise BridgeServiceError("openpi client is not connected")
+            self._core.bind_bridge_epoch(
+                self._hardware.bridge_session_id,
+                self._hardware.puppet_command_session_id,
+            )
             deadline = now + self._config.hardware_ready_timeout_seconds
             while True:
                 snapshot = self._hardware.refresh()
@@ -193,6 +218,7 @@ class BridgeService:
                         self._hardware.last_apply_metadata,
                         self._hardware.last_policy_applied_metadata,
                         self._clock(),
+                        reset_applied_metadata=self._hardware.last_reset_applied_metadata,
                     )
                     pending_replies.extend(apply_messages)
 
@@ -259,6 +285,10 @@ class BridgeService:
             )
 
     def _ingest_snapshot(self, snapshot: HardwareSnapshot) -> None:
+        self._core.bind_bridge_epoch(
+            snapshot.bridge_session_id,
+            snapshot.puppet_command_session_id,
+        )
         if snapshot.policy_action is not None:
             if snapshot.policy_action_timestamp is None:
                 raise BridgeServiceError("hardware snapshot omitted policy_action_timestamp")
@@ -272,6 +302,47 @@ class BridgeService:
             )
         elif snapshot.policy_source_session is not None or snapshot.policy_source_sequence is not None:
             raise BridgeServiceError("hardware snapshot exposed a policy source token without an action")
+        if snapshot.reset_action is not None:
+            required = (
+                snapshot.reset_action_timestamp,
+                snapshot.reset_source_sequence,
+                snapshot.reset_source_session,
+                snapshot.reset_transaction_id,
+                snapshot.reset_attempt_number,
+                snapshot.reset_config_id,
+                snapshot.reset_config_hash,
+                snapshot.reset_bridge_epoch,
+                snapshot.reset_final,
+            )
+            if any(value is None for value in required):
+                raise BridgeServiceError("hardware snapshot omitted RESET source metadata")
+            self._core.set_reset_action(
+                snapshot.reset_action,
+                snapshot.reset_action_timestamp,
+                reset_source_session=snapshot.reset_source_session,
+                reset_transaction_id=snapshot.reset_transaction_id,
+                reset_source_sequence=snapshot.reset_source_sequence,
+                attempt_number=snapshot.reset_attempt_number,
+                reset_config_id=snapshot.reset_config_id,
+                reset_config_hash=snapshot.reset_config_hash,
+                bridge_epoch=snapshot.reset_bridge_epoch,
+                final=snapshot.reset_final,
+            )
+        elif any(
+            value is not None
+            for value in (
+                snapshot.reset_action_timestamp,
+                snapshot.reset_source_sequence,
+                snapshot.reset_source_session,
+                snapshot.reset_transaction_id,
+                snapshot.reset_attempt_number,
+                snapshot.reset_config_id,
+                snapshot.reset_config_hash,
+                snapshot.reset_bridge_epoch,
+                snapshot.reset_final,
+            )
+        ):
+            raise BridgeServiceError("hardware snapshot exposed RESET metadata without an action")
         for side, feedback in snapshot.master_feedback.items():
             self._core.update_master_feedback(side, feedback)
         for side, feedback in snapshot.puppet_feedback.items():

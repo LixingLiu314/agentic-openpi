@@ -16,6 +16,8 @@ from openpi.training.tailrl.piper_controller import PiperControllerConfig
 from openpi.training.tailrl.piper_controller import ReceivedBridgeMessage
 
 POLICY_SOURCE_SESSION = "tailrl_policy_source:controller-test"
+BRIDGE_EPOCH = "a" * 32
+PUPPET_COMMAND_SESSION = f"tailrl_bridge_command:{BRIDGE_EPOCH}"
 NON_POLICY_ACK_SEMANTICS = (
     "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
 )
@@ -24,6 +26,8 @@ NON_POLICY_ACK_SEMANTICS = (
 def _human_apply_metadata(*, sequence: int = 1, timestamp: float = 10.0) -> dict:
     return {
         "source": "human",
+        "bridge_session_id": BRIDGE_EPOCH,
+        "puppet_command_session_id": PUPPET_COMMAND_SESSION,
         "bridge_command_sequence": sequence,
         "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
         "driver_ack_receipt_monotonic": {"left": timestamp, "right": timestamp},
@@ -36,6 +40,8 @@ def _human_apply_metadata(*, sequence: int = 1, timestamp: float = 10.0) -> dict
 def _transition_apply_metadata(*, source: str = "hold", sequence: int = 1, timestamp: float = 10.0) -> dict:
     return {
         "source": source,
+        "bridge_session_id": BRIDGE_EPOCH,
+        "puppet_command_session_id": PUPPET_COMMAND_SESSION,
         "bridge_command_sequence": sequence,
         "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
         "driver_ack_receipt_monotonic": {"left": timestamp, "right": timestamp},
@@ -144,8 +150,12 @@ class _Transport:
                     "fault": f"client hold: {payload['reason']}",
                     "reason": payload["reason"],
                     "ack_timestamp": self.clock(),
+                    "bridge_session_id": BRIDGE_EPOCH,
+                    "puppet_command_session_id": PUPPET_COMMAND_SESSION,
                     "last_transition_sequence": transition_watermark,
                     "last_bridge_command_sequence": transition_watermark,
+                    "last_reset_source_sequence": 0,
+                    "last_reset_bridge_command_sequence": 0,
                     "hardware_fail_closed": True,
                     "ack_semantics": "hardware_fail_closed_returned_without_exception",
                     "active_sides": ["right"],
@@ -235,6 +245,11 @@ class _Transport:
             {
                 "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
                 "message_type": "status",
+                "bridge_session_id": extra.pop("bridge_session_id", BRIDGE_EPOCH),
+                "puppet_command_session_id": extra.pop(
+                    "puppet_command_session_id",
+                    PUPPET_COMMAND_SESSION,
+                ),
                 "active_sides": ["right"],
                 "phase": phase,
                 "topics": dict(self.topics),
@@ -788,6 +803,7 @@ def test_hold_is_fail_closed_idempotent_and_blocks_later_commands():
     clock = _Clock()
     transport = _Transport(clock)
     adapter = _adapter(clock, transport)
+    adapter.connect()
 
     adapter.hold("episode ended in HUMAN")
     adapter.hold("duplicate")

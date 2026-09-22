@@ -317,6 +317,16 @@ def test_transition_and_reset_commands_never_become_correction_supervision() -> 
     assert transition_out.intervention_id == last_human.intervention_id
     assert transition_out.correction_valid is False
     machine.confirm_state_change(reset_request.request_id, effective_at=3.2, effective_command_seq=3)
+    reserved = machine.reserve_attempt_number()
+    transaction = machine.begin_reset(
+        attempt_number=reserved,
+        reset_transaction_id="reset:" + "a" * 64,
+        reset_config_id="fixture-b",
+        reset_config_hash="b" * 64,
+        bridge_epoch="c" * 32,
+        reset_source_session="reset-source-1",
+        timestamp=3.2,
+    )
     reset = machine.record_command(
         command_id=3,
         observation_timestamp=3.2,
@@ -326,6 +336,93 @@ def test_transition_and_reset_commands_never_become_correction_supervision() -> 
     )
     assert reset.correction_valid is False
     assert reset.correction_exclusion_reason == "reset_control"
+    completion = machine.complete_reset(
+        transaction,
+        final_source_sequence=1,
+        final_bridge_command_sequence=9,
+        final_action="scene-reset",
+        completed_at=3.4,
+    )
+    assert completion.final_command_id == 3
+
+
+def test_reset_reservation_failure_latches_stopped_and_activation_requires_completion() -> None:
+    machine = _intervention.InterventionStateMachine()
+    first = machine.reserve_attempt_number()
+    assert first == machine.attempt_number == 1
+    machine.fail_reserved_attempt(first)
+    assert machine.state is _intervention.ControlState.STOPPED
+    with pytest.raises(RuntimeError, match="failure is latched"):
+        machine.reserve_attempt_number()
+
+    machine = _intervention.InterventionStateMachine()
+    second = machine.reserve_attempt_number()
+    assert second == 1
+    transaction = machine.begin_reset(
+        attempt_number=second,
+        reset_transaction_id="reset:" + "d" * 64,
+        reset_config_id="fixture-b",
+        reset_config_hash="e" * 64,
+        bridge_epoch="f" * 32,
+        reset_source_session="reset-source-2",
+        timestamp=1.0,
+    )
+    with pytest.raises(RuntimeError, match="completed RESET"):
+        machine.start_reserved_attempt(second, timestamp=1.1)
+
+    command = machine.record_command(
+        observation_timestamp=1.1,
+        command_timestamp=1.2,
+        control_source="reset",
+        executed_action=[0.0] * 14,
+    )
+    completion = machine.complete_reset(
+        transaction,
+        final_source_sequence=1,
+        final_bridge_command_sequence=1,
+        final_action=[0.0] * 14,
+        completed_at=1.3,
+    )
+    assert completion.final_command_id == command.command_id == 0
+    machine.record_policy_resumed_after_reset(
+        transaction,
+        policy_source_session="tailrl_policy_source:test",
+        policy_source_sequence=1,
+        publish_monotonic_seconds=1.31,
+        ack_receipt_monotonic_seconds=1.32,
+        bridge_command_sequence=2,
+        policy_apply_ack={"exact": "test-ack"},
+        seed_action=[0.0] * 14,
+        pre_seed_qpos=[0.0] * 14,
+        pre_seed_observation_ref={"exact": "test-ref"},
+        recorded_at=1.33,
+    )
+    generation = machine.start_reserved_attempt(second, timestamp=1.4)
+    assert generation == machine.generation_token
+    assert machine.attempt_number == 1
+    assert machine.attempt_active
+    assert machine.state is _intervention.ControlState.POLICY
+
+
+def test_failed_reset_spends_attempt_number_and_cannot_activate() -> None:
+    machine = _intervention.InterventionStateMachine()
+    attempt = machine.reserve_attempt_number()
+    transaction = machine.begin_reset(
+        attempt_number=attempt,
+        reset_transaction_id="reset:" + "1" * 64,
+        reset_config_id="fixture-a",
+        reset_config_hash="2" * 64,
+        bridge_epoch="3" * 32,
+        reset_source_session="reset-source",
+        timestamp=1.0,
+    )
+    failure = machine.fail_reset(transaction, error="driver fault", failed_at=1.1)
+    assert failure.transaction.attempt_number == 1
+    with pytest.raises(ValueError, match="reserved attempt number"):
+        machine.start_reserved_attempt(attempt, timestamp=1.2)
+    assert machine.state is _intervention.ControlState.STOPPED
+    with pytest.raises(RuntimeError, match="failure is latched"):
+        machine.reserve_attempt_number()
 
 
 def test_end_event_is_not_an_intervention_and_does_not_overwrite_first_human_boundary() -> None:

@@ -10,6 +10,8 @@ from openpi.training.tailrl.observation_codec import LosslessObservationStore
 from openpi.training.tailrl.observation_codec import ObservationArtifactCodecError
 from openpi.training.tailrl.observation_codec import ObservationArtifactIntegrityError
 from openpi.training.tailrl.observation_codec import ObservationArtifactMissingError
+from openpi.training.tailrl.observation_codec import reset_control_artifact_kind
+from openpi.training.tailrl.observation_codec import validate_reset_control_reference
 
 
 def _payload() -> dict:
@@ -191,3 +193,28 @@ def test_audit_metadata_must_be_strict_json(tmp_path) -> None:
             identity=_identity(),
             audit_metadata={"bad": float("nan")},
         )
+
+
+def test_reset_reference_is_bound_to_episode_and_global_command_id(tmp_path) -> None:
+    store = LosslessObservationStore(tmp_path)
+    kind = reset_control_artifact_kind(_identity()["episode_id"])
+    reference = store.write(
+        _payload(),
+        kind=kind,
+        inference_index=17,
+        identity=_identity(),
+        audit_metadata={"reset_transaction_id": "reset:" + "a" * 64},
+    )
+
+    assert (
+        validate_reset_control_reference(
+            reference,
+            episode_id=_identity()["episode_id"],
+            command_id=17,
+        )
+        == reference
+    )
+    with pytest.raises(ObservationArtifactCodecError, match="artifact kind"):
+        validate_reset_control_reference(reference, episode_id="other-episode", command_id=17)
+    with pytest.raises(ObservationArtifactCodecError, match="does not match command_id"):
+        validate_reset_control_reference(reference, episode_id=_identity()["episode_id"], command_id=18)

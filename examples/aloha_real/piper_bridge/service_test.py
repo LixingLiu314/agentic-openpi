@@ -42,6 +42,18 @@ class _Snapshot:
     puppet_feedback: dict
     policy_source_session: str | None = None
     policy_source_sequence: int | None = None
+    reset_action: tuple[float, ...] | None = None
+    reset_action_timestamp: float | None = None
+    reset_source_sequence: int | None = None
+    reset_source_session: str | None = None
+    reset_transaction_id: str | None = None
+    reset_attempt_number: int | None = None
+    reset_config_id: str | None = None
+    reset_config_hash: str | None = None
+    reset_bridge_epoch: str | None = None
+    reset_final: bool | None = None
+    bridge_session_id: str = "a" * 32
+    puppet_command_session_id: str = f"tailrl_bridge_command:{'a' * 32}"
 
 
 class _Hardware:
@@ -55,7 +67,16 @@ class _Hardware:
         self.policy_ack_updates = 0
         self._last_apply_metadata = None
         self._last_policy_applied_metadata = None
+        self._last_reset_applied_metadata = None
         self._policy_snapshot_consumed = False
+
+    @property
+    def bridge_session_id(self):
+        return "a" * 32
+
+    @property
+    def puppet_command_session_id(self):
+        return f"tailrl_bridge_command:{'a' * 32}"
 
     def validate_ready(self, now=None) -> None:
         self.events.append(("validate", now))
@@ -75,20 +96,22 @@ class _Hardware:
         if self.apply_error is not None:
             raise self.apply_error
         self.command_sequence += 1
-        is_policy = intent.source == "policy"
+        writes_master = intent.source in ("policy", "reset")
         receipts = {"left": 10.0 + self.command_sequence, "right": 10.5 + self.command_sequence}
         semantics = (
             "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
-            if is_policy
+            if writes_master
             else "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
         )
         self._last_apply_metadata = {
             "source": intent.source,
+            "bridge_session_id": self.bridge_session_id,
+            "puppet_command_session_id": self.puppet_command_session_id,
             "bridge_command_sequence": self.command_sequence,
             "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
             "driver_ack_receipt_monotonic": receipts,
-            "active_master_sides": ["right"] if is_policy else [],
-            "master_jointctrl_returned": is_policy,
+            "active_master_sides": ["right"] if writes_master else [],
+            "master_jointctrl_returned": writes_master,
             "ack_semantics": semantics,
         }
         token = (intent.policy_source_session, intent.policy_source_sequence)
@@ -98,10 +121,10 @@ class _Hardware:
                 self._last_policy_applied_metadata["policy_source_session"],
                 self._last_policy_applied_metadata["policy_source_sequence"],
             )
-        if is_policy and token != previous:
+        if intent.source == "policy" and token != previous:
             self.policy_ack_updates += 1
             self._last_policy_applied_metadata = {
-                "schema_version": "tailrl_policy_applied_v1",
+                "schema_version": "tailrl_policy_applied_v2",
                 "policy_source_session": intent.policy_source_session,
                 "policy_source_sequence": intent.policy_source_sequence,
                 "bridge_session_id": "a" * 32,
@@ -111,6 +134,7 @@ class _Hardware:
                 "driver_ack_receipt_monotonic": receipts,
                 "active_master_sides": ["right"],
                 "master_jointctrl_returned": True,
+                "applied_action": list(intent.action),
                 "ack_semantics": semantics,
             }
 
@@ -121,6 +145,10 @@ class _Hardware:
     @property
     def last_policy_applied_metadata(self):
         return self._last_policy_applied_metadata
+
+    @property
+    def last_reset_applied_metadata(self):
+        return self._last_reset_applied_metadata
 
     def fail_closed(self, reason="") -> None:
         self.events.append(("fail_closed", reason))
@@ -269,11 +297,17 @@ class _CoreWithHumanTick:
         self.config = SimpleNamespace(servo_rate_hz=100.0)
         self.fault = ""
 
+    def bind_bridge_epoch(self, bridge_session_id, puppet_command_session_id):
+        del bridge_session_id, puppet_command_session_id
+
     def status_message(self, now):
         return {"message_type": "status", "phase": "human", "status_timestamp": now}
 
     def set_policy_action(self, action, timestamp, source_session, source_sequence):
         del action, timestamp, source_session, source_sequence
+
+    def set_reset_action(self, *args, **kwargs):
+        del args, kwargs
 
     def update_master_feedback(self, side, feedback):
         del side, feedback
@@ -294,8 +328,16 @@ class _CoreWithHumanTick:
             outbound_messages=(),
         )
 
-    def confirm_hardware_apply(self, intent, apply_metadata, policy_applied_metadata, now):
-        del intent, policy_applied_metadata
+    def confirm_hardware_apply(
+        self,
+        intent,
+        apply_metadata,
+        policy_applied_metadata,
+        now,
+        *,
+        reset_applied_metadata=None,
+    ):
+        del intent, policy_applied_metadata, reset_applied_metadata
         return (
             {
                 "message_type": "commit_ack",
@@ -339,8 +381,16 @@ class _CoreWithResumeTick(_CoreWithHumanTick):
             outbound_messages=({"message_type": "status", "phase": "policy_resuming", "status_timestamp": now},),
         )
 
-    def confirm_hardware_apply(self, intent, apply_metadata, policy_applied_metadata, now):
-        del intent, apply_metadata, policy_applied_metadata
+    def confirm_hardware_apply(
+        self,
+        intent,
+        apply_metadata,
+        policy_applied_metadata,
+        now,
+        *,
+        reset_applied_metadata=None,
+    ):
+        del intent, apply_metadata, policy_applied_metadata, reset_applied_metadata
         return ({"message_type": "status", "phase": "policy", "status_timestamp": now},)
 
 

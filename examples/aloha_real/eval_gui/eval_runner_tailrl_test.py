@@ -29,6 +29,7 @@ from openpi.training.tailrl.collection import JsonlCollectionLogger
 from openpi.training.tailrl.collection import MockControllerAdapter
 from openpi.training.tailrl.collection import TailRLCollectionSession
 from openpi.training.tailrl.collection import UnavailableControllerAdapter
+from openpi.training.tailrl.collection import canonical_reset_config_hash
 from openpi.training.tailrl.intervention import ControlState
 from openpi.training.tailrl.intervention import EndReason
 from openpi.training.tailrl.observation_codec import LosslessObservationStore
@@ -39,11 +40,11 @@ _POLICY_SESSION = "tailrl_policy_source:runner-test"
 _POLICY_ACK_SEMANTICS = "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
 
 
-def _policy_ack(sequence: int, *, active_sides=("right",)) -> dict:
+def _policy_ack(sequence: int, *, active_sides=("right",), action=None) -> dict:
     published = 1.0 + sequence * 0.1
     received = published + 0.01
     bridge = {
-        "schema_version": "tailrl_policy_applied_v1",
+        "schema_version": "tailrl_policy_applied_v2",
         "policy_source_session": _POLICY_SESSION,
         "policy_source_sequence": sequence,
         "bridge_session_id": "a" * 32,
@@ -53,6 +54,7 @@ def _policy_ack(sequence: int, *, active_sides=("right",)) -> dict:
         "driver_ack_receipt_monotonic": {"left": 10.0 + sequence, "right": 10.1 + sequence},
         "active_master_sides": list(active_sides),
         "master_jointctrl_returned": True,
+        "applied_action": list(np.zeros(14) if action is None else action),
         "ack_semantics": _POLICY_ACK_SEMANTICS,
     }
     return {
@@ -245,7 +247,7 @@ class _CommandBoundaryEnv:
         if self.release_step is not None and not self.release_step.wait(timeout=2.0):
             raise AssertionError("test did not release the blocked command")
         self._policy_sequence += 1
-        self.last_command_ack_metadata = _policy_ack(self._policy_sequence)
+        self.last_command_ack_metadata = _policy_ack(self._policy_sequence, action=action)
 
     def reset(self) -> None:
         self.resets += 1
@@ -465,7 +467,7 @@ def test_first_human_boundary_can_be_scored_while_physical_episode_continues(tmp
         wall_clock=lambda: 100.0,
         debounce_seconds=0.0,
     )
-    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    _activate_audited_session(session, clock)
 
     session.request_takeover(timestamp=clock.advance())
     controller.acknowledge_next(
@@ -477,7 +479,7 @@ def test_first_human_boundary_can_be_scored_while_physical_episode_continues(tmp
         .write(
             {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
             kind="autonomous_boundary_round-1/episode-0000",
-            inference_index=0,
+            inference_index=session.state_machine.next_command_id,
             identity=session.current_identity.log_context(),
         )
         .to_dict()
@@ -561,7 +563,7 @@ def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_pa
             .write(
                 {"images": {"cam_high": np.zeros((3, 2, 2), dtype=np.uint8)}, "state": np.zeros(14)},
                 kind="autonomous_boundary_round-1/episode-0000",
-                inference_index=0,
+                inference_index=session.state_machine.next_command_id,
                 identity=session.current_identity.log_context(),
             )
             .to_dict()
@@ -575,7 +577,7 @@ def test_runner_holds_commands_from_request_until_controller_confirmation(tmp_pa
     assert boundary_capture_count == 1
     assert runner._tailrl_transition_hold_evt.is_set()
     assert session.snapshot().state.value == "transition"
-    assert session.state_machine.next_command_id == 0
+    assert session.state_machine.next_command_id == 1
 
     controller.acknowledge_next(
         effective_at=2.0,
@@ -787,86 +789,6 @@ def test_piper_policy_end_is_recoverable_pause_not_irreversible_hold() -> None:
     assert runner._tailrl_requests.get_nowait() == ("end", {"reason": EndReason.FAILURE})
     assert env.actions == []
     assert session.records == []
-
-
-def test_each_same_connection_new_attempt_resets_handler_episode_state() -> None:
-    class _Handler:
-        def __init__(self) -> None:
-            self.reset_count = 0
-            self.episode_cache = "stale"
-
-        def reset(self) -> None:
-            self.reset_count += 1
-            self.episode_cache = "fresh"
-
-    class _Session:
-        def __init__(self, handler: _Handler) -> None:
-            self.handler = handler
-            self.active = False
-            self.begin_reset_counts: list[int] = []
-
-        def snapshot(self):
-            return types.SimpleNamespace(attempt_active=self.active)
-
-        def reserve_attempt(self, **kwargs):
-            return dict(kwargs)
-
-        def fail_reserved_attempt(self, identity, *, error):
-            raise AssertionError((identity, error))
-
-        def begin_reserved_attempt(self, identity, **kwargs):
-            del identity, kwargs
-            assert self.handler.episode_cache == "fresh"
-            self.begin_reset_counts.append(self.handler.reset_count)
-            self.active = True
-            return len(self.begin_reset_counts)
-
-    class _Env:
-        def __init__(self) -> None:
-            self.reset_count = 0
-
-        def reset(self):
-            self.reset_count += 1
-            return types.SimpleNamespace(observation={"qpos": np.zeros(14), "images": {}})
-
-    handler = _Handler()
-    session = _Session(handler)
-    runner = object.__new__(EvalRunner)
-    runner._cfg = RunnerConfig(tailrl_collection=True)
-    runner._tailrl_session = session
-    runner._tailrl_requests = queue.Queue()
-    runner._command_boundary_lock = threading.RLock()
-    runner._env_lock = threading.Lock()
-    runner._handler_lock = threading.Lock()
-    runner._obs_lock = threading.Lock()
-    runner._handler = handler
-    runner._env = _Env()
-    runner._controller_adapter = _CapabilityAdapter()
-    runner._controller_held = False
-    runner._piper_policy_paused = False
-    runner._tailrl_pending_takeover_boundary_ref = None
-    runner._running = threading.Event()
-    runner._emit_tailrl_status = lambda message: None
-
-    for attempt_index in range(2):
-        handler.episode_cache = f"stale-{attempt_index}"
-        session.active = False
-        runner._tailrl_requests.put(
-            (
-                "new_attempt",
-                {
-                    "group_id": "group-a",
-                    "initial_config_id": f"fixture-{attempt_index}",
-                    "reset_confirmed": True,
-                    "confirmed_by": "operator",
-                },
-            )
-        )
-        runner._drain_tailrl_requests()
-
-    assert handler.reset_count == 2
-    assert session.begin_reset_counts == [1, 2]
-    assert runner._env.reset_count == 2
 
 
 @pytest.mark.parametrize("readiness_error", ["bridge disconnected", "bridge phase=fault"])
@@ -1734,8 +1656,194 @@ def _active_session(tmp_path) -> TailRLCollectionSession:
         wall_clock=lambda: 100.0,
         debounce_seconds=0.0,
     )
-    session.start_attempt("group-a", "fixture-a", reset_confirmed=True)
+    _activate_audited_session(session, clock)
     return session
+
+
+def _activate_audited_session(
+    session: TailRLCollectionSession,
+    clock: _Clock,
+    *,
+    group_id: str = "group-a",
+    initial_config_id: str = "fixture-a",
+) -> None:
+    identity = session.reserve_attempt(group_id=group_id, initial_config_id=initial_config_id)
+    reset_config = {
+        "initial_config_metadata": identity.initial_config_metadata,
+        "reset_pose_rad": [0.0] * 6,
+        "gripper_open_m": 0.0,
+        "move_time_seconds": 0.02,
+        "control_rate_hz": 50,
+        "action_layout": "left_joints_6_gripper_m_right_joints_6_gripper_m",
+    }
+    reset_hash = canonical_reset_config_hash(reset_config)
+    transaction = session.begin_reset(
+        identity,
+        reset_config=reset_config,
+        reset_config_hash=reset_hash,
+        bridge_epoch="a" * 32,
+        reset_source_session="runner-test-reset-source",
+        timestamp=clock(),
+    )
+    action = [0.0] * 14
+    hardware_apply = {
+        "source": "reset",
+        "bridge_session_id": transaction.bridge_epoch,
+        "puppet_command_session_id": f"tailrl_bridge_command:{transaction.bridge_epoch}",
+        "bridge_command_sequence": 1,
+        "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+        "driver_ack_receipt_monotonic": {"left": clock(), "right": clock()},
+        "active_master_sides": ["right"],
+        "master_jointctrl_returned": True,
+        "ack_semantics": _POLICY_ACK_SEMANTICS,
+    }
+    bridge_reset_ack = {
+        "schema_version": "tailrl_reset_applied_v1",
+        "reset_source_session": transaction.reset_source_session,
+        "reset_transaction_id": transaction.reset_transaction_id,
+        "reset_source_sequence": 1,
+        "attempt_number": transaction.attempt_number,
+        "reset_config_id": transaction.reset_config_id,
+        "reset_config_hash": reset_hash,
+        "bridge_epoch": transaction.bridge_epoch,
+        "bridge_command_sequence": 1,
+        "final": True,
+        "applied_action": action,
+        "hardware_apply": hardware_apply,
+    }
+    reset_ack = {
+        "schema_version": "piper_env_reset_ack_v1",
+        "reset_source_session": transaction.reset_source_session,
+        "reset_transaction_id": transaction.reset_transaction_id,
+        "reset_source_sequence": 1,
+        "publish_monotonic_seconds": clock(),
+        "ack_receipt_monotonic_seconds": clock(),
+        "bridge": bridge_reset_ack,
+    }
+    session.record_reset_step(
+        transaction,
+        observation_timestamp=clock(),
+        command_timestamp=clock(),
+        action=action,
+        observation_ref={
+            "codec_version": "tailrl_observation_npz_v1",
+            "kind": f"reset_control_{identity.episode_id}",
+            "inference_index": 0,
+            "npz_path": "reset.npz",
+            "npz_sha256": "a" * 64,
+            "manifest_path": "reset.manifest.json",
+            "manifest_sha256": "b" * 64,
+        },
+        reset_ack_metadata=reset_ack,
+        reset_input_conversion={
+            "schema_version": "piper_reset_feedback_gripper_clip_v1",
+            "left": {"raw_m": 0.0, "clipped_m": 0.0, "clipped": False},
+            "right": {"raw_m": 0.0, "clipped_m": 0.0, "clipped": False},
+        },
+        reset_start_qpos=action,
+        reset_step_timing={
+            "schema_version": "tailrl_reset_step_timing_v1",
+            "target_control_rate_hz": 50,
+            "scheduled_publish_monotonic_seconds": clock(),
+            "publish_monotonic_seconds": clock(),
+            "ack_receipt_monotonic_seconds": clock(),
+            "schedule_overrun_seconds": 0.0,
+        },
+    )
+    session.complete_reset(
+        transaction,
+        final_source_sequence=1,
+        final_bridge_command_sequence=1,
+        final_action=action,
+        reset_config_hash=reset_hash,
+        bridge_epoch=transaction.bridge_epoch,
+        timestamp=clock(),
+    )
+    policy_token = {
+        "source_session": _POLICY_SESSION,
+        "source_sequence": 1,
+        "publish_monotonic_seconds": clock(),
+    }
+    policy_bridge_ack = {
+        "schema_version": "tailrl_policy_applied_v2",
+        "policy_source_session": _POLICY_SESSION,
+        "policy_source_sequence": 1,
+        "bridge_session_id": transaction.bridge_epoch,
+        "puppet_command_session_id": f"tailrl_bridge_command:{transaction.bridge_epoch}",
+        "puppet_command_sequence": 2,
+        "driver_boot_ids": hardware_apply["driver_boot_ids"],
+        "driver_ack_receipt_monotonic": {"left": clock(), "right": clock()},
+        "active_master_sides": ["right"],
+        "master_jointctrl_returned": True,
+        "applied_action": action,
+        "ack_semantics": _POLICY_ACK_SEMANTICS,
+    }
+    policy_ack = {
+        "schema_version": "piper_env_command_ack_v1",
+        **policy_token,
+        "ack_receipt_monotonic_seconds": clock(),
+        "ack_semantics": _POLICY_ACK_SEMANTICS,
+        "bridge": policy_bridge_ack,
+    }
+    session.record_policy_resumed_after_reset(
+        transaction,
+        policy_token=policy_token,
+        policy_ack_metadata=policy_ack,
+        seed_action=action,
+        pre_seed_qpos=action,
+        pre_seed_observation_ref={
+            "codec_version": "tailrl_observation_npz_v1",
+            "kind": f"policy_resume_seed_{identity.episode_id}",
+            "inference_index": 1,
+            "npz_path": "resume.npz",
+            "npz_sha256": "c" * 64,
+            "manifest_path": "resume.manifest.json",
+            "manifest_sha256": "d" * 64,
+        },
+        timestamp=clock(),
+    )
+    session.begin_reserved_attempt(identity, reset_confirmed=True, timestamp=clock())
+
+
+def _audited_policy_conversion(
+    session: TailRLCollectionSession,
+    *,
+    action,
+    observation_timestamp: float,
+    command_timestamp: float,
+    source_sequence: int,
+) -> dict[str, object]:
+    transaction = session.state_machine.reset_transaction
+    proof = session.state_machine.policy_resume_proof
+    assert transaction is not None and proof is not None
+    applied = np.asarray(action, dtype=np.float64).tolist()
+    return {
+        "policy_apply_ack": {
+            "schema_version": "piper_env_command_ack_v1",
+            "source_session": proof.policy_source_session,
+            "source_sequence": source_sequence,
+            "publish_monotonic_seconds": observation_timestamp + 0.01,
+            "ack_receipt_monotonic_seconds": command_timestamp,
+            "ack_semantics": _POLICY_ACK_SEMANTICS,
+            "bridge": {
+                "schema_version": "tailrl_policy_applied_v2",
+                "policy_source_session": proof.policy_source_session,
+                "policy_source_sequence": source_sequence,
+                "bridge_session_id": transaction.bridge_epoch,
+                "puppet_command_session_id": f"tailrl_bridge_command:{transaction.bridge_epoch}",
+                "puppet_command_sequence": source_sequence + 1,
+                "driver_boot_ids": {"left": "1" * 32, "right": "2" * 32},
+                "driver_ack_receipt_monotonic": {
+                    "left": command_timestamp - 0.01,
+                    "right": command_timestamp - 0.005,
+                },
+                "active_master_sides": ["right"],
+                "master_jointctrl_returned": True,
+                "applied_action": applied,
+                "ack_semantics": _POLICY_ACK_SEMANTICS,
+            },
+        }
+    }
 
 
 def _artifact(tmp_path, *, inference_index: int = 0) -> dict:
@@ -1869,7 +1977,16 @@ def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path)
         source="policy",
         raw_prediction=np.zeros(14),
         executed_command=np.zeros(14),
-        action_conversion={"name": "test"},
+        action_conversion={
+            "name": "test",
+            **_audited_policy_conversion(
+                session,
+                action=np.zeros(14),
+                observation_timestamp=1.1,
+                command_timestamp=1.2,
+                source_sequence=2,
+            ),
+        },
         chunk_metadata=lean,
         observation_ref=observation_ref,
     )
@@ -1882,7 +1999,16 @@ def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path)
         source="policy",
         raw_prediction=np.ones(14),
         executed_command=np.ones(14),
-        action_conversion={"name": "test"},
+        action_conversion={
+            "name": "test",
+            **_audited_policy_conversion(
+                session,
+                action=np.ones(14),
+                observation_timestamp=1.3,
+                command_timestamp=1.4,
+                source_sequence=3,
+            ),
+        },
         chunk_metadata=lean,
         observation_ref=observation_ref,
     )
@@ -1891,7 +2017,7 @@ def test_full_trace_is_logged_once_and_control_steps_only_reference_it(tmp_path)
     records = [json.loads(line) for line in (tmp_path / "protocol.jsonl").read_text().splitlines()]
     opened = next(record for record in records if record["record_type"] == "collection_opened")
     decisions = [record for record in records if record["record_type"] == "policy_decision"]
-    steps = [record for record in records if record["record_type"] == "control_step"]
+    steps = [record for record in records if record["record_type"] == "control_step" and record["source"] == "policy"]
     cancellation = next(record for record in records if record["record_type"] == "policy_decision_cancelled")
     assert len(decisions) == 1
     assert opened["tailrl_protocol"]["sampler_version"] == "sampler-v1"
@@ -1919,7 +2045,17 @@ def test_policy_log_keeps_raw_proposal_and_flow_trace_but_records_saturated_exec
         source="policy",
         raw_prediction=raw_prediction,
         executed_command=executable,
-        action_conversion={"name": "numpy_float32", "gripper_saturation": saturation},
+        action_conversion={
+            "name": "numpy_float32",
+            "gripper_saturation": saturation,
+            **_audited_policy_conversion(
+                session,
+                action=executable,
+                observation_timestamp=1.1,
+                command_timestamp=1.2,
+                source_sequence=2,
+            ),
+        },
         chunk_metadata=lean,
         observation_ref=observation_ref,
     )
@@ -1927,7 +2063,9 @@ def test_policy_log_keeps_raw_proposal_and_flow_trace_but_records_saturated_exec
 
     records = [json.loads(line) for line in (tmp_path / "protocol.jsonl").read_text().splitlines()]
     decision = next(record for record in records if record["record_type"] == "policy_decision")
-    step = next(record for record in records if record["record_type"] == "control_step")
+    step = next(
+        record for record in records if record["record_type"] == "control_step" and record["source"] == "policy"
+    )
     assert decision["tailrl"]["flow_sde_trace"] == trace_before
     assert step["raw_prediction"][6] == pytest.approx(-0.004)
     assert step["raw_prediction"][13] == pytest.approx(0.112)

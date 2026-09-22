@@ -356,7 +356,10 @@ def _install_expected_graph(ros: _FakeRos, config: hardware.HardwareConfig) -> N
         config.puppet_ack_right: ("/tailrl_puppet_right",),
         config.policy_target_left: ("/piper_real_env_123",),
         config.policy_target_right: ("/piper_real_env_123",),
+        config.reset_target_left: ("/piper_real_env_123",),
+        config.reset_target_right: ("/piper_real_env_123",),
         config.policy_applied: (ros.node_name,),
+        config.reset_applied: (ros.node_name,),
     }
     ros.graph_subscribers = {
         config.puppet_command_left: ("/tailrl_puppet_left",),

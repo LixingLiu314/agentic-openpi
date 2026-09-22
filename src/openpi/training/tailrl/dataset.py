@@ -23,8 +23,10 @@ from pathlib import Path
 import tempfile
 from typing import Any, TypeAlias
 
+import numpy as np
 import torch
 
+from openpi.training.tailrl import collection as collection_protocol
 from openpi.training.tailrl import flow_sde
 from openpi.training.tailrl import flow_sde_codec
 from openpi.training.tailrl import observation_codec
@@ -76,6 +78,7 @@ class _CollectionContract:
     sampler_version: str
     network_action_shape: tuple[int, int]
     maximum_executed_action_shape: tuple[int, int]
+    reset_protocol_version: str | None
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,509 @@ class _TransitionHardwareAudit:
     command_timestamp: float
     executed_command: schema.JsonValue
     action_conversion: Mapping[str, Any]
+    bridge_epoch: str | None
+
+
+@dataclass(frozen=True)
+class _ResetCollectionAudit:
+    attempt_number: int
+    reset_transaction_id: str
+    reset_config: Mapping[str, Any]
+    reset_config_hash: str
+    bridge_epoch: str
+    reset_source_session: str
+    step_count: int
+    first_command_id: int
+    final_command_id: int
+    final_source_sequence: int
+    final_bridge_command_sequence: int
+    final_action: schema.JsonValue
+    driver_boot_ids: Mapping[str, str]
+    active_master_sides: tuple[str, ...]
+    policy_resume_proof: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _HumanCommitAudit:
+    line_number: int
+    intervention_id: str
+    command_timestamp: float
+    bridge_command_sequence: int
+
+
+def _action14(value: Any, *, context: str) -> list[float]:
+    try:
+        action = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{context} must be a finite 14-vector") from exc
+    if action.shape != (14,) or not np.isfinite(action).all():
+        raise ValueError(f"{context} must be a finite 14-vector")
+    return action.tolist()
+
+
+def _reset_resume_hardware_identity(reset_audit: _ResetCollectionAudit) -> tuple[int, str, int]:
+    proof = reset_audit.policy_resume_proof
+    token = proof.get("policy_token") if isinstance(proof, Mapping) else None
+    bridge = proof.get("policy_apply_ack", {}).get("bridge") if isinstance(proof, Mapping) else None
+    if not isinstance(token, Mapping) or not isinstance(
+        bridge, Mapping
+    ):  # pragma: no cover - reset validator invariant
+        raise RuntimeError("validated RESET audit has no POLICY resume hardware identity")
+    return (
+        int(proof["policy_bridge_command_sequence"]),
+        str(token["source_session"]),
+        int(token["source_sequence"]),
+    )
+
+
+def _validate_v5_human_hardware_apply(
+    value: Any,
+    *,
+    reset_audit: _ResetCollectionAudit,
+    minimum_bridge_sequence: int,
+    context: str,
+) -> tuple[dict[str, Any], int]:
+    required = {
+        "source",
+        "bridge_session_id",
+        "puppet_command_session_id",
+        "bridge_command_sequence",
+        "driver_boot_ids",
+        "driver_ack_receipt_monotonic",
+        "active_master_sides",
+        "master_jointctrl_returned",
+        "ack_semantics",
+    }
+    if not isinstance(value, Mapping) or set(value) != required or value.get("source") != "human":
+        raise ValueError(f"{context} hardware_apply has an invalid exact v5 schema/source")
+    if (
+        value.get("bridge_session_id") != reset_audit.bridge_epoch
+        or value.get("puppet_command_session_id") != f"tailrl_bridge_command:{reset_audit.bridge_epoch}"
+    ):
+        raise ValueError(f"{context} hardware_apply changes the RESET bridge epoch")
+    sequence = value.get("bridge_command_sequence")
+    if (
+        isinstance(sequence, bool)
+        or not isinstance(sequence, int)
+        or sequence <= minimum_bridge_sequence
+        or sequence > 2**32 - 1
+    ):
+        raise ValueError(f"{context} hardware_apply bridge command sequence is invalid")
+    receipts = value.get("driver_ack_receipt_monotonic")
+    if not isinstance(receipts, Mapping) or set(receipts) != {"left", "right"}:
+        raise ValueError(f"{context} hardware_apply driver receipts have an invalid schema")
+    if any(
+        isinstance(receipt, bool) or not isinstance(receipt, int | float) or not math.isfinite(receipt)
+        for receipt in receipts.values()
+    ):
+        raise ValueError(f"{context} hardware_apply driver receipts are invalid")
+    if (
+        value.get("driver_boot_ids") != reset_audit.driver_boot_ids
+        or value.get("active_master_sides") != []
+        or value.get("master_jointctrl_returned") is not False
+        or value.get("ack_semantics") != collection_protocol.PIPER_NON_POLICY_ACK_SEMANTICS
+    ):
+        raise ValueError(f"{context} hardware_apply changes boot/no-master-write evidence")
+    return dict(value), sequence
+
+
+def _validate_piper_saturation(
+    value: Any,
+    *,
+    raw_action: list[float],
+    applied_action: list[float],
+    context: str,
+) -> None:
+    required = {
+        "schema_version",
+        "indices",
+        "units",
+        "minimum_m",
+        "maximum_m",
+        "input_gripper_m",
+        "output_gripper_m",
+        "clipped",
+    }
+    if not isinstance(value, Mapping) or set(value) != required:
+        raise ValueError(f"{context} gripper_saturation has an invalid exact schema")
+    expected = list(raw_action)
+    expected[6] = min(max(expected[6], 0.0), 0.1)
+    expected[13] = min(max(expected[13], 0.0), 0.1)
+    inputs = [raw_action[6], raw_action[13]]
+    outputs = [expected[6], expected[13]]
+    if (
+        value.get("schema_version") != collection_protocol.PIPER_GRIPPER_SATURATION_SCHEMA_VERSION
+        or value.get("indices") != [6, 13]
+        or value.get("units") != "m"
+        or value.get("minimum_m") != 0.0
+        or value.get("maximum_m") != 0.1
+        or value.get("input_gripper_m") != inputs
+        or value.get("output_gripper_m") != outputs
+        or value.get("clipped") != [before != after for before, after in zip(inputs, outputs, strict=True)]
+        or applied_action != expected
+    ):
+        raise ValueError(f"{context} gripper saturation/action evidence is inconsistent")
+
+
+def _validate_v5_policy_control_step(
+    record: Mapping[str, Any],
+    *,
+    line_number: int,
+    reset_audit: _ResetCollectionAudit,
+    previous_source_sequence: int,
+    previous_bridge_sequence: int,
+) -> tuple[int, int]:
+    context = f"post-RESET POLICY control_step at JSONL line {line_number}"
+    conversion = record.get("action_conversion")
+    ack = conversion.get("policy_apply_ack") if isinstance(conversion, Mapping) else None
+    required_ack = {
+        "schema_version",
+        "source_session",
+        "source_sequence",
+        "publish_monotonic_seconds",
+        "ack_receipt_monotonic_seconds",
+        "ack_semantics",
+        "bridge",
+    }
+    if not isinstance(ack, Mapping) or set(ack) != required_ack:
+        raise ValueError(f"{context} has no exact env apply ACK")
+    _, source_session, _ = _reset_resume_hardware_identity(reset_audit)
+    source_sequence = ack.get("source_sequence")
+    published = _finite_record_timestamp(
+        ack.get("publish_monotonic_seconds"),
+        "policy_apply_ack.publish_monotonic_seconds",
+        line_number,
+    )
+    received = _finite_record_timestamp(
+        ack.get("ack_receipt_monotonic_seconds"),
+        "policy_apply_ack.ack_receipt_monotonic_seconds",
+        line_number,
+    )
+    observation_timestamp = _finite_record_timestamp(
+        record.get("observation_timestamp"),
+        "control_step.observation_timestamp",
+        line_number,
+    )
+    command_timestamp = _finite_record_timestamp(
+        record.get("command_timestamp"),
+        "control_step.command_timestamp",
+        line_number,
+    )
+    if (
+        ack.get("schema_version") != collection_protocol.POLICY_ENV_ACK_SCHEMA_VERSION
+        or ack.get("source_session") != source_session
+        or isinstance(source_sequence, bool)
+        or not isinstance(source_sequence, int)
+        or source_sequence <= previous_source_sequence
+        or observation_timestamp > published
+        or published > received
+        or not math.isclose(received, command_timestamp, rel_tol=0.0, abs_tol=1e-12)
+        or ack.get("ack_semantics") != collection_protocol.POLICY_ACK_SEMANTICS
+    ):
+        raise ValueError(f"{context} changes its source/timestamp/semantics boundary")
+    bridge = ack.get("bridge")
+    bridge_keys = {
+        "schema_version",
+        "policy_source_session",
+        "policy_source_sequence",
+        "bridge_session_id",
+        "puppet_command_session_id",
+        "puppet_command_sequence",
+        "driver_boot_ids",
+        "driver_ack_receipt_monotonic",
+        "active_master_sides",
+        "master_jointctrl_returned",
+        "applied_action",
+        "ack_semantics",
+    }
+    if not isinstance(bridge, Mapping) or set(bridge) != bridge_keys:
+        raise ValueError(f"{context} has an invalid exact bridge ACK")
+    bridge_sequence = bridge.get("puppet_command_sequence")
+    receipts = bridge.get("driver_ack_receipt_monotonic")
+    executed = _action14(record.get("executed_command"), context=f"{context} executed command")
+    raw = _action14(record.get("raw_prediction"), context=f"{context} raw policy action")
+    # EvalRunner intentionally casts the behavior-policy proposal to float32
+    # before the final actuator saturation boundary.  Reproduce that cast
+    # exactly; comparing the persisted pre-cast proposal directly would reject
+    # valid float64 model outputs at the canonical 0.1 m boundary.
+    execution_input = np.asarray(raw, dtype=np.float32).astype(np.float64).tolist()
+    saturation = conversion.get("gripper_saturation") if isinstance(conversion, Mapping) else None
+    _validate_piper_saturation(
+        saturation,
+        raw_action=execution_input,
+        applied_action=executed,
+        context=context,
+    )
+    if (
+        bridge.get("schema_version") != collection_protocol.POLICY_BRIDGE_ACK_SCHEMA_VERSION
+        or bridge.get("policy_source_session") != source_session
+        or bridge.get("policy_source_sequence") != source_sequence
+        or bridge.get("bridge_session_id") != reset_audit.bridge_epoch
+        or bridge.get("puppet_command_session_id") != f"tailrl_bridge_command:{reset_audit.bridge_epoch}"
+        or isinstance(bridge_sequence, bool)
+        or not isinstance(bridge_sequence, int)
+        or bridge_sequence <= previous_bridge_sequence
+        or bridge.get("driver_boot_ids") != reset_audit.driver_boot_ids
+        or bridge.get("active_master_sides") != list(reset_audit.active_master_sides)
+        or bridge.get("master_jointctrl_returned") is not True
+        or bridge.get("applied_action") != executed
+        or bridge.get("ack_semantics") != collection_protocol.POLICY_ACK_SEMANTICS
+        or not isinstance(receipts, Mapping)
+        or set(receipts) != {"left", "right"}
+        or any(
+            isinstance(receipt, bool)
+            or not isinstance(receipt, int | float)
+            or not math.isfinite(receipt)
+            or float(receipt) < published
+            or float(receipt) > received
+            for receipt in receipts.values()
+        )
+    ):
+        raise ValueError(f"{context} changes action/token/epoch/hardware identity")
+    return source_sequence, bridge_sequence
+
+
+def _validate_v5_human_control_step(
+    record: Mapping[str, Any],
+    *,
+    line_number: int,
+    reset_audit: _ResetCollectionAudit,
+    commit_audit: _HumanCommitAudit,
+    previous_bridge_sequence: int,
+) -> int:
+    context = f"post-RESET HUMAN control_step at JSONL line {line_number}"
+    conversion = record.get("action_conversion")
+    required = {
+        "name",
+        "layout",
+        "joint_units",
+        "gripper_units",
+        "bridge_sequence",
+        "servo_rate_hz",
+        "master_feedback_timestamps",
+        "active_sides",
+        "raw_master_action",
+        "gripper_saturation",
+        "hardware_apply",
+        "controller_command_timestamp",
+        "capture_timing",
+    }
+    if not isinstance(conversion, Mapping) or set(conversion) != required:
+        raise ValueError(f"{context} has an invalid exact action_conversion schema")
+    if (
+        conversion.get("name") != "piper_absolute_joint_and_gripper"
+        or conversion.get("layout") != collection_protocol.RESET_ACTION_LAYOUT
+        or conversion.get("joint_units") != "rad"
+        or conversion.get("gripper_units") != "m"
+        or conversion.get("active_sides") != list(reset_audit.active_master_sides)
+    ):
+        raise ValueError(f"{context} changes the Piper physical action contract")
+    sequence = conversion.get("bridge_sequence")
+    rate = conversion.get("servo_rate_hz")
+    if (
+        isinstance(sequence, bool)
+        or not isinstance(sequence, int)
+        or sequence <= 1
+        or isinstance(rate, bool)
+        or not isinstance(rate, int | float)
+        or not math.isfinite(rate)
+        or float(rate) <= 0.0
+    ):
+        raise ValueError(f"{context} has an invalid HUMAN sequence/servo rate")
+    executed = _action14(record.get("executed_command"), context=f"{context} executed command")
+    raw = _action14(conversion.get("raw_master_action"), context=f"{context} raw master action")
+    if any(not 0.0 <= raw[index] <= 0.12 for index in (6, 13)):
+        raise ValueError(f"{context} raw gripper feedback is invalid")
+    _validate_piper_saturation(
+        conversion.get("gripper_saturation"),
+        raw_action=raw,
+        applied_action=executed,
+        context=context,
+    )
+    hardware, bridge_sequence = _validate_v5_human_hardware_apply(
+        conversion.get("hardware_apply"),
+        reset_audit=reset_audit,
+        minimum_bridge_sequence=max(previous_bridge_sequence, commit_audit.bridge_command_sequence),
+        context=context,
+    )
+    observation_timestamp = _finite_record_timestamp(
+        record.get("observation_timestamp"),
+        "control_step.observation_timestamp",
+        line_number,
+    )
+    command_timestamp = _finite_record_timestamp(
+        record.get("command_timestamp"),
+        "control_step.command_timestamp",
+        line_number,
+    )
+    capture = conversion.get("capture_timing")
+    snapshot = capture.get("snapshot_monotonic_seconds") if isinstance(capture, Mapping) else None
+    feedback = conversion.get("master_feedback_timestamps")
+    receipts = hardware["driver_ack_receipt_monotonic"]
+    if (
+        not isinstance(capture, Mapping)
+        or isinstance(snapshot, bool)
+        or not isinstance(snapshot, int | float)
+        or not math.isclose(float(snapshot), observation_timestamp, rel_tol=0.0, abs_tol=1e-9)
+        or conversion.get("controller_command_timestamp") != command_timestamp
+        or observation_timestamp > command_timestamp
+        or not math.isclose(command_timestamp, max(receipts.values()), rel_tol=0.0, abs_tol=1e-12)
+        or not isinstance(feedback, Mapping)
+        or set(feedback) != set(reset_audit.active_master_sides)
+        or any(
+            isinstance(timestamp, bool)
+            or not isinstance(timestamp, int | float)
+            or not math.isfinite(timestamp)
+            or float(timestamp) > command_timestamp
+            for timestamp in feedback.values()
+        )
+    ):
+        raise ValueError(f"{context} has an invalid observation/hardware ACK boundary")
+    return bridge_sequence
+
+
+def _validate_v5_human_commit_proof(
+    value: Any,
+    *,
+    line_number: int,
+    request: Mapping[str, Any],
+    change: Mapping[str, Any],
+    transition_watermark: int,
+    reset_audit: _ResetCollectionAudit,
+) -> _HumanCommitAudit:
+    context = f"control_effective at JSONL line {line_number} HUMAN commit proof"
+    if not isinstance(value, Mapping) or set(value) != {
+        "schema_version",
+        "commit_ack",
+        "first_human_command",
+    }:
+        raise ValueError(f"{context} has an invalid exact schema")
+    if value.get("schema_version") != collection_protocol.PIPER_HUMAN_COMMIT_PROOF_SCHEMA_VERSION:
+        raise ValueError(f"{context} schema version is invalid")
+    ack = value.get("commit_ack")
+    human = value.get("first_human_command")
+    ack_keys = {
+        "protocol_version",
+        "message_type",
+        "request_id",
+        "attempt_number",
+        "target_state",
+        "requested_command_seq",
+        "intervention_id",
+        "hardware_command_timestamp",
+        "hardware_apply",
+        "human_sequence",
+        "last_transition_sequence",
+        "active_sides",
+    }
+    human_keys = {
+        "protocol_version",
+        "message_type",
+        "action",
+        "raw_master_action",
+        "gripper_saturation",
+        "hardware_command_timestamp",
+        "hardware_apply",
+        "sequence",
+        "servo_rate_hz",
+        "master_feedback_timestamps",
+        "active_sides",
+        "commit_request_id",
+        "commit_requested_command_seq",
+        "commit_intervention_id",
+    }
+    if not isinstance(ack, Mapping) or set(ack) != ack_keys:
+        raise ValueError(f"{context} commit_ack has an invalid exact schema")
+    if not isinstance(human, Mapping) or set(human) != human_keys:
+        raise ValueError(f"{context} first_human_command has an invalid exact schema")
+    expected_active_sides = list(reset_audit.active_master_sides)
+    expected_ack = {
+        "protocol_version": collection_protocol.PIPER_BRIDGE_PROTOCOL_VERSION,
+        "message_type": "commit_ack",
+        "request_id": request.get("request_id"),
+        "attempt_number": request.get("attempt_number"),
+        "target_state": "human",
+        "requested_command_seq": request.get("requested_command_seq"),
+        "intervention_id": request.get("intervention_id"),
+        "human_sequence": 1,
+        "last_transition_sequence": transition_watermark,
+        "active_sides": expected_active_sides,
+    }
+    if any(ack.get(key) != expected for key, expected in expected_ack.items()):
+        raise ValueError(f"{context} commit_ack changes request/watermark identity")
+    expected_human = {
+        "protocol_version": collection_protocol.PIPER_BRIDGE_PROTOCOL_VERSION,
+        "message_type": "human_command",
+        "sequence": 1,
+        "active_sides": expected_active_sides,
+        "commit_request_id": request.get("request_id"),
+        "commit_requested_command_seq": request.get("requested_command_seq"),
+        "commit_intervention_id": request.get("intervention_id"),
+    }
+    if any(human.get(key) != expected for key, expected in expected_human.items()):
+        raise ValueError(f"{context} first_human_command changes commit identity")
+    resume_bridge_sequence, _, _ = _reset_resume_hardware_identity(reset_audit)
+    ack_hardware, bridge_sequence = _validate_v5_human_hardware_apply(
+        ack.get("hardware_apply"),
+        reset_audit=reset_audit,
+        minimum_bridge_sequence=resume_bridge_sequence,
+        context=context,
+    )
+    human_hardware, human_bridge_sequence = _validate_v5_human_hardware_apply(
+        human.get("hardware_apply"),
+        reset_audit=reset_audit,
+        minimum_bridge_sequence=resume_bridge_sequence,
+        context=context,
+    )
+    if human_hardware != ack_hardware or human_bridge_sequence != bridge_sequence:
+        raise ValueError(f"{context} ACK and command identify different hardware writes")
+    action = _action14(human.get("action"), context=f"{context} action")
+    raw = _action14(human.get("raw_master_action"), context=f"{context} raw master action")
+    if any(not 0.0 <= raw[index] <= 0.12 for index in (6, 13)):
+        raise ValueError(f"{context} raw gripper feedback is invalid")
+    _validate_piper_saturation(
+        human.get("gripper_saturation"),
+        raw_action=raw,
+        applied_action=action,
+        context=context,
+    )
+    timestamp = _finite_record_timestamp(
+        ack.get("hardware_command_timestamp"),
+        "hardware_commit_proof.hardware_command_timestamp",
+        line_number,
+    )
+    effective_at = _finite_record_timestamp(change.get("effective_at"), "change.effective_at", line_number)
+    receipts = ack_hardware["driver_ack_receipt_monotonic"]
+    feedback = human.get("master_feedback_timestamps")
+    rate = human.get("servo_rate_hz")
+    if (
+        human.get("hardware_command_timestamp") != timestamp
+        or not math.isclose(timestamp, effective_at, rel_tol=0.0, abs_tol=1e-12)
+        or not math.isclose(timestamp, max(receipts.values()), rel_tol=0.0, abs_tol=1e-12)
+        or isinstance(rate, bool)
+        or not isinstance(rate, int | float)
+        or not math.isfinite(rate)
+        or float(rate) <= 0.0
+        or not isinstance(feedback, Mapping)
+        or set(feedback) != set(expected_active_sides)
+        or any(
+            isinstance(feedback_timestamp, bool)
+            or not isinstance(feedback_timestamp, int | float)
+            or not math.isfinite(feedback_timestamp)
+            or float(feedback_timestamp) > timestamp
+            for feedback_timestamp in feedback.values()
+        )
+    ):
+        raise ValueError(f"{context} hardware/feedback timestamp boundary is invalid")
+    intervention_id = request.get("intervention_id")
+    if not isinstance(intervention_id, str) or not intervention_id:
+        raise ValueError(f"{context} has no intervention identity")
+    return _HumanCommitAudit(
+        line_number=line_number,
+        intervention_id=intervention_id,
+        command_timestamp=timestamp,
+        bridge_command_sequence=bridge_sequence,
+    )
 
 
 @dataclass(frozen=True)
@@ -385,7 +891,16 @@ def load_collection_episodes(jsonl_path: str | os.PathLike[str]) -> tuple[schema
     records = _read_collection_records(path)
     contract = _collection_contract(records)
     _validate_global_transition_audit_sequence(records)
+    if contract.reset_protocol_version is not None:
+        _validate_global_control_command_sequence(records)
     relevant_types = {
+        "attempt_reserved",
+        "attempt_start_failed",
+        "reset_started",
+        "reset_completed",
+        "reset_failed",
+        "policy_resumed_after_reset",
+        "policy_resume_failed_after_reset",
         "attempt_started",
         "policy_decision",
         "control_requested",
@@ -489,7 +1004,7 @@ def load_collection_observations(
     *,
     observation_ref_loader: ObservationReferenceLoader | None = None,
 ) -> dict[tuple[str, int], object]:
-    """Verify and load every POLICY/HUMAN/transition observation sidecar.
+    """Verify and load every POLICY/HUMAN/TRANSITION/RESET observation sidecar.
 
     Keeping this mapping separate preserves the strict JSON schema while
     making lossless HUMAN observations available to correction FM adapters.
@@ -927,6 +1442,798 @@ def _validate_replay_distribution(trajectories: Sequence[OnPolicyTrajectory]) ->
                 )
 
 
+def _validate_policy_resume_proof(
+    record: Mapping[str, Any],
+    *,
+    line_number: int,
+    expected_common: Mapping[str, Any],
+    completion_timestamp: float,
+    final_bridge_command_sequence: int,
+    reset_boot_ids: Mapping[str, str],
+    reset_active_sides: Sequence[str],
+    episode_id: str,
+    final_command_id: int,
+) -> tuple[dict[str, Any], float]:
+    """Validate the durable exact-token POLICY barrier after RESET."""
+
+    if (
+        any(record.get(key) != value for key, value in expected_common.items())
+        or record.get("training_eligible") is not False
+        or record.get("reset_config_hash_algorithm") != "sha256"
+    ):
+        raise ValueError(
+            f"policy_resumed_after_reset at JSONL line {line_number} changes RESET identity/training metadata"
+        )
+    proof = record.get("policy_resume_proof")
+    base_proof_keys = {
+        "schema_version",
+        "reset_transaction_id",
+        "attempt_number",
+        "reset_config_id",
+        "reset_config_hash",
+        "bridge_epoch",
+        "policy_token",
+        "policy_bridge_command_sequence",
+        "policy_apply_ack",
+    }
+    if not isinstance(proof, Mapping):
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid proof schema")
+    proof_version = proof.get("schema_version")
+    legacy_proof = proof_version == "tailrl_policy_resume_proof_v1"
+    proof_keys = (
+        base_proof_keys
+        if legacy_proof
+        else base_proof_keys
+        | {
+            "seed_action",
+            "pre_seed_qpos",
+            "pre_seed_observation_ref",
+        }
+    )
+    if (
+        proof_version not in {"tailrl_policy_resume_proof_v1", collection_protocol.POLICY_RESUME_PROOF_SCHEMA_VERSION}
+        or set(proof) != proof_keys
+    ):
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid proof schema")
+    proof_identity = {
+        "schema_version": proof_version,
+        "reset_transaction_id": expected_common["reset_transaction_id"],
+        "attempt_number": expected_common["attempt_number"],
+        "reset_config_id": expected_common["reset_config_id"],
+        "reset_config_hash": expected_common["reset_config_hash"],
+        "bridge_epoch": expected_common["bridge_epoch"],
+    }
+    if any(proof.get(key) != value for key, value in proof_identity.items()):
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} proof identity is invalid")
+
+    token = proof.get("policy_token")
+    if not isinstance(token, Mapping) or set(token) != {
+        "source_session",
+        "source_sequence",
+        "publish_monotonic_seconds",
+    }:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid token schema")
+    source_session = token.get("source_session")
+    if (
+        not isinstance(source_session, str)
+        or not source_session.startswith(collection_protocol.POLICY_SOURCE_PREFIX)
+        or len(source_session) > 160
+    ):
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid source session")
+    source_sequence = _required_positive_int(
+        token.get("source_sequence"),
+        "policy_resume.policy_token.source_sequence",
+        line_number,
+    )
+    published = _finite_record_timestamp(
+        token.get("publish_monotonic_seconds"),
+        "policy_resume.policy_token.publish_monotonic_seconds",
+        line_number,
+    )
+    if published < completion_timestamp:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} predates RESET completion")
+    bridge_sequence = _required_positive_int(
+        proof.get("policy_bridge_command_sequence"),
+        "policy_resume.policy_bridge_command_sequence",
+        line_number,
+    )
+    if bridge_sequence <= final_bridge_command_sequence:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} bridge command does not follow RESET")
+
+    seed_action: list[float] | None = None
+    if not legacy_proof:
+        vectors: list[np.ndarray] = []
+        for raw, name in (
+            (proof.get("seed_action"), "seed_action"),
+            (proof.get("pre_seed_qpos"), "pre_seed_qpos"),
+        ):
+            try:
+                vector = np.asarray(raw, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"policy_resumed_after_reset {name} must be a finite 14-vector") from exc
+            if vector.shape != (14,) or not np.isfinite(vector).all():
+                raise ValueError(f"policy_resumed_after_reset {name} must be a finite 14-vector")
+            vectors.append(vector)
+        expected_seed = vectors[1].copy()
+        expected_seed[[6, 13]] = np.clip(expected_seed[[6, 13]], 0.0, 0.1)
+        if not np.array_equal(vectors[0], expected_seed):
+            raise ValueError("policy_resumed_after_reset seed does not equal clipped pre-seed qpos")
+        seed_action = vectors[0].tolist()
+        reference = _observation_artifact_reference(
+            proof.get("pre_seed_observation_ref"),
+            context=f"policy_resumed_after_reset at JSONL line {line_number}",
+        )
+        if reference.kind != f"policy_resume_seed_{episode_id}" or reference.inference_index != final_command_id + 1:
+            raise ValueError("policy_resumed_after_reset pre-seed observation reference identity is invalid")
+
+    ack = proof.get("policy_apply_ack")
+    ack_keys = {
+        "schema_version",
+        "source_session",
+        "source_sequence",
+        "publish_monotonic_seconds",
+        "ack_receipt_monotonic_seconds",
+        "ack_semantics",
+        "bridge",
+    }
+    if not isinstance(ack, Mapping) or set(ack) != ack_keys:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid env ACK schema")
+    if (
+        ack.get("schema_version") != collection_protocol.POLICY_ENV_ACK_SCHEMA_VERSION
+        or ack.get("source_session") != source_session
+        or ack.get("source_sequence") != source_sequence
+        or ack.get("publish_monotonic_seconds") != published
+        or ack.get("ack_semantics") != collection_protocol.POLICY_ACK_SEMANTICS
+    ):
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} env ACK changes its token")
+    acknowledged = _finite_record_timestamp(
+        ack.get("ack_receipt_monotonic_seconds"),
+        "policy_resume.ack_receipt_monotonic_seconds",
+        line_number,
+    )
+    if acknowledged < published:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} ACK predates publication")
+
+    bridge = ack.get("bridge")
+    bridge_keys = {
+        "schema_version",
+        "policy_source_session",
+        "policy_source_sequence",
+        "bridge_session_id",
+        "puppet_command_session_id",
+        "puppet_command_sequence",
+        "driver_boot_ids",
+        "driver_ack_receipt_monotonic",
+        "active_master_sides",
+        "master_jointctrl_returned",
+        "ack_semantics",
+    }
+    expected_bridge_version = (
+        "tailrl_policy_applied_v1" if legacy_proof else collection_protocol.POLICY_BRIDGE_ACK_SCHEMA_VERSION
+    )
+    if not legacy_proof:
+        bridge_keys.add("applied_action")
+    epoch = expected_common["bridge_epoch"]
+    if not isinstance(bridge, Mapping) or set(bridge) != bridge_keys:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid bridge ACK schema")
+    if (
+        bridge.get("schema_version") != expected_bridge_version
+        or bridge.get("policy_source_session") != source_session
+        or bridge.get("policy_source_sequence") != source_sequence
+        or bridge.get("bridge_session_id") != epoch
+        or bridge.get("puppet_command_session_id") != f"tailrl_bridge_command:{epoch}"
+        or bridge.get("puppet_command_sequence") != bridge_sequence
+        or bridge.get("driver_boot_ids") != reset_boot_ids
+        or bridge.get("active_master_sides") != list(reset_active_sides)
+        or bridge.get("master_jointctrl_returned") is not True
+        or bridge.get("ack_semantics") != collection_protocol.POLICY_ACK_SEMANTICS
+    ):
+        raise ValueError(
+            f"policy_resumed_after_reset at JSONL line {line_number} bridge ACK changes token/epoch/hardware"
+        )
+    if not legacy_proof and bridge.get("applied_action") != seed_action:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} ACK action differs from its seed")
+    receipts = bridge.get("driver_ack_receipt_monotonic")
+    if not isinstance(receipts, Mapping) or set(receipts) != {"left", "right"}:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid driver receipts")
+    receipt_values = [
+        _finite_record_timestamp(value, "policy_resume.driver_ack_receipt_monotonic", line_number)
+        for value in receipts.values()
+    ]
+    if min(receipt_values) < published or acknowledged < max(receipt_values):
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} has invalid ACK ordering")
+    recorded_at = _finite_record_timestamp(
+        record.get("monotonic_timestamp"),
+        "policy_resumed_after_reset.monotonic_timestamp",
+        line_number,
+    )
+    if recorded_at < acknowledged:
+        raise ValueError(f"policy_resumed_after_reset at JSONL line {line_number} was recorded before its ACK")
+    return dict(proof), recorded_at
+
+
+def _collection_reset_contract(
+    items: Sequence[tuple[int, Mapping[str, Any], _CollectionIdentity]],
+    *,
+    identity: _CollectionIdentity,
+    attempt_line: int,
+    attempt: Mapping[str, Any],
+    contract: _CollectionContract,
+) -> _ResetCollectionAudit | None:
+    """Validate the durable pre-attempt RESET transaction for protocol v1."""
+
+    reset_steps = [
+        (line, record)
+        for line, record, _ in items
+        if record.get("record_type") == "control_step" and record.get("source") == schema.ControlSource.RESET.value
+    ]
+    reset_records_present = any(
+        record.get("record_type")
+        in {
+            "attempt_reserved",
+            "attempt_start_failed",
+            "reset_started",
+            "reset_completed",
+            "reset_failed",
+            "policy_resumed_after_reset",
+            "policy_resume_failed_after_reset",
+        }
+        for _, record, _ in items
+    ) or bool(reset_steps)
+    if contract.reset_protocol_version is None:
+        if reset_records_present:
+            raise ValueError(
+                f"episode {identity.episode_id!r} contains RESET v1 records without a collection protocol lock"
+            )
+        return None
+    if contract.reset_protocol_version != collection_protocol.RESET_PROTOCOL_VERSION:
+        raise ValueError(f"episode {identity.episode_id!r} uses an unsupported RESET protocol")
+
+    failures = [
+        (line, record)
+        for line, record, _ in items
+        if record.get("record_type") in {"attempt_start_failed", "reset_failed", "policy_resume_failed_after_reset"}
+    ]
+    if failures:
+        line, record = failures[0]
+        raise ValueError(
+            f"episode {identity.episode_id!r} has non-trainable {record.get('record_type')} at JSONL line {line}"
+        )
+
+    def unique(record_type: str) -> tuple[int, Mapping[str, Any]]:
+        matches = [(line, record) for line, record, _ in items if record.get("record_type") == record_type]
+        if len(matches) != 1:
+            raise ValueError(
+                f"episode {identity.episode_id!r} requires exactly one {record_type} record, got {len(matches)}"
+            )
+        return matches[0]
+
+    reserved_line, reserved = unique("attempt_reserved")
+    started_line, started = unique("reset_started")
+    completed_line, completed = unique("reset_completed")
+    resumed_line, resumed = unique("policy_resumed_after_reset")
+    if not reset_steps:
+        raise ValueError(f"episode {identity.episode_id!r} RESET requires at least one control_step")
+    if not (
+        reserved_line
+        < started_line
+        < reset_steps[0][0]
+        <= reset_steps[-1][0]
+        < completed_line
+        < resumed_line
+        < attempt_line
+    ):
+        raise ValueError(
+            f"episode {identity.episode_id!r} RESET ordering must be attempt_reserved -> reset_started -> "
+            "RESET steps -> reset_completed -> policy_resumed_after_reset -> attempt_started"
+        )
+    for line_number, record, _ in items:
+        if started_line < line_number < completed_line and not (
+            record.get("record_type") == "control_step" and record.get("source") == schema.ControlSource.RESET.value
+        ):
+            raise ValueError(
+                f"episode {identity.episode_id!r} RESET control records are not contiguous at JSONL line {line_number}"
+            )
+
+    attempt_number = _required_positive_int(started.get("attempt_number"), "reset_started.attempt_number", started_line)
+    for line_number, record, label in (
+        (reserved_line, reserved, "attempt_reserved"),
+        (completed_line, completed, "reset_completed"),
+        (resumed_line, resumed, "policy_resumed_after_reset"),
+        (attempt_line, attempt, "attempt_started"),
+    ):
+        if (
+            _required_positive_int(record.get("attempt_number"), f"{label}.attempt_number", line_number)
+            != attempt_number
+        ):
+            raise ValueError(
+                f"episode {identity.episode_id!r} RESET attempt_number changes at JSONL line {line_number}"
+            )
+
+    reset_transaction_id = started.get("reset_transaction_id")
+    if (
+        not isinstance(reset_transaction_id, str)
+        or not reset_transaction_id.startswith("reset:")
+        or len(reset_transaction_id) != 70
+        or any(character not in "0123456789abcdef" for character in reset_transaction_id[6:])
+    ):
+        raise ValueError(f"reset_started at JSONL line {started_line} has an invalid reset_transaction_id")
+    reset_config_id = started.get("reset_config_id")
+    if reset_config_id != identity.initial_config_id:
+        raise ValueError(f"reset_started at JSONL line {started_line} reset_config_id disagrees with identity")
+    reset_config = started.get("reset_config")
+    if not isinstance(reset_config, Mapping):
+        raise ValueError(f"reset_started at JSONL line {started_line} has no reset_config object")
+    reserved_metadata = reserved.get("initial_config_metadata")
+    if not isinstance(reserved_metadata, Mapping):
+        raise ValueError(f"attempt_reserved at JSONL line {reserved_line} has invalid initial_config_metadata")
+    try:
+        normalized_config = collection_protocol.validate_reset_config(
+            reset_config,
+            initial_config_metadata=reserved_metadata,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid reset_config at JSONL line {started_line}: {exc}") from exc
+    attempt_metadata = attempt.get("initial_config_metadata")
+    if attempt_metadata != reserved_metadata:
+        raise ValueError("attempt_started initial_config_metadata differs from the RESET reservation")
+    reset_config_hash = started.get("reset_config_hash")
+    if not isinstance(reset_config_hash, str) or reset_config_hash != collection_protocol.canonical_reset_config_hash(
+        normalized_config
+    ):
+        raise ValueError(f"reset_started at JSONL line {started_line} has an invalid canonical reset_config_hash")
+    bridge_epoch = started.get("bridge_epoch")
+    if (
+        not isinstance(bridge_epoch, str)
+        or len(bridge_epoch) != 32
+        or any(character not in "0123456789abcdef" for character in bridge_epoch)
+    ):
+        raise ValueError(f"reset_started at JSONL line {started_line} has an invalid bridge_epoch")
+    reset_source_session = started.get("reset_source_session")
+    if not isinstance(reset_source_session, str) or not reset_source_session.strip() or len(reset_source_session) > 160:
+        raise ValueError(f"reset_started at JSONL line {started_line} has an invalid reset_source_session")
+    first_command_id = _required_nonnegative_int(
+        started.get("first_command_id"),
+        "reset_started.first_command_id",
+        started_line,
+    )
+    if started.get("reset_config_hash_algorithm") != "sha256" or started.get("training_eligible") is not False:
+        raise ValueError(f"reset_started at JSONL line {started_line} has invalid hash/training metadata")
+
+    expected_common = {
+        "reset_transaction_id": reset_transaction_id,
+        "attempt_number": attempt_number,
+        "reset_config_id": reset_config_id,
+        "reset_config_hash": reset_config_hash,
+        "bridge_epoch": bridge_epoch,
+        "reset_source_session": reset_source_session,
+    }
+    expected_steps = max(
+        1,
+        int(float(normalized_config["move_time_seconds"]) * int(normalized_config["control_rate_hz"])),
+    )
+    if len(reset_steps) != expected_steps:
+        raise ValueError(
+            f"episode {identity.episode_id!r} RESET step count does not match its hashed trajectory program"
+        )
+    target_action = np.asarray(collection_protocol.reset_config_final_action(normalized_config), dtype=np.float64)
+    target_action[:6] = np.asarray(target_action[:6], dtype=np.float32)
+    target_action[7:13] = np.asarray(target_action[7:13], dtype=np.float32)
+    previous_bridge_sequence: int | None = None
+    previous_publish: float | None = None
+    final_ack: Mapping[str, Any] | None = None
+    final_action: schema.JsonValue = None
+    final_command_timestamp = 0.0
+    final_command_id = -1
+    reset_boot_ids: Mapping[str, str] | None = None
+    reset_active_sides: list[str] | None = None
+    reset_start_action: np.ndarray | None = None
+    reset_step_timings: list[dict[str, Any]] = []
+    for index, (line_number, record) in enumerate(reset_steps, start=1):
+        command_id = _control_command_number(record.get("command_id"), line_number=line_number)
+        if command_id != first_command_id + index - 1:
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has non-contiguous global command_id")
+        command_timestamp = _finite_record_timestamp(
+            record.get("command_timestamp"),
+            "RESET command_timestamp",
+            line_number,
+        )
+        observation_timestamp = _finite_record_timestamp(
+            record.get("observation_timestamp"),
+            "RESET observation_timestamp",
+            line_number,
+        )
+        observation_ref = record.get("observation_ref")
+        try:
+            observation_codec.validate_reset_control_reference(
+                observation_ref,
+                episode_id=identity.episode_id,
+                command_id=command_id,
+            )
+        except observation_codec.ObservationArtifactError as exc:
+            raise ValueError(
+                f"RESET control_step at JSONL line {line_number} has invalid observation_ref: {exc}"
+            ) from exc
+        if (
+            record.get("raw_prediction") is not None
+            or record.get("chunk_metadata") is not None
+            or record.get("intervention_id") is not None
+            or record.get("ever_intervened") is not False
+            or record.get("correction_valid") is not False
+            or record.get("correction_exclusion_reason") != "reset_control"
+        ):
+            raise ValueError(f"RESET control_step at JSONL line {line_number} is not excluded from training")
+        conversion = record.get("action_conversion")
+        conversion_keys = {
+            "schema_version",
+            "training_eligible",
+            "correction_exclusion_reason",
+            "reset_transaction_id",
+            "attempt_number",
+            "reset_config_id",
+            "reset_config_hash",
+            "bridge_epoch",
+            "reset_source_session",
+            "reset_source_sequence",
+            "bridge_command_sequence",
+            "final",
+            "reset_ack",
+            "reset_input_conversion",
+            "reset_start_qpos",
+            "reset_step_timing",
+        }
+        if not isinstance(conversion, Mapping) or set(conversion) != conversion_keys:
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has invalid conversion schema")
+        if (
+            conversion.get("schema_version") != collection_protocol.RESET_CONTROL_SCHEMA_VERSION
+            or conversion.get("training_eligible") is not False
+            or conversion.get("correction_exclusion_reason") != "reset_control"
+            or any(conversion.get(key) != value for key, value in expected_common.items())
+        ):
+            raise ValueError(f"RESET control_step at JSONL line {line_number} conversion identity is invalid")
+        input_conversion = conversion.get("reset_input_conversion")
+        if input_conversion is None:
+            if index == 1:
+                raise ValueError(f"first RESET control_step at JSONL line {line_number} omits reset_input_conversion")
+        else:
+            try:
+                normalized_input = collection_protocol.validate_reset_input_conversion(input_conversion)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"RESET control_step at JSONL line {line_number} has invalid reset_input_conversion: {exc}"
+                ) from exc
+            if index == 1:
+                executed = record.get("executed_command")
+                if (
+                    not isinstance(executed, Sequence)
+                    or isinstance(executed, str | bytes)
+                    or len(executed) != 14
+                    or not math.isclose(
+                        float(executed[6]),
+                        normalized_input["left"]["clipped_m"],
+                        rel_tol=0.0,
+                        abs_tol=1e-12,
+                    )
+                    or not math.isclose(
+                        float(executed[13]),
+                        normalized_input["right"]["clipped_m"],
+                        rel_tol=0.0,
+                        abs_tol=1e-12,
+                    )
+                ):
+                    raise ValueError(
+                        f"first RESET control_step at JSONL line {line_number} disagrees with clipped input grippers"
+                    )
+        start_qpos = conversion.get("reset_start_qpos")
+        if index == 1:
+            try:
+                raw_start = np.asarray(start_qpos, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("first RESET step has invalid reset_start_qpos") from exc
+            if raw_start.shape != (14,) or not np.isfinite(raw_start).all() or input_conversion is None:
+                raise ValueError("first RESET step requires a finite reset_start_qpos and conversion")
+            if (
+                float(raw_start[6]) != normalized_input["left"]["raw_m"]
+                or float(raw_start[13]) != normalized_input["right"]["raw_m"]
+            ):
+                raise ValueError("first RESET start qpos disagrees with raw gripper conversion evidence")
+            reset_start_action = raw_start.copy()
+            reset_start_action[6] = normalized_input["left"]["clipped_m"]
+            reset_start_action[13] = normalized_input["right"]["clipped_m"]
+        elif start_qpos is not None:
+            raise ValueError("only the first RESET step may carry reset_start_qpos")
+        if reset_start_action is None:  # pragma: no cover - first step initializes it
+            raise RuntimeError("RESET audit lost its start action")
+        expected_action = np.linspace(reset_start_action, target_action, expected_steps)[index - 1]
+        try:
+            executed_array = np.asarray(record.get("executed_command"), dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has invalid executed action") from exc
+        if executed_array.shape != (14,) or not np.allclose(
+            executed_array,
+            expected_action,
+            rtol=0.0,
+            atol=1e-12,
+        ):
+            raise ValueError(
+                f"RESET control_step at JSONL line {line_number} differs from its hashed np.linspace program"
+            )
+
+        timing = conversion.get("reset_step_timing")
+        timing_keys = {
+            "schema_version",
+            "target_control_rate_hz",
+            "scheduled_publish_monotonic_seconds",
+            "publish_monotonic_seconds",
+            "ack_receipt_monotonic_seconds",
+            "schedule_overrun_seconds",
+        }
+        if not isinstance(timing, Mapping) or set(timing) != timing_keys:
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has invalid timing schema")
+        scheduled = _finite_record_timestamp(
+            timing.get("scheduled_publish_monotonic_seconds"),
+            "reset_step_timing.scheduled_publish_monotonic_seconds",
+            line_number,
+        )
+        published = _finite_record_timestamp(
+            timing.get("publish_monotonic_seconds"),
+            "reset_step_timing.publish_monotonic_seconds",
+            line_number,
+        )
+        env_received = _finite_record_timestamp(
+            timing.get("ack_receipt_monotonic_seconds"),
+            "reset_step_timing.ack_receipt_monotonic_seconds",
+            line_number,
+        )
+        overrun = _finite_record_timestamp(
+            timing.get("schedule_overrun_seconds"),
+            "reset_step_timing.schedule_overrun_seconds",
+            line_number,
+        )
+        if (
+            timing.get("schema_version") != "tailrl_reset_step_timing_v1"
+            or timing.get("target_control_rate_hz") != int(normalized_config["control_rate_hz"])
+            or not math.isclose(overrun, max(0.0, published - scheduled), rel_tol=0.0, abs_tol=1e-12)
+            or env_received < published
+            or (
+                previous_publish is not None
+                and published < previous_publish + 1.0 / int(normalized_config["control_rate_hz"]) - 1e-9
+            )
+        ):
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has invalid timing/cadence")
+        previous_publish = published
+        reset_step_timings.append(dict(timing))
+        source_sequence = _required_positive_int(
+            conversion.get("reset_source_sequence"),
+            "reset_source_sequence",
+            line_number,
+        )
+        if source_sequence != index:
+            raise ValueError(f"RESET source sequence at JSONL line {line_number} must be contiguous from one")
+        bridge_sequence = _required_positive_int(
+            conversion.get("bridge_command_sequence"),
+            "bridge_command_sequence",
+            line_number,
+        )
+        if previous_bridge_sequence is not None and bridge_sequence != previous_bridge_sequence + 1:
+            raise ValueError("RESET bridge command sequence must advance exactly once per source token")
+        previous_bridge_sequence = bridge_sequence
+        expected_final = index == len(reset_steps)
+        if conversion.get("final") is not expected_final:
+            raise ValueError("only the last RESET control_step may carry final=true")
+        env_ack = conversion.get("reset_ack")
+        env_ack_keys = {
+            "schema_version",
+            "reset_source_session",
+            "reset_transaction_id",
+            "reset_source_sequence",
+            "publish_monotonic_seconds",
+            "ack_receipt_monotonic_seconds",
+            "bridge",
+        }
+        if not isinstance(env_ack, Mapping) or set(env_ack) != env_ack_keys:
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has invalid env ACK schema")
+        if (
+            env_ack.get("schema_version") != "piper_env_reset_ack_v1"
+            or env_ack.get("reset_source_session") != reset_source_session
+            or env_ack.get("reset_transaction_id") != reset_transaction_id
+            or env_ack.get("reset_source_sequence") != source_sequence
+            or env_ack.get("publish_monotonic_seconds") != published
+            or env_ack.get("ack_receipt_monotonic_seconds") != env_received
+            or command_timestamp != env_received
+            or published < observation_timestamp
+        ):
+            raise ValueError(f"RESET env ACK at JSONL line {line_number} changes identity/timing")
+        ack = env_ack.get("bridge")
+        ack_keys = {
+            "schema_version",
+            "reset_source_session",
+            "reset_transaction_id",
+            "reset_source_sequence",
+            "attempt_number",
+            "reset_config_id",
+            "reset_config_hash",
+            "bridge_epoch",
+            "bridge_command_sequence",
+            "final",
+            "applied_action",
+            "hardware_apply",
+        }
+        if not isinstance(ack, Mapping) or set(ack) != ack_keys:
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has invalid exact ACK schema")
+        expected_ack = {
+            "schema_version": collection_protocol.RESET_ACK_SCHEMA_VERSION,
+            **expected_common,
+            "reset_source_sequence": source_sequence,
+            "bridge_command_sequence": bridge_sequence,
+            "final": expected_final,
+        }
+        if any(ack.get(key) != value for key, value in expected_ack.items()):
+            raise ValueError(f"RESET ACK at JSONL line {line_number} changes token/config/epoch/final")
+        if ack.get("applied_action") != record.get("executed_command"):
+            raise ValueError(f"RESET ACK at JSONL line {line_number} applied_action differs from executed_command")
+        hardware = ack.get("hardware_apply")
+        hardware_keys = {
+            "source",
+            "bridge_session_id",
+            "puppet_command_session_id",
+            "bridge_command_sequence",
+            "driver_boot_ids",
+            "driver_ack_receipt_monotonic",
+            "active_master_sides",
+            "master_jointctrl_returned",
+            "ack_semantics",
+        }
+        if not isinstance(hardware, Mapping) or set(hardware) != hardware_keys:
+            raise ValueError(f"RESET ACK at JSONL line {line_number} has invalid hardware_apply schema")
+        if (
+            hardware.get("source") != "reset"
+            or hardware.get("bridge_session_id") != bridge_epoch
+            or hardware.get("puppet_command_session_id") != f"tailrl_bridge_command:{bridge_epoch}"
+            or hardware.get("bridge_command_sequence") != bridge_sequence
+        ):
+            raise ValueError(f"RESET hardware_apply at JSONL line {line_number} has invalid source/session/sequence")
+        boot_ids = hardware.get("driver_boot_ids")
+        receipts = hardware.get("driver_ack_receipt_monotonic")
+        if not isinstance(boot_ids, Mapping) or set(boot_ids) != {"left", "right"}:
+            raise ValueError(f"RESET hardware_apply at JSONL line {line_number} has invalid driver boot IDs")
+        if not isinstance(receipts, Mapping) or set(receipts) != {"left", "right"}:
+            raise ValueError(f"RESET hardware_apply at JSONL line {line_number} has invalid driver receipts")
+        for boot_id in boot_ids.values():
+            if (
+                not isinstance(boot_id, str)
+                or len(boot_id) != 32
+                or any(character not in "0123456789abcdef" for character in boot_id)
+            ):
+                raise ValueError(f"RESET hardware_apply at JSONL line {line_number} has invalid driver boot ID")
+        receipt_values = [
+            _finite_record_timestamp(value, "RESET driver_ack_receipt_monotonic", line_number)
+            for value in receipts.values()
+        ]
+        if min(receipt_values) < published or env_received < max(receipt_values):
+            raise ValueError(f"RESET ACK at JSONL line {line_number} has invalid publish/driver/env ordering")
+        if reset_boot_ids is None:
+            reset_boot_ids = dict(boot_ids)
+        elif boot_ids != reset_boot_ids:
+            raise ValueError(f"RESET hardware_apply at JSONL line {line_number} changes driver boot identity")
+        if command_timestamp < observation_timestamp:
+            raise ValueError(f"RESET control_step at JSONL line {line_number} has invalid ACK timing")
+        active_sides = hardware.get("active_master_sides")
+        if (
+            not isinstance(active_sides, list)
+            or not active_sides
+            or len(active_sides) != len(set(active_sides))
+            or any(side not in {"left", "right"} for side in active_sides)
+            or hardware.get("master_jointctrl_returned") is not True
+            or hardware.get("ack_semantics") != collection_protocol.POLICY_ACK_SEMANTICS
+        ):
+            raise ValueError(f"RESET hardware_apply at JSONL line {line_number} has invalid applied evidence")
+        if reset_active_sides is None:
+            reset_active_sides = list(active_sides)
+        elif active_sides != reset_active_sides:
+            raise ValueError(f"RESET hardware_apply at JSONL line {line_number} changes active-master sides")
+        final_ack = env_ack
+        final_action = record.get("executed_command")
+        final_command_timestamp = command_timestamp
+        final_command_id = command_id
+
+    expected_target = collection_protocol.reset_config_final_action(normalized_config)
+    if final_action != expected_target:
+        raise ValueError(f"episode {identity.episode_id!r} RESET final action differs from reset_config target")
+    if (
+        final_ack is None or previous_bridge_sequence is None or reset_boot_ids is None or reset_active_sides is None
+    ):  # pragma: no cover - reset_steps is non-empty
+        raise RuntimeError("RESET audit lost its final ACK")
+    completion_timestamp = _finite_record_timestamp(
+        completed.get("monotonic_timestamp"),
+        "reset_completed.monotonic_timestamp",
+        completed_line,
+    )
+    completion_expected = {
+        **expected_common,
+        "reset_config_hash_algorithm": "sha256",
+        "reset_step_count": len(reset_steps),
+        "first_command_id": first_command_id,
+        "final_command_id": final_command_id,
+        "final_source_sequence": len(reset_steps),
+        "final_bridge_command_sequence": previous_bridge_sequence,
+        "final_action": final_action,
+        "final_ack": final_ack,
+        "reset_timing_summary": {
+            "schema_version": "tailrl_reset_timing_summary_v1",
+            "target_control_rate_hz": int(normalized_config["control_rate_hz"]),
+            "actual_duration_seconds": (
+                float(reset_step_timings[-1]["ack_receipt_monotonic_seconds"])
+                - float(reset_step_timings[0]["publish_monotonic_seconds"])
+            ),
+            "effective_publish_hz": (
+                None
+                if len(reset_step_timings) <= 1
+                else (len(reset_step_timings) - 1)
+                / (
+                    float(reset_step_timings[-1]["publish_monotonic_seconds"])
+                    - float(reset_step_timings[0]["publish_monotonic_seconds"])
+                )
+            ),
+            "schedule_overrun_count": sum(
+                float(item["schedule_overrun_seconds"]) > 1e-9 for item in reset_step_timings
+            ),
+        },
+        "training_eligible": False,
+    }
+    if any(completed.get(key) != value for key, value in completion_expected.items()):
+        raise ValueError(f"reset_completed at JSONL line {completed_line} does not match the final durable RESET step")
+    if completion_timestamp < final_command_timestamp:
+        raise ValueError(f"reset_completed at JSONL line {completed_line} predates its final ACK")
+    policy_resume_proof, resume_timestamp = _validate_policy_resume_proof(
+        resumed,
+        line_number=resumed_line,
+        expected_common=expected_common,
+        completion_timestamp=completion_timestamp,
+        final_bridge_command_sequence=previous_bridge_sequence,
+        reset_boot_ids=reset_boot_ids,
+        reset_active_sides=reset_active_sides,
+        episode_id=identity.episode_id,
+        final_command_id=final_command_id,
+    )
+    attempt_timestamp = _finite_record_timestamp(
+        attempt.get("monotonic_timestamp"),
+        "attempt_started.monotonic_timestamp",
+        attempt_line,
+    )
+    attempt_expected = {
+        **expected_common,
+        "reset_config_hash_algorithm": "sha256",
+        "reset_step_count": len(reset_steps),
+        "reset_final_command_id": final_command_id,
+        "reset_final_source_sequence": len(reset_steps),
+        "reset_final_bridge_command_sequence": previous_bridge_sequence,
+        "policy_resume_proof": policy_resume_proof,
+        "reset_confirmed": True,
+    }
+    if any(attempt.get(key) != value for key, value in attempt_expected.items()):
+        raise ValueError(f"attempt_started at JSONL line {attempt_line} does not match reset_completed")
+    if attempt_timestamp < resume_timestamp:
+        raise ValueError(f"attempt_started at JSONL line {attempt_line} predates policy_resumed_after_reset")
+    return _ResetCollectionAudit(
+        attempt_number=attempt_number,
+        reset_transaction_id=reset_transaction_id,
+        reset_config=normalized_config,
+        reset_config_hash=reset_config_hash,
+        bridge_epoch=bridge_epoch,
+        reset_source_session=reset_source_session,
+        step_count=len(reset_steps),
+        first_command_id=first_command_id,
+        final_command_id=final_command_id,
+        final_source_sequence=len(reset_steps),
+        final_bridge_command_sequence=previous_bridge_sequence,
+        final_action=final_action,
+        driver_boot_ids=dict(reset_boot_ids),
+        active_master_sides=tuple(reset_active_sides),
+        policy_resume_proof=policy_resume_proof,
+    )
+
+
 def _episode_from_collection_records(
     items: Sequence[tuple[int, Mapping[str, Any], _CollectionIdentity]],
     *,
@@ -938,6 +2245,18 @@ def _episode_from_collection_records(
             raise ValueError(
                 f"episode {first_identity.episode_id!r} changes rollout identity at JSONL line {line_number}"
             )
+
+    reset_failures = [
+        (line, record)
+        for line, record, _ in items
+        if record.get("record_type") in {"attempt_start_failed", "reset_failed", "policy_resume_failed_after_reset"}
+    ]
+    if contract.reset_protocol_version is not None and reset_failures:
+        failure_line, failure_record = reset_failures[0]
+        raise ValueError(
+            f"episode {first_identity.episode_id!r} has non-trainable "
+            f"{failure_record.get('record_type')} at JSONL line {failure_line}"
+        )
 
     attempt_records = [(line, record) for line, record, _ in items if record.get("record_type") == "attempt_started"]
     if len(attempt_records) != 1:
@@ -955,6 +2274,13 @@ def _episode_from_collection_records(
     )
     if not isinstance(initial_config, Mapping):
         raise ValueError(f"episode {first_identity.episode_id!r} initial_config must be an object")
+    reset_audit = _collection_reset_contract(
+        items,
+        identity=first_identity,
+        attempt_line=attempt_line,
+        attempt=attempt,
+        contract=contract,
+    )
 
     terminal_records = [
         (line, record) for line, record, _ in items if record.get("record_type") in {"attempt_ended", "attempt_aborted"}
@@ -1056,11 +2382,12 @@ def _episode_from_collection_records(
     boundary_reason = boundary_data.reason
     boundary_timestamp = boundary_data.timestamp
     intervention_id = boundary_data.intervention_id
-    transition_audits = _collection_transition_contract(
+    transition_audits, human_commit_audits = _collection_transition_contract(
         items,
         episode_id=first_identity.episode_id,
         boundary=boundary_data,
         boundary_observation_ref=boundary_observation_ref,
+        reset_audit=reset_audit,
     )
     transition_audits_by_command_id = {audit.command_id: audit for audit in transition_audits}
     control_records = [(line, record) for line, record, _ in items if record.get("record_type") == "control_step"]
@@ -1073,6 +2400,18 @@ def _episode_from_collection_records(
     chunks: dict[tuple[int, int], str] = {}
     human_intervention_ids: set[str] = set()
     transition_intervention_ids: set[str] = set()
+    if reset_audit is None:
+        previous_policy_source_sequence = 0
+        previous_policy_bridge_sequence = 0
+    else:
+        (
+            previous_policy_bridge_sequence,
+            _,
+            previous_policy_source_sequence,
+        ) = _reset_resume_hardware_identity(reset_audit)
+    previous_human_bridge_sequence: dict[str, int] = {
+        intervention_id: audit.bridge_command_sequence for intervention_id, audit in human_commit_audits.items()
+    }
     for step_index, (line_number, record) in enumerate(control_records):
         try:
             source = schema.ControlSource(record.get("source"))
@@ -1118,6 +2457,14 @@ def _episode_from_collection_records(
             previous_decision = chunks.setdefault(chunk_key, policy_decision_id)
             if previous_decision != policy_decision_id:
                 raise ValueError(f"broker chunk {chunk_key} changes policy_decision_id at JSONL line {line_number}")
+            if reset_audit is not None:
+                previous_policy_source_sequence, previous_policy_bridge_sequence = _validate_v5_policy_control_step(
+                    record,
+                    line_number=line_number,
+                    reset_audit=reset_audit,
+                    previous_source_sequence=previous_policy_source_sequence,
+                    previous_bridge_sequence=previous_policy_bridge_sequence,
+                )
         observation_ref = _first_present(record, chunk_metadata, names=("observation_ref",))
         if observation_ref is None:
             raise FileNotFoundError(
@@ -1141,7 +2488,7 @@ def _episode_from_collection_records(
                     f"match policy_decision {policy_decision_id!r}"
                 )
             replay_observation_ref = decision_observation_refs[policy_decision_id]
-        elif source in {schema.ControlSource.HUMAN, schema.ControlSource.TRANSITION}:
+        elif source in {schema.ControlSource.HUMAN, schema.ControlSource.TRANSITION, schema.ControlSource.RESET}:
             expected_kind = f"{source.value}_control_{first_identity.episode_id}"
             if parsed_observation_ref.kind != expected_kind:
                 raise ValueError(
@@ -1183,6 +2530,17 @@ def _episode_from_collection_records(
         correction_exclusion_reason = record.get("correction_exclusion_reason")
         if source is schema.ControlSource.HUMAN:
             human_intervention_ids.add(step_intervention_id)
+            if reset_audit is not None:
+                commit_audit = human_commit_audits.get(step_intervention_id)
+                if commit_audit is None:
+                    raise ValueError(f"HUMAN control_step at JSONL line {line_number} has no durable v5 commit proof")
+                previous_human_bridge_sequence[step_intervention_id] = _validate_v5_human_control_step(
+                    record,
+                    line_number=line_number,
+                    reset_audit=reset_audit,
+                    commit_audit=commit_audit,
+                    previous_bridge_sequence=previous_human_bridge_sequence[step_intervention_id],
+                )
         elif source is schema.ControlSource.TRANSITION:
             transition_intervention_ids.add(step_intervention_id)
             if correction_valid is not False or correction_exclusion_reason != "transition_control":
@@ -1242,6 +2600,17 @@ def _episode_from_collection_records(
             ):
                 raise ValueError(
                     f"TRANSITION control_step at JSONL line {line_number} disagrees with its durable hardware audit"
+                )
+        elif source is schema.ControlSource.RESET:
+            if reset_audit is None:
+                raise ValueError(f"RESET control_step at JSONL line {line_number} has no RESET v1 contract")
+            if correction_valid is not False or correction_exclusion_reason != "reset_control":
+                raise ValueError(
+                    f"RESET control_step at JSONL line {line_number} must be excluded from correction training"
+                )
+            if record.get("raw_prediction") is not None or record.get("chunk_metadata") is not None:
+                raise ValueError(
+                    f"RESET control_step at JSONL line {line_number} cannot carry policy prediction/chunk metadata"
                 )
         command_id = record.get("command_id")
         if isinstance(command_id, bool) or not isinstance(command_id, int | str):
@@ -1369,6 +2738,19 @@ def _episode_from_collection_records(
                 "autonomous_boundary_hardware_command_id": boundary_data.hardware_command_id,
                 "collection_network_action_shape": list(contract.network_action_shape),
                 "collection_maximum_executed_action_shape": list(contract.maximum_executed_action_shape),
+                **(
+                    {}
+                    if reset_audit is None
+                    else {
+                        "reset_protocol_version": contract.reset_protocol_version,
+                        "reset_transaction_id": reset_audit.reset_transaction_id,
+                        "reset_config_hash": reset_audit.reset_config_hash,
+                        "reset_bridge_epoch": reset_audit.bridge_epoch,
+                        "reset_source_session": reset_audit.reset_source_session,
+                        "reset_step_count": reset_audit.step_count,
+                        "reset_final_command_id": reset_audit.final_command_id,
+                    }
+                ),
             },
         )
     except (TypeError, ValueError) as exc:
@@ -1504,6 +2886,16 @@ def _validate_step_observation_reference(
                 f"TRANSITION observation inference_index {reference.inference_index} does not match "
                 f"command_id {command_number}"
             )
+    elif step.control_source is schema.ControlSource.RESET:
+        command_number = _control_command_number(step.command_id, line_number=None)
+        try:
+            observation_codec.validate_reset_control_reference(
+                reference,
+                episode_id=episode.episode_id,
+                command_id=command_number,
+            )
+        except observation_codec.ObservationArtifactError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 def _collection_contract(
@@ -1560,6 +2952,11 @@ def _collection_contract(
         raise ValueError("collection_opened requires an action_layout object")
     if dict(action_layout) != parsed_layout:
         raise ValueError("collection_opened action_layout disagrees with its flat tailrl_protocol layout")
+    reset_protocol_version = record.get("reset_protocol_version")
+    if reset_protocol_version is not None:
+        reset_protocol_version = identifier(record, "reset_protocol_version")
+        if reset_protocol_version != "tailrl_reset_v1":
+            raise ValueError(f"collection_opened uses unsupported reset_protocol_version {reset_protocol_version!r}")
     return _CollectionContract(
         round_id=round_id,
         policy_version=policy_version,
@@ -1577,6 +2974,7 @@ def _collection_contract(
             execution_horizon,
             parsed_layout["tailrl_robot_action_dim"],
         ),
+        reset_protocol_version=reset_protocol_version,
     )
 
 
@@ -1662,10 +3060,29 @@ def _validate_global_transition_audit_sequence(
         previous_sequence = sequence
 
 
+def _validate_global_control_command_sequence(
+    records: Sequence[tuple[int, Mapping[str, Any]]],
+) -> None:
+    """Prove every v5 control artifact uses one collection-global command ID."""
+
+    expected = 0
+    for line_number, record in records:
+        if record.get("record_type") != "control_step":
+            continue
+        command_id = _control_command_number(record.get("command_id"), line_number=line_number)
+        if command_id != expected:
+            raise ValueError(
+                f"control_step global command_id must be contiguous; expected {expected}, "
+                f"got {command_id} at JSONL line {line_number}"
+            )
+        expected += 1
+
+
 def _transition_hardware_audit(
     record: Mapping[str, Any],
     *,
     line_number: int,
+    reset_audit: _ResetCollectionAudit | None,
 ) -> _TransitionHardwareAudit:
     request_id = _required_positive_int(record.get("request_id"), "request_id", line_number)
     attempt_number = _required_positive_int(record.get("attempt_number"), "attempt_number", line_number)
@@ -1777,13 +3194,24 @@ def _transition_hardware_audit(
         or any(side not in {"left", "right"} for side in active_sides)
     ):
         raise ValueError(f"transition_hardware_command at JSONL line {line_number} has invalid active_sides")
+    if reset_audit is not None and active_sides != list(reset_audit.active_master_sides):
+        raise ValueError(f"transition_hardware_command at JSONL line {line_number} changes RESET active sides")
     hardware_apply = conversion.get("hardware_apply")
-    _validate_transition_hardware_apply(
+    bridge_epoch = _validate_transition_hardware_apply(
         hardware_apply,
         intent_source=intent_source,
         command_timestamp=command_timestamp,
         line_number=line_number,
     )
+    if reset_audit is not None:
+        if bridge_epoch != reset_audit.bridge_epoch:
+            raise ValueError(
+                f"transition_hardware_command at JSONL line {line_number} belongs to a different bridge epoch"
+            )
+        if hardware_apply.get("driver_boot_ids") != reset_audit.driver_boot_ids:
+            raise ValueError(
+                f"transition_hardware_command at JSONL line {line_number} changes puppet driver boot identity"
+            )
     return _TransitionHardwareAudit(
         line_number=line_number,
         request_id=request_id,
@@ -1796,6 +3224,7 @@ def _transition_hardware_audit(
         command_timestamp=command_timestamp,
         executed_command=action,
         action_conversion=conversion,
+        bridge_epoch=bridge_epoch,
     )
 
 
@@ -1805,8 +3234,8 @@ def _validate_transition_hardware_apply(
     intent_source: Any,
     command_timestamp: float,
     line_number: int,
-) -> None:
-    required = {
+) -> str | None:
+    legacy_required = {
         "source",
         "bridge_command_sequence",
         "driver_boot_ids",
@@ -1815,10 +3244,27 @@ def _validate_transition_hardware_apply(
         "master_jointctrl_returned",
         "ack_semantics",
     }
-    if not isinstance(value, Mapping) or set(value) != required or value.get("source") != intent_source:
+    v5_required = legacy_required | {"bridge_session_id", "puppet_command_session_id"}
+    if (
+        not isinstance(value, Mapping)
+        or set(value) not in (legacy_required, v5_required)
+        or value.get("source") != intent_source
+    ):
         raise ValueError(
             f"transition_hardware_command at JSONL line {line_number} has invalid hardware_apply schema/source"
         )
+    bridge_epoch = None
+    if set(value) == v5_required:
+        bridge_epoch = value.get("bridge_session_id")
+        if (
+            not isinstance(bridge_epoch, str)
+            or len(bridge_epoch) != 32
+            or any(character not in "0123456789abcdef" for character in bridge_epoch)
+            or value.get("puppet_command_session_id") != f"tailrl_bridge_command:{bridge_epoch}"
+        ):
+            raise ValueError(
+                f"transition_hardware_command at JSONL line {line_number} has invalid bridge epoch/session"
+            )
     _required_positive_int(value.get("bridge_command_sequence"), "bridge_command_sequence", line_number)
     boot_ids = value.get("driver_boot_ids")
     if not isinstance(boot_ids, Mapping) or set(boot_ids) != {"left", "right"}:
@@ -1849,6 +3295,7 @@ def _validate_transition_hardware_apply(
         raise ValueError(
             f"transition_hardware_command at JSONL line {line_number} hardware_apply permits an invalid master write"
         )
+    return bridge_epoch
 
 
 def _validate_transition_audit_seal(
@@ -1857,6 +3304,7 @@ def _validate_transition_audit_seal(
     line_number: int,
     request: Mapping[str, Any],
     audits: Sequence[_TransitionHardwareAudit],
+    reset_audit: _ResetCollectionAudit | None,
 ) -> None:
     """Validate terminal hold proof for a takeover that never committed HUMAN."""
 
@@ -1897,7 +3345,7 @@ def _validate_transition_audit_seal(
     if last_audit is not None and line_number <= last_audit.line_number:
         raise ValueError(f"transition_audit_sealed at JSONL line {line_number} precedes its final hardware audit")
     hold_ack = record.get("hold_ack")
-    expected_hold_keys = {
+    legacy_hold_keys = {
         "protocol_version",
         "message_type",
         "phase",
@@ -1915,10 +3363,22 @@ def _validate_transition_audit_seal(
         "requested_command_seq",
         "intervention_id",
     }
+    v5_hold_keys = legacy_hold_keys | {
+        "bridge_session_id",
+        "puppet_command_session_id",
+        "last_reset_source_sequence",
+        "last_reset_bridge_command_sequence",
+    }
+    version = hold_ack.get("protocol_version") if isinstance(hold_ack, Mapping) else None
+    expected_hold_keys = v5_hold_keys if version == "tailrl_piper_bridge_v5" else legacy_hold_keys
     if not isinstance(hold_ack, Mapping) or set(hold_ack) != expected_hold_keys:
         raise ValueError(f"transition_audit_sealed at JSONL line {line_number} has invalid hold_ack schema")
+    if version not in {"tailrl_piper_bridge_v4", "tailrl_piper_bridge_v5"}:
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} has unsupported hold_ack version")
+    if reset_audit is not None and version != "tailrl_piper_bridge_v5":
+        raise ValueError(f"transition_audit_sealed at JSONL line {line_number} requires a v5 epoch-bound hold_ack")
     expected_hold_identity = {
-        "protocol_version": "tailrl_piper_bridge_v4",
+        "protocol_version": version,
         "message_type": "hold_ack",
         "phase": "fault",
         "last_transition_sequence": final_sequence,
@@ -1934,6 +3394,18 @@ def _validate_transition_audit_seal(
         raise ValueError(
             f"transition_audit_sealed at JSONL line {line_number} hold_ack identity/hardware proof is invalid"
         )
+    if version == "tailrl_piper_bridge_v5":
+        if reset_audit is None:
+            raise ValueError("v5 transition hold ACK requires a RESET epoch audit")
+        if (
+            hold_ack.get("bridge_session_id") != reset_audit.bridge_epoch
+            or hold_ack.get("puppet_command_session_id") != f"tailrl_bridge_command:{reset_audit.bridge_epoch}"
+            or hold_ack.get("last_reset_source_sequence") != reset_audit.final_source_sequence
+            or hold_ack.get("last_reset_bridge_command_sequence") != reset_audit.final_bridge_command_sequence
+        ):
+            raise ValueError(
+                f"transition_audit_sealed at JSONL line {line_number} hold ACK changes RESET epoch/watermarks"
+            )
     reason = hold_ack.get("reason")
     fault = hold_ack.get("fault")
     if not isinstance(reason, str) or not reason.strip() or not isinstance(fault, str) or not fault.strip():
@@ -1984,11 +3456,13 @@ def _collection_transition_contract(
     episode_id: str,
     boundary: _CollectionBoundary,
     boundary_observation_ref: Mapping[str, schema.JsonValue],
-) -> tuple[_TransitionHardwareAudit, ...]:
+    reset_audit: _ResetCollectionAudit | None,
+) -> tuple[tuple[_TransitionHardwareAudit, ...], dict[str, _HumanCommitAudit]]:
     requests: dict[int, tuple[int, Mapping[str, Any], Mapping[str, Any] | None]] = {}
-    effective: dict[int, tuple[int, Mapping[str, Any], int | None]] = {}
+    effective: dict[int, tuple[int, Mapping[str, Any], int | None, Any]] = {}
     audit_seals: dict[int, tuple[int, Mapping[str, Any]]] = {}
     audits: list[_TransitionHardwareAudit] = []
+    commit_audits: dict[str, _HumanCommitAudit] = {}
     sealed_records: list[tuple[int, Mapping[str, Any]]] = []
     for line_number, record, _ in items:
         record_type = record.get("record_type")
@@ -2018,7 +3492,13 @@ def _collection_transition_contract(
                 )
             requests[request_id] = (line_number, request, reference)
         elif record_type == "transition_hardware_command":
-            audits.append(_transition_hardware_audit(record, line_number=line_number))
+            audits.append(
+                _transition_hardware_audit(
+                    record,
+                    line_number=line_number,
+                    reset_audit=reset_audit,
+                )
+            )
         elif record_type == "control_effective":
             change = record.get("change")
             if not isinstance(change, Mapping):
@@ -2037,7 +3517,7 @@ def _collection_transition_contract(
             )
             if not math.isclose(effective_at, effective_event_at, rel_tol=0.0, abs_tol=1e-9):
                 raise ValueError(f"control_effective at JSONL line {line_number} timestamp disagrees with change")
-            effective[request_id] = (line_number, change, watermark)
+            effective[request_id] = (line_number, change, watermark, record.get("hardware_commit_proof"))
         elif record_type == "transition_audit_sealed":
             request_id = _required_positive_int(record.get("request_id"), "request_id", line_number)
             if request_id in audit_seals:
@@ -2093,7 +3573,7 @@ def _collection_transition_contract(
             raise ValueError(f"TRANSITION request at JSONL line {request_line} has the wrong frozen boundary artifact")
         audits_by_request.setdefault(audit.request_id, []).append(audit)
 
-    for request_id, (line_number, change, watermark) in effective.items():
+    for request_id, (line_number, change, watermark, hardware_commit_proof) in effective.items():
         request_entry = requests.get(request_id)
         if request_entry is None:
             raise ValueError(f"control_effective at JSONL line {line_number} has no matching control_requested")
@@ -2130,6 +3610,22 @@ def _collection_transition_contract(
             )
             if effective_at < requested_at:
                 raise ValueError(f"control_effective at JSONL line {line_number} predates its request")
+            if reset_audit is not None:
+                if watermark is None:
+                    raise ValueError(f"control_effective at JSONL line {line_number} omits its v5 commit watermark")
+                commit_audit = _validate_v5_human_commit_proof(
+                    hardware_commit_proof,
+                    line_number=line_number,
+                    request=request,
+                    change=change,
+                    transition_watermark=watermark,
+                    reset_audit=reset_audit,
+                )
+                if commit_audit.intervention_id in commit_audits:
+                    raise ValueError(
+                        f"episode {episode_id!r} duplicates HUMAN commit proof {commit_audit.intervention_id!r}"
+                    )
+                commit_audits[commit_audit.intervention_id] = commit_audit
 
     for request_id, request_audits in audits_by_request.items():
         human_effective = effective.get(request_id)
@@ -2151,6 +3647,7 @@ def _collection_transition_contract(
                 line_number=seal[0],
                 request=requests[request_id][1],
                 audits=request_audits,
+                reset_audit=reset_audit,
             )
     for request_id in set(audit_seals).difference(audits_by_request):
         request_entry = requests.get(request_id)
@@ -2184,6 +3681,7 @@ def _collection_transition_contract(
             line_number=seal_line,
             request=request,
             audits=(),
+            reset_audit=reset_audit,
         )
     for request_id, (_, request, _) in requests.items():
         if request.get("target_state") == "human" and request_id not in effective and request_id not in audit_seals:
@@ -2192,7 +3690,7 @@ def _collection_transition_contract(
             )
 
     if not audits:
-        return ()
+        return (), commit_audits
     if boundary.reason is not schema.TerminationReason.FIRST_INTERVENTION:
         raise ValueError(f"episode {episode_id!r} has TRANSITION hardware commands without a first-human boundary")
     if boundary.request_id is None or boundary.requested_command_seq is None or boundary.requested_at is None:
@@ -2241,7 +3739,7 @@ def _collection_transition_contract(
             f"autonomous_boundary_sealed at JSONL line {sealed_line} first_transition_command "
             "does not match the first durable hardware audit"
         )
-    return tuple(audits)
+    return tuple(audits), commit_audits
 
 
 def _collection_boundary(

@@ -71,6 +71,7 @@ class _FakeRos:
         self.subscribers = {}
         self.auto_ack = auto_ack
         self.ack_active_master_sides = ["right"]
+        self.last_policy_left = [0.0] * 7
         left = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.04]
         right = [-0.7, 0.8, -0.9, 1.0, -1.1, 1.2, 0.07]
         self.messages = {
@@ -100,10 +101,13 @@ class _FakeRos:
 
     def maybe_publish_ack(self, topic, message) -> None:
         callback = self.subscribers.get("/tailrl/policy_applied")
+        if topic.endswith("left"):
+            self.last_policy_left = list(message.position)
+            return
         if not self.auto_ack or callback is None or not topic.endswith("right"):
             return
         payload = {
-            "schema_version": "tailrl_policy_applied_v1",
+            "schema_version": "tailrl_policy_applied_v2",
             "policy_source_session": message.header.frame_id,
             "policy_source_sequence": message.header.seq,
             "bridge_session_id": "b" * 32,
@@ -113,6 +117,7 @@ class _FakeRos:
             "driver_ack_receipt_monotonic": {"left": 30.1, "right": 30.2},
             "active_master_sides": list(self.ack_active_master_sides),
             "master_jointctrl_returned": True,
+            "applied_action": self.last_policy_left + list(message.position),
             "ack_semantics": (
                 "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
             ),
@@ -426,6 +431,43 @@ def test_observation_exposes_monotonic_latest_sample_bundle_timing() -> None:
     assert timing["sources"]["puppet_right_js"]["age_seconds"] == pytest.approx(0.06)
     assert timing["max_receipt_skew_seconds"] == pytest.approx(0.04)
     assert all(source["ros_header_stamp_seconds"] is None for source in timing["sources"].values())
+
+
+def test_transactional_reset_reuses_the_trajectory_start_snapshot_for_step_zero(monkeypatch) -> None:
+    environment, _ = _make_env(reset_move_time=0.04, monotonic=lambda: 10.0)
+    first_qpos = np.array([0.01] * 6 + [0.11] + [0.02] * 6 + [0.12], dtype=np.float64)
+    noisy_qpos = first_qpos.copy()
+    noisy_qpos[0] += 1e-4
+    observations = [
+        {"qpos": first_qpos.copy(), "capture_timing": {"snapshot_monotonic_seconds": 9.0}},
+        {"qpos": noisy_qpos.copy(), "capture_timing": {"snapshot_monotonic_seconds": 9.1}},
+    ]
+    captured = []
+    monkeypatch.setattr(environment, "get_observation", lambda: observations.pop(0))
+    monkeypatch.setattr(piper_real_env.time, "sleep", lambda _duration: None)
+    monkeypatch.setattr(
+        environment,
+        "_publish_reset_cmd",
+        lambda intent, **_kwargs: {
+            "publish_monotonic_seconds": intent.scheduled_publish_monotonic_seconds,
+        },
+    )
+
+    environment._move_to_position_transactional(  # noqa: SLF001 - CPU-only contract regression
+        reset_transaction_id="reset:test",
+        attempt_number=1,
+        reset_config_id="fixture-a",
+        reset_config_hash="a" * 64,
+        bridge_epoch="b" * 32,
+        before_reset_step=captured.append,
+        after_reset_step=lambda _intent, _ack: None,
+    )
+
+    assert observations == []
+    np.testing.assert_array_equal(captured[0].observation["qpos"], first_qpos)
+    expected_start = first_qpos.copy()
+    expected_start[[6, 13]] = 0.1
+    np.testing.assert_array_equal(captured[0].action, expected_start)
 
 
 def test_callbacks_record_available_ros_headers_without_using_them_for_age() -> None:

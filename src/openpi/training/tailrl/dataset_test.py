@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from openpi.training.tailrl import collection as collection_protocol
 from openpi.training.tailrl import corrections
 from openpi.training.tailrl import dataset
 from openpi.training.tailrl import flow_sde
@@ -655,6 +656,299 @@ def _write_direct_collection(
 ) -> None:
     all_records = [_collection_header(episode), *records]
     path.write_text("".join(json.dumps(record) + "\n" for record in all_records))
+
+
+def _collection_records_with_v5_reset(
+    episode: schema.RolloutEpisode,
+    member: int,
+) -> list[dict[str, object]]:
+    records = _collection_records(episode, member)
+    identity = _identity(episode, member)
+    attempt = next(record for record in records if record["record_type"] == "attempt_started")
+    reset_config = {
+        "initial_config_metadata": episode.initial_config,
+        "reset_pose_rad": [0.0] * 6,
+        "gripper_open_m": 0.0,
+        "move_time_seconds": 0.02,
+        "control_rate_hz": 50,
+        "action_layout": collection_protocol.RESET_ACTION_LAYOUT,
+    }
+    reset_hash = collection_protocol.canonical_reset_config_hash(reset_config)
+    transaction_id = "reset:" + "a" * 64
+    bridge_epoch = "b" * 32
+    source_session = "reset-source-session"
+    action = [0.0] * 14
+    hardware_apply = {
+        "source": "reset",
+        "bridge_session_id": bridge_epoch,
+        "puppet_command_session_id": f"tailrl_bridge_command:{bridge_epoch}",
+        "bridge_command_sequence": 11,
+        "driver_boot_ids": {"left": "c" * 32, "right": "d" * 32},
+        "driver_ack_receipt_monotonic": {"left": 0.69, "right": 0.7},
+        "active_master_sides": ["right"],
+        "master_jointctrl_returned": True,
+        "ack_semantics": collection_protocol.POLICY_ACK_SEMANTICS,
+    }
+    bridge_ack = {
+        "schema_version": collection_protocol.RESET_ACK_SCHEMA_VERSION,
+        "reset_source_session": source_session,
+        "reset_transaction_id": transaction_id,
+        "reset_source_sequence": 1,
+        "attempt_number": 1,
+        "reset_config_id": episode.initial_config_id,
+        "reset_config_hash": reset_hash,
+        "bridge_epoch": bridge_epoch,
+        "bridge_command_sequence": 11,
+        "final": True,
+        "applied_action": action,
+        "hardware_apply": hardware_apply,
+    }
+    ack = {
+        "schema_version": "piper_env_reset_ack_v1",
+        "reset_source_session": source_session,
+        "reset_transaction_id": transaction_id,
+        "reset_source_sequence": 1,
+        "publish_monotonic_seconds": 0.65,
+        "ack_receipt_monotonic_seconds": 0.71,
+        "bridge": bridge_ack,
+    }
+    conversion = {
+        "schema_version": collection_protocol.RESET_CONTROL_SCHEMA_VERSION,
+        "training_eligible": False,
+        "correction_exclusion_reason": "reset_control",
+        "reset_transaction_id": transaction_id,
+        "attempt_number": 1,
+        "reset_config_id": episode.initial_config_id,
+        "reset_config_hash": reset_hash,
+        "bridge_epoch": bridge_epoch,
+        "reset_source_session": source_session,
+        "reset_source_sequence": 1,
+        "bridge_command_sequence": 11,
+        "final": True,
+        "reset_ack": ack,
+        "reset_input_conversion": {
+            "schema_version": collection_protocol.RESET_INPUT_CONVERSION_SCHEMA_VERSION,
+            "left": {"raw_m": 0.0, "clipped_m": 0.0, "clipped": False},
+            "right": {"raw_m": 0.0, "clipped_m": 0.0, "clipped": False},
+        },
+        "reset_start_qpos": action,
+        "reset_step_timing": {
+            "schema_version": "tailrl_reset_step_timing_v1",
+            "target_control_rate_hz": 50,
+            "scheduled_publish_monotonic_seconds": 0.65,
+            "publish_monotonic_seconds": 0.65,
+            "ack_receipt_monotonic_seconds": 0.71,
+            "schedule_overrun_seconds": 0.0,
+        },
+    }
+    prefix = [
+        {
+            "record_type": "attempt_reserved",
+            **identity,
+            "attempt_number": 1,
+            "initial_config_metadata": episode.initial_config,
+        },
+        {
+            "record_type": "reset_started",
+            **identity,
+            "attempt_number": 1,
+            "reset_transaction_id": transaction_id,
+            "reset_config_id": episode.initial_config_id,
+            "reset_config": reset_config,
+            "reset_config_hash": reset_hash,
+            "reset_config_hash_algorithm": "sha256",
+            "bridge_epoch": bridge_epoch,
+            "reset_source_session": source_session,
+            "first_command_id": 0,
+            "training_eligible": False,
+            "monotonic_timestamp": 0.5,
+        },
+        {
+            "record_type": "control_step",
+            **identity,
+            "attempt_number": 1,
+            "command_id": 0,
+            "source": "reset",
+            "observation_timestamp": 0.6,
+            "command_timestamp": 0.71,
+            "raw_prediction": None,
+            "executed_command": action,
+            "action_conversion": conversion,
+            "chunk_metadata": None,
+            "observation_ref": _fake_observation_ref(
+                kind=f"reset_control_{episode.episode_id}",
+                inference_index=0,
+                key=f"{episode.episode_id}/reset-observation-0",
+            ),
+            "intervention_id": None,
+            "ever_intervened": False,
+            "correction_valid": False,
+            "correction_exclusion_reason": "reset_control",
+        },
+        {
+            "record_type": "reset_completed",
+            **identity,
+            "attempt_number": 1,
+            "reset_transaction_id": transaction_id,
+            "reset_config_id": episode.initial_config_id,
+            "reset_config_hash": reset_hash,
+            "reset_config_hash_algorithm": "sha256",
+            "bridge_epoch": bridge_epoch,
+            "reset_source_session": source_session,
+            "reset_step_count": 1,
+            "first_command_id": 0,
+            "final_command_id": 0,
+            "final_source_sequence": 1,
+            "final_bridge_command_sequence": 11,
+            "final_action": action,
+            "final_ack": ack,
+            "reset_timing_summary": {
+                "schema_version": "tailrl_reset_timing_summary_v1",
+                "target_control_rate_hz": 50,
+                "actual_duration_seconds": 0.71 - 0.65,
+                "effective_publish_hz": None,
+                "schedule_overrun_count": 0,
+            },
+            "training_eligible": False,
+            "monotonic_timestamp": 0.8,
+        },
+    ]
+    policy_token = {
+        "source_session": "tailrl_policy_source:dataset-test",
+        "source_sequence": 1,
+        "publish_monotonic_seconds": 0.82,
+    }
+    policy_bridge_ack = {
+        "schema_version": collection_protocol.POLICY_BRIDGE_ACK_SCHEMA_VERSION,
+        "policy_source_session": policy_token["source_session"],
+        "policy_source_sequence": 1,
+        "bridge_session_id": bridge_epoch,
+        "puppet_command_session_id": f"tailrl_bridge_command:{bridge_epoch}",
+        "puppet_command_sequence": 12,
+        "driver_boot_ids": hardware_apply["driver_boot_ids"],
+        "driver_ack_receipt_monotonic": {"left": 0.84, "right": 0.85},
+        "active_master_sides": ["right"],
+        "master_jointctrl_returned": True,
+        "applied_action": action,
+        "ack_semantics": collection_protocol.POLICY_ACK_SEMANTICS,
+    }
+    policy_ack = {
+        "schema_version": collection_protocol.POLICY_ENV_ACK_SCHEMA_VERSION,
+        **policy_token,
+        "ack_receipt_monotonic_seconds": 0.87,
+        "ack_semantics": collection_protocol.POLICY_ACK_SEMANTICS,
+        "bridge": policy_bridge_ack,
+    }
+    resume_ref = _fake_observation_ref(
+        kind=f"policy_resume_seed_{episode.episode_id}",
+        inference_index=1,
+        key=f"{episode.episode_id}/policy-resume-seed",
+    )
+    policy_proof = {
+        "schema_version": collection_protocol.POLICY_RESUME_PROOF_SCHEMA_VERSION,
+        "reset_transaction_id": transaction_id,
+        "attempt_number": 1,
+        "reset_config_id": episode.initial_config_id,
+        "reset_config_hash": reset_hash,
+        "bridge_epoch": bridge_epoch,
+        "policy_token": policy_token,
+        "policy_bridge_command_sequence": 12,
+        "seed_action": action,
+        "pre_seed_qpos": action,
+        "pre_seed_observation_ref": resume_ref,
+        "policy_apply_ack": policy_ack,
+    }
+    resumed = {
+        "record_type": "policy_resumed_after_reset",
+        **identity,
+        "attempt_number": 1,
+        "reset_transaction_id": transaction_id,
+        "reset_config_id": episode.initial_config_id,
+        "reset_config_hash": reset_hash,
+        "reset_config_hash_algorithm": "sha256",
+        "bridge_epoch": bridge_epoch,
+        "reset_source_session": source_session,
+        "policy_resume_proof": policy_proof,
+        "training_eligible": False,
+        "monotonic_timestamp": 0.88,
+    }
+    attempt.update(
+        attempt_number=1,
+        reset_transaction_id=transaction_id,
+        reset_config_hash=reset_hash,
+        reset_config_hash_algorithm="sha256",
+        bridge_epoch=bridge_epoch,
+        reset_source_session=source_session,
+        reset_step_count=1,
+        reset_final_command_id=0,
+        reset_final_source_sequence=1,
+        reset_final_bridge_command_sequence=11,
+        policy_resume_proof=policy_proof,
+        reset_confirmed=True,
+    )
+    for index, record in enumerate(
+        record for record in records if record.get("record_type") == "control_step" and record.get("source") == "policy"
+    ):
+        record["command_id"] = index + 1
+        raw = [0.0] * 14
+        original_raw = list(record["raw_prediction"])
+        raw[: len(original_raw)] = original_raw
+        executed = np.asarray(raw, dtype=np.float32).astype(np.float64).tolist()
+        record["raw_prediction"] = raw
+        record["executed_command"] = executed
+        publish_timestamp = float(record["observation_timestamp"]) + 0.01
+        command_timestamp = float(record["command_timestamp"])
+        policy_source_sequence = index + 2
+        bridge_sequence = index + 13
+        record["action_conversion"] = {
+            "name": "numpy_float32",
+            "gripper_saturation": {
+                "schema_version": collection_protocol.PIPER_GRIPPER_SATURATION_SCHEMA_VERSION,
+                "indices": [6, 13],
+                "units": "m",
+                "minimum_m": 0.0,
+                "maximum_m": 0.1,
+                "input_gripper_m": [0.0, 0.0],
+                "output_gripper_m": [0.0, 0.0],
+                "clipped": [False, False],
+            },
+            "policy_apply_ack": {
+                "schema_version": collection_protocol.POLICY_ENV_ACK_SCHEMA_VERSION,
+                "source_session": policy_token["source_session"],
+                "source_sequence": policy_source_sequence,
+                "publish_monotonic_seconds": publish_timestamp,
+                "ack_receipt_monotonic_seconds": command_timestamp,
+                "ack_semantics": collection_protocol.POLICY_ACK_SEMANTICS,
+                "bridge": {
+                    "schema_version": collection_protocol.POLICY_BRIDGE_ACK_SCHEMA_VERSION,
+                    "policy_source_session": policy_token["source_session"],
+                    "policy_source_sequence": policy_source_sequence,
+                    "bridge_session_id": bridge_epoch,
+                    "puppet_command_session_id": f"tailrl_bridge_command:{bridge_epoch}",
+                    "puppet_command_sequence": bridge_sequence,
+                    "driver_boot_ids": hardware_apply["driver_boot_ids"],
+                    "driver_ack_receipt_monotonic": {
+                        "left": command_timestamp - 0.01,
+                        "right": command_timestamp - 0.005,
+                    },
+                    "active_master_sides": ["right"],
+                    "master_jointctrl_returned": True,
+                    "applied_action": executed,
+                    "ack_semantics": collection_protocol.POLICY_ACK_SEMANTICS,
+                },
+            },
+        }
+    return [*prefix, resumed, *records]
+
+
+def _write_v5_collection(
+    path: Path,
+    records: list[dict[str, object]],
+    episode: schema.RolloutEpisode,
+) -> None:
+    header = _collection_header(episode)
+    header["reset_protocol_version"] = collection_protocol.RESET_PROTOCOL_VERSION
+    path.write_text("".join(json.dumps(record) + "\n" for record in [header, *records]))
 
 
 @pytest.fixture(scope="module")
@@ -1532,3 +1826,197 @@ def test_valid_observation_artifact_from_another_episode_is_rejected(
 
     with pytest.raises(ValueError, match="manifest identity differs from expected log identity"):
         dataset.load_collection_observations((episode,))
+
+
+def test_v5_reset_contract_loads_auditable_steps_but_excludes_them_from_training(tmp_path: Path) -> None:
+    episode = _episode(0, 0)
+    records = _collection_records_with_v5_reset(episode, 0)
+    path = tmp_path / "v5-reset.jsonl"
+    _write_v5_collection(path, records, episode)
+
+    loaded = dataset.load_collection_episodes(path)
+
+    assert len(loaded) == 1
+    parsed = loaded[0]
+    assert [step.control_source for step in parsed.steps] == [
+        schema.ControlSource.RESET,
+        schema.ControlSource.POLICY,
+        schema.ControlSource.POLICY,
+    ]
+    reset_step = parsed.steps[0]
+    assert reset_step.command_id == "0"
+    assert reset_step.correction_valid is False
+    assert reset_step.correction_exclusion_reason == "reset_control"
+    assert parsed.metadata["reset_protocol_version"] == collection_protocol.RESET_PROTOCOL_VERSION
+    assert parsed.metadata["reset_final_command_id"] == 0
+    assert corrections.extract_correction_segments((parsed,)).segments == ()
+    replay = dataset.assemble_on_policy_trajectory(parsed)
+    payload = replay.transition_payload
+    assert isinstance(payload, dataset.TrajectoryReplayPayload)
+    assert [step.control_source for step in payload.decisions[0].policy_steps] == [
+        schema.ControlSource.POLICY,
+        schema.ControlSource.POLICY,
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_step",
+        "complete_after_attempt",
+        "source_sequence",
+        "artifact_index",
+        "config_hash",
+        "final_action",
+        "completed_watermark",
+        "failed",
+    ],
+)
+def test_v5_reset_contract_fails_closed(tmp_path: Path, case: str) -> None:
+    episode = _episode(0, 0)
+    records = _collection_records_with_v5_reset(episode, 0)
+    reset_step = next(
+        record for record in records if record.get("record_type") == "control_step" and record.get("source") == "reset"
+    )
+    reset_started = next(record for record in records if record.get("record_type") == "reset_started")
+    reset_completed = next(record for record in records if record.get("record_type") == "reset_completed")
+    attempt_started = next(record for record in records if record.get("record_type") == "attempt_started")
+    if case == "missing_step":
+        records.remove(reset_step)
+    elif case == "complete_after_attempt":
+        records.remove(reset_completed)
+        attempt_index = records.index(attempt_started)
+        records.insert(attempt_index + 1, reset_completed)
+    elif case == "source_sequence":
+        reset_step["action_conversion"]["reset_source_sequence"] = 2
+    elif case == "artifact_index":
+        reset_step["observation_ref"]["inference_index"] = 8
+    elif case == "config_hash":
+        reset_started["reset_config_hash"] = "f" * 64
+    elif case == "final_action":
+        reset_step["executed_command"][0] = 0.25
+        reset_step["action_conversion"]["reset_ack"]["bridge"]["applied_action"][0] = 0.25
+        reset_completed["final_action"][0] = 0.25
+        reset_completed["final_ack"]["bridge"]["applied_action"][0] = 0.25
+    elif case == "completed_watermark":
+        reset_completed["final_bridge_command_sequence"] = 99
+    elif case == "failed":
+        records.insert(
+            records.index(reset_completed),
+            {
+                "record_type": "reset_failed",
+                **_identity(episode, 0),
+                "attempt_number": 1,
+                "reset_transaction_id": reset_started["reset_transaction_id"],
+                "error": "driver fault",
+            },
+        )
+    path = tmp_path / f"bad-reset-{case}.jsonl"
+    _write_v5_collection(path, records, episode)
+
+    with pytest.raises(ValueError, match="RESET|reset|non-trainable|global command_id"):
+        dataset.load_collection_episodes(path)
+
+
+def test_v5_reset_bridge_sequence_hole_is_rejected(tmp_path: Path) -> None:
+    episode = _episode(0, 0)
+    records = _collection_records_with_v5_reset(episode, 0)
+    first = next(
+        record for record in records if record.get("record_type") == "control_step" and record.get("source") == "reset"
+    )
+    second = json.loads(json.dumps(first))
+    second["command_id"] = 1
+    second["observation_timestamp"] = 0.66
+    second["command_timestamp"] = 0.73
+    second["observation_ref"]["inference_index"] = 1
+    second_conversion = second["action_conversion"]
+    second_conversion["reset_source_sequence"] = 2
+    second_conversion["bridge_command_sequence"] = 13
+    second_conversion["final"] = True
+    second_conversion["reset_start_qpos"] = None
+    second_conversion["reset_step_timing"] = {
+        "schema_version": "tailrl_reset_step_timing_v1",
+        "target_control_rate_hz": 50,
+        "scheduled_publish_monotonic_seconds": 0.67,
+        "publish_monotonic_seconds": 0.67,
+        "ack_receipt_monotonic_seconds": 0.73,
+        "schedule_overrun_seconds": 0.0,
+    }
+    second_env_ack = second_conversion["reset_ack"]
+    second_env_ack.update(
+        reset_source_sequence=2,
+        publish_monotonic_seconds=0.67,
+        ack_receipt_monotonic_seconds=0.73,
+    )
+    second_bridge_ack = second_env_ack["bridge"]
+    second_bridge_ack.update(
+        reset_source_sequence=2,
+        bridge_command_sequence=13,
+        final=True,
+    )
+    second_bridge_ack["hardware_apply"]["bridge_command_sequence"] = 13
+    second_bridge_ack["hardware_apply"]["driver_ack_receipt_monotonic"] = {
+        "left": 0.71,
+        "right": 0.72,
+    }
+    first["action_conversion"]["final"] = False
+    first["action_conversion"]["reset_ack"]["bridge"]["final"] = False
+    started = next(record for record in records if record.get("record_type") == "reset_started")
+    started["reset_config"]["move_time_seconds"] = 0.04
+    new_hash = collection_protocol.canonical_reset_config_hash(started["reset_config"])
+    started["reset_config_hash"] = new_hash
+    for record in records:
+        if "reset_config_hash" in record:
+            record["reset_config_hash"] = new_hash
+        conversion = record.get("action_conversion")
+        if isinstance(conversion, dict) and conversion.get("reset_transaction_id"):
+            conversion["reset_config_hash"] = new_hash
+            conversion["reset_ack"]["bridge"]["reset_config_hash"] = new_hash
+        proof = record.get("policy_resume_proof")
+        if isinstance(proof, dict):
+            proof["reset_config_hash"] = new_hash
+    second_conversion["reset_config_hash"] = new_hash
+    second_bridge_ack["reset_config_hash"] = new_hash
+    completed = next(record for record in records if record.get("record_type") == "reset_completed")
+    completed_index = records.index(completed)
+    records.insert(completed_index, second)
+    completed.update(
+        reset_step_count=2,
+        final_command_id=1,
+        final_source_sequence=2,
+        final_bridge_command_sequence=13,
+        final_action=second["executed_command"],
+        final_ack=second["action_conversion"]["reset_ack"],
+        reset_config_hash=new_hash,
+        reset_timing_summary={
+            "schema_version": "tailrl_reset_timing_summary_v1",
+            "target_control_rate_hz": 50,
+            "actual_duration_seconds": 0.73 - 0.65,
+            "effective_publish_hz": 1.0 / (0.67 - 0.65),
+            "schedule_overrun_count": 0,
+        },
+        monotonic_timestamp=0.74,
+    )
+    attempt = next(record for record in records if record.get("record_type") == "attempt_started")
+    attempt.update(
+        reset_step_count=2,
+        reset_final_command_id=1,
+        reset_final_source_sequence=2,
+        reset_final_bridge_command_sequence=13,
+        reset_config_hash=new_hash,
+    )
+    proof = attempt["policy_resume_proof"]
+    proof["reset_config_hash"] = new_hash
+    proof["pre_seed_observation_ref"]["inference_index"] = 2
+    proof["policy_bridge_command_sequence"] = 14
+    proof["policy_apply_ack"]["bridge"]["puppet_command_sequence"] = 14
+    policy_steps = [
+        record for record in records if record.get("record_type") == "control_step" and record.get("source") == "policy"
+    ]
+    for index, record in enumerate(policy_steps, start=2):
+        record["command_id"] = index
+    path = tmp_path / "reset-bridge-sequence-hole.jsonl"
+    _write_v5_collection(path, records, episode)
+
+    with pytest.raises(ValueError, match="bridge command sequence"):
+        dataset.load_collection_episodes(path)

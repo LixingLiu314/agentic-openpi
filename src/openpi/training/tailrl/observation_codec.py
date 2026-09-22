@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 OBSERVATION_CODEC_VERSION = "tailrl_observation_npz_v1"
+RESET_CONTROL_KIND_PREFIX = "reset_control_"
 
 
 class ObservationArtifactError(RuntimeError):
@@ -116,6 +117,37 @@ class ObservationArtifactRef:
             if not isinstance(getattr(reference, name), str) or not getattr(reference, name):
                 raise ObservationArtifactCodecError(f"observation reference {name} must be a non-empty string")
         return reference
+
+
+def reset_control_artifact_kind(episode_id: str) -> str:
+    """Return the episode-bound artifact kind for one RESET command."""
+
+    if not isinstance(episode_id, str) or not episode_id.strip():
+        raise ObservationArtifactCodecError("episode_id must be a non-empty string")
+    return f"{RESET_CONTROL_KIND_PREFIX}{episode_id}"
+
+
+def validate_reset_control_reference(
+    value: ObservationArtifactRef | Mapping[str, Any],
+    *,
+    episode_id: str,
+    command_id: int,
+) -> ObservationArtifactRef:
+    """Bind a RESET sidecar reference to its episode and global command ID."""
+
+    reference = value if isinstance(value, ObservationArtifactRef) else ObservationArtifactRef.from_dict(value)
+    if reference.codec_version != OBSERVATION_CODEC_VERSION:
+        raise ObservationArtifactCodecError(f"unsupported observation codec {reference.codec_version!r}")
+    expected_kind = reset_control_artifact_kind(episode_id)
+    if reference.kind != expected_kind:
+        raise ObservationArtifactCodecError(f"RESET observation artifact kind must be {expected_kind!r}")
+    if isinstance(command_id, bool) or not isinstance(command_id, int) or command_id < 0:
+        raise ObservationArtifactCodecError("RESET command_id must be a non-negative integer")
+    if reference.inference_index != command_id:
+        raise ObservationArtifactCodecError(
+            f"RESET observation inference_index {reference.inference_index} does not match command_id {command_id}"
+        )
+    return reference
 
 
 def _encode_payload(value: Any, arrays: dict[str, np.ndarray], path: str = "payload") -> dict[str, Any]:
@@ -393,10 +425,13 @@ class LosslessObservationStore:
 
 __all__ = [
     "OBSERVATION_CODEC_VERSION",
+    "RESET_CONTROL_KIND_PREFIX",
     "LosslessObservationStore",
     "ObservationArtifactCodecError",
     "ObservationArtifactError",
     "ObservationArtifactIntegrityError",
     "ObservationArtifactMissingError",
     "ObservationArtifactRef",
+    "reset_control_artifact_kind",
+    "validate_reset_control_reference",
 ]

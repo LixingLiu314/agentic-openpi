@@ -102,6 +102,8 @@ class HardwareConfig:
     master_can_names: Mapping[str, str] = field(default_factory=dict)
     policy_target_left: str = "/tailrl/policy_target_left"
     policy_target_right: str = "/tailrl/policy_target_right"
+    reset_target_left: str = "/tailrl/reset_target_left"
+    reset_target_right: str = "/tailrl/reset_target_right"
     puppet_feedback_left: str = "/puppet/joint_left"
     puppet_feedback_right: str = "/puppet/joint_right"
     puppet_command_left: str = "/master/joint_left"
@@ -111,6 +113,7 @@ class HardwareConfig:
     puppet_ack_left: str = "/tailrl/puppet_ack_left"
     puppet_ack_right: str = "/tailrl/puppet_ack_right"
     policy_applied: str = "/tailrl/policy_applied"
+    reset_applied: str = "/tailrl/reset_applied"
     puppet_slave_node_prefix_left: str = "tailrl_puppet_left"
     puppet_slave_node_prefix_right: str = "tailrl_puppet_right"
     policy_publisher_node_prefix: str = "piper_real_env"
@@ -131,6 +134,8 @@ class HardwareConfig:
     # watchdogs remain independently active at the 100 Hz bridge rate.
     policy_timeout_seconds: float = 5.0
     policy_pair_max_skew_seconds: float = 0.03
+    reset_timeout_seconds: float = 0.1
+    reset_pair_max_skew_seconds: float = 0.03
     topic_graph_check_period_seconds: float = 1.0
     ros_node_name: str = "tailrl_piper_bridge"
     init_ros_node: bool = True
@@ -155,6 +160,8 @@ class HardwareConfig:
         topic_names = (
             self.policy_target_left,
             self.policy_target_right,
+            self.reset_target_left,
+            self.reset_target_right,
             self.puppet_feedback_left,
             self.puppet_feedback_right,
             self.puppet_command_left,
@@ -164,6 +171,7 @@ class HardwareConfig:
             self.puppet_ack_left,
             self.puppet_ack_right,
             self.policy_applied,
+            self.reset_applied,
         )
         if any(not isinstance(topic, str) or not topic.strip() for topic in topic_names):
             raise ValueError("all ROS topics must be non-empty strings")
@@ -197,6 +205,8 @@ class HardwareConfig:
             "command_ack_timeout_seconds",
             "policy_timeout_seconds",
             "policy_pair_max_skew_seconds",
+            "reset_timeout_seconds",
+            "reset_pair_max_skew_seconds",
             "topic_graph_check_period_seconds",
         ):
             value = float(getattr(self, name))
@@ -221,7 +231,14 @@ class HardwareConfig:
 
     def topic(self, family: str, side: str) -> str:
         _validate_side(side)
-        if family not in ("policy_target", "puppet_feedback", "puppet_command", "puppet_health", "puppet_ack"):
+        if family not in (
+            "policy_target",
+            "reset_target",
+            "puppet_feedback",
+            "puppet_command",
+            "puppet_health",
+            "puppet_ack",
+        ):
             raise ValueError(f"unknown topic family {family!r}")
         return str(getattr(self, f"{family}_{side}"))
 
@@ -261,6 +278,18 @@ class HardwareSnapshot:
     policy_action_timestamp: Optional[float]
     policy_source_sequence: Optional[int]
     policy_source_session: Optional[str]
+    reset_action: Optional[Tuple[float, ...]]
+    reset_action_timestamp: Optional[float]
+    reset_source_sequence: Optional[int]
+    reset_source_session: Optional[str]
+    reset_transaction_id: Optional[str]
+    reset_attempt_number: Optional[int]
+    reset_config_id: Optional[str]
+    reset_config_hash: Optional[str]
+    reset_bridge_epoch: Optional[str]
+    reset_final: Optional[bool]
+    bridge_session_id: str
+    puppet_command_session_id: str
     master_feedback: Mapping[str, MasterFeedback]
     puppet_feedback: Mapping[str, PuppetFeedback]
     master_diagnostics: Mapping[str, MasterDiagnostics]
@@ -837,11 +866,35 @@ class _RosArmSample:
 
 
 @dataclass(frozen=True)
+class _ResetDescriptor:
+    reset_source_session: str
+    reset_transaction_id: str
+    attempt_number: int
+    reset_config_id: str
+    reset_config_hash: str
+    bridge_epoch: str
+    final: bool
+
+
+@dataclass(frozen=True)
+class _ResetArmSample:
+    values: Tuple[float, ...]
+    receipt_timestamp: float
+    header_timestamp: Optional[float]
+    source_sequence: int
+    descriptor: _ResetDescriptor
+
+
+@dataclass(frozen=True)
 class _RosSnapshot:
     policy_action: Optional[Tuple[float, ...]]
     policy_action_timestamp: Optional[float]
     policy_source_sequence: Optional[int]
     policy_source_session: Optional[str]
+    reset_action: Optional[Tuple[float, ...]]
+    reset_action_timestamp: Optional[float]
+    reset_source_sequence: Optional[int]
+    reset_descriptor: Optional[_ResetDescriptor]
     puppet_feedback: Mapping[str, PuppetFeedback]
 
 
@@ -907,6 +960,9 @@ class RosPuppetIO:
         self._policy_samples: Dict[str, _RosArmSample] = {}
         self._policy_source_session = ""
         self._consumed_policy_source_sequence = 0
+        self._reset_samples: Dict[str, _ResetArmSample] = {}
+        self._consumed_reset_source_sequence = 0
+        self._reset_identity: Optional[Tuple[str, str]] = None
         self._puppet_samples: Dict[str, _RosArmSample] = {}
         self._puppet_health: Dict[str, _PuppetHealthSample] = {}
         self._ack_samples: Dict[str, _AckSample] = {}
@@ -930,7 +986,21 @@ class RosPuppetIO:
                 self._bindings.string_type,
                 queue_size=10,
             )
+            self._reset_applied_publisher = self._ros.Publisher(
+                config.reset_applied,
+                self._bindings.string_type,
+                queue_size=10,
+            )
             for side in SIDE_ORDER:
+                self._subscribers.append(
+                    self._ros.Subscriber(
+                        config.topic("reset_target", side),
+                        self._joint_state_type,
+                        self._make_reset_callback(side),
+                        queue_size=1,
+                        tcp_nodelay=True,
+                    )
+                )
                 self._subscribers.append(
                     self._ros.Subscriber(
                         config.topic("policy_target", side),
@@ -971,6 +1041,14 @@ class RosPuppetIO:
             self.close()
             raise HardwareIOError(f"failed to create Piper ROS endpoints: {exc}") from exc
 
+    @property
+    def bridge_session_id(self) -> str:
+        return self._bridge_session_id
+
+    @property
+    def puppet_command_session_id(self) -> str:
+        return self._command_session_id
+
     def snapshot(self) -> _RosSnapshot:
         with self._lock:
             self._ensure_healthy()
@@ -998,6 +1076,40 @@ class RosPuppetIO:
                     policy_source_session = left.source_session
                     self._consumed_policy_source_sequence = left.source_sequence
 
+            reset_action = None
+            reset_timestamp = None
+            reset_source_sequence = None
+            reset_descriptor = None
+            if all(side in self._reset_samples for side in SIDE_ORDER):
+                left_reset = self._reset_samples["left"]
+                right_reset = self._reset_samples["right"]
+                reset_sources_match = (
+                    left_reset.source_sequence == right_reset.source_sequence
+                    and left_reset.descriptor == right_reset.descriptor
+                )
+                reset_both_new = (
+                    reset_sources_match and left_reset.source_sequence > self._consumed_reset_source_sequence
+                )
+                reset_receipt_skew = abs(left_reset.receipt_timestamp - right_reset.receipt_timestamp)
+                reset_headers_synchronised = _headers_synchronised(
+                    left_reset.header_timestamp,
+                    right_reset.header_timestamp,
+                    self._config.reset_pair_max_skew_seconds,
+                )
+                if (
+                    reset_both_new
+                    and reset_receipt_skew <= self._config.reset_pair_max_skew_seconds
+                    and reset_headers_synchronised
+                ):
+                    reset_action = left_reset.values + right_reset.values
+                    reset_timestamp = min(
+                        left_reset.receipt_timestamp,
+                        right_reset.receipt_timestamp,
+                    )
+                    reset_source_sequence = left_reset.source_sequence
+                    reset_descriptor = left_reset.descriptor
+                    self._consumed_reset_source_sequence = left_reset.source_sequence
+
             puppet_feedback = {}
             for side, sample in self._puppet_samples.items():
                 puppet_feedback[side] = PuppetFeedback(
@@ -1011,6 +1123,10 @@ class RosPuppetIO:
                 policy_action_timestamp=policy_timestamp,
                 policy_source_sequence=policy_source_sequence,
                 policy_source_session=policy_source_session,
+                reset_action=reset_action,
+                reset_action_timestamp=reset_timestamp,
+                reset_source_sequence=reset_source_sequence,
+                reset_descriptor=reset_descriptor,
                 puppet_feedback=puppet_feedback,
             )
 
@@ -1078,13 +1194,14 @@ class RosPuppetIO:
         policy_source_session: str,
         policy_source_sequence: int,
         puppet_command_sequence: int,
+        applied_action: Sequence[float],
         acknowledgements: Mapping[str, _AckSample],
         active_master_sides: Sequence[str],
     ) -> Mapping[str, Any]:
         """Publish an end-to-end policy-source ACK after both SDK writes."""
 
         payload = {
-            "schema_version": "tailrl_policy_applied_v1",
+            "schema_version": "tailrl_policy_applied_v2",
             "policy_source_session": _policy_session_id(policy_source_session),
             "policy_source_sequence": _uint32_sequence(policy_source_sequence, "policy source sequence"),
             "bridge_session_id": self._bridge_session_id,
@@ -1094,6 +1211,7 @@ class RosPuppetIO:
             "driver_ack_receipt_monotonic": {side: acknowledgements[side].receipt_timestamp for side in SIDE_ORDER},
             "active_master_sides": list(active_master_sides),
             "master_jointctrl_returned": True,
+            "applied_action": list(validate_action14(applied_action)),
             "ack_semantics": (
                 "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
             ),
@@ -1101,6 +1219,44 @@ class RosPuppetIO:
         message = self._bindings.string_type()
         message.data = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         self._policy_applied_publisher.publish(message)
+        return payload
+
+    def publish_reset_applied(
+        self,
+        *,
+        descriptor: _ResetDescriptor,
+        reset_source_sequence: int,
+        action: Sequence[float],
+        hardware_apply: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Publish one exact RESET token ACK after all SDK writes return."""
+
+        if descriptor.bridge_epoch != self._bridge_session_id:
+            raise HardwareIOError("RESET descriptor bridge epoch does not match this bridge process")
+        command_sequence = hardware_apply.get("bridge_command_sequence")
+        payload = {
+            "schema_version": "tailrl_reset_applied_v1",
+            "reset_source_session": descriptor.reset_source_session,
+            "reset_transaction_id": descriptor.reset_transaction_id,
+            "reset_source_sequence": _uint32_sequence(
+                reset_source_sequence,
+                "reset source sequence",
+            ),
+            "attempt_number": descriptor.attempt_number,
+            "reset_config_id": descriptor.reset_config_id,
+            "reset_config_hash": descriptor.reset_config_hash,
+            "bridge_epoch": descriptor.bridge_epoch,
+            "bridge_command_sequence": _uint32_sequence(
+                command_sequence,
+                "reset bridge command sequence",
+            ),
+            "final": descriptor.final,
+            "applied_action": list(validate_action14(action)),
+            "hardware_apply": dict(hardware_apply),
+        }
+        message = self._bindings.string_type()
+        message.data = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        self._reset_applied_publisher.publish(message)
         return payload
 
     def validate_puppet_health(self, side: str, now: float) -> None:
@@ -1149,6 +1305,7 @@ class RosPuppetIO:
                 raise HardwareIOError(f"failed to inspect ROS topic publishers: {exc}") from exc
 
             policy_nodes = []
+            reset_nodes = []
             for side in SIDE_ORDER:
                 command_topic = self._config.topic("puppet_command", side)
                 command_publishers = tuple(str(node) for node in publishers.get(command_topic, ()))
@@ -1202,9 +1359,29 @@ class RosPuppetIO:
                         )
                     policy_nodes.append(nodes[0])
 
+                    reset_topic = self._config.topic("reset_target", side)
+                    reset_publishers = tuple(str(node) for node in publishers.get(reset_topic, ()))
+                    if len(reset_publishers) != 1:
+                        shown = ", ".join(reset_publishers) if reset_publishers else "none"
+                        raise HardwareIOError(
+                            f"reset target {reset_topic} must have exactly one GUI/env publisher; found {shown}"
+                        )
+                    reset_basename = reset_publishers[0].rsplit("/", 1)[-1]
+                    if not reset_basename.startswith(self._config.policy_publisher_node_prefix):
+                        raise HardwareIOError(
+                            f"reset target {reset_topic} publisher {reset_publishers[0]!r} does not match "
+                            f"expected prefix {self._config.policy_publisher_node_prefix!r}"
+                        )
+                    reset_nodes.append(reset_publishers[0])
+
             if require_policy_publishers and policy_nodes[0] != policy_nodes[1]:
                 raise HardwareIOError(
                     f"left/right policy targets must come from the same GUI/env node; found {policy_nodes}"
+                )
+            if require_policy_publishers and (reset_nodes[0] != reset_nodes[1] or reset_nodes[0] != policy_nodes[0]):
+                raise HardwareIOError(
+                    "policy and reset left/right targets must come from the same GUI/env node; "
+                    f"found policy={policy_nodes}, reset={reset_nodes}"
                 )
             applied_publishers = tuple(str(node) for node in publishers.get(self._config.policy_applied, ()))
             if applied_publishers != (self_node,):
@@ -1212,12 +1389,22 @@ class RosPuppetIO:
                     f"policy applied topic must have exactly bridge publisher {self_node}; "
                     f"found {applied_publishers or ('none',)}"
                 )
+            reset_applied_publishers = tuple(str(node) for node in publishers.get(self._config.reset_applied, ()))
+            if reset_applied_publishers != (self_node,):
+                raise HardwareIOError(
+                    f"reset applied topic must have exactly bridge publisher {self_node}; "
+                    f"found {reset_applied_publishers or ('none',)}"
+                )
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
-            handles = tuple(self._subscribers) + tuple(self._publishers.values()) + (self._policy_applied_publisher,)
+            handles = (
+                tuple(self._subscribers)
+                + tuple(self._publishers.values())
+                + (self._policy_applied_publisher, self._reset_applied_publisher)
+            )
             for handle in handles:
                 with suppress(Exception):
                     handle.unregister()
@@ -1257,6 +1444,46 @@ class RosPuppetIO:
             except Exception as exc:
                 with self._lock:
                     self._fault = f"invalid {side} policy target: {exc}"
+
+        return callback
+
+    def _make_reset_callback(self, side: str) -> Callable[[Any], None]:
+        def callback(message: Any) -> None:
+            try:
+                values = _validate_arm_values(message.position, f"{side} reset target", command=True)
+                receipt = _clock_value(self._clock())
+                header_timestamp = _message_header_seconds(message)
+                source_sequence = _uint32_sequence(getattr(message.header, "seq", 0), "reset header.seq")
+                descriptor = _parse_reset_descriptor(getattr(message.header, "frame_id", ""))
+                identity = (descriptor.reset_source_session, descriptor.reset_transaction_id)
+                with self._lock:
+                    if self._reset_identity != identity:
+                        self._reset_samples.clear()
+                        self._consumed_reset_source_sequence = 0
+                        self._reset_identity = identity
+                    previous = self._reset_samples.get(side)
+                    if previous is not None and source_sequence != previous.source_sequence + 1:
+                        raise HardwareIOError(
+                            f"{side} reset source sequence must be contiguous "
+                            f"({source_sequence} != {previous.source_sequence + 1})"
+                        )
+                    other = self._reset_samples.get("right" if side == "left" else "left")
+                    if (
+                        other is not None
+                        and other.source_sequence == source_sequence
+                        and other.descriptor != descriptor
+                    ):
+                        raise HardwareIOError("left/right RESET descriptors disagree for the same sequence")
+                    self._reset_samples[side] = _ResetArmSample(
+                        values=values,
+                        receipt_timestamp=receipt,
+                        header_timestamp=header_timestamp,
+                        source_sequence=source_sequence,
+                        descriptor=descriptor,
+                    )
+            except Exception as exc:
+                with self._lock:
+                    self._fault = f"invalid {side} reset target: {exc}"
 
         return callback
 
@@ -1360,8 +1587,13 @@ class HardwareBackend:
         self._latest_policy_source_sequence: Optional[int] = None
         self._latest_policy_source_session: Optional[str] = None
         self._latest_policy_action: Optional[Tuple[float, ...]] = None
+        self._latest_reset_timestamp: Optional[float] = None
+        self._latest_reset_source_sequence: Optional[int] = None
+        self._latest_reset_descriptor: Optional[_ResetDescriptor] = None
+        self._latest_reset_action: Optional[Tuple[float, ...]] = None
         self._last_policy_applied: Optional[Tuple[str, int]] = None
         self._last_policy_applied_metadata: Optional[Mapping[str, Any]] = None
+        self._last_reset_applied_metadata: Optional[Mapping[str, Any]] = None
         self._last_apply_metadata: Optional[Mapping[str, Any]] = None
         self._startup_pair_gate_passed = False
         self._latest_master: Dict[str, MasterFeedback] = {}
@@ -1397,6 +1629,19 @@ class HardwareBackend:
             return None if self._last_policy_applied_metadata is None else dict(self._last_policy_applied_metadata)
 
     @property
+    def last_reset_applied_metadata(self) -> Optional[Mapping[str, Any]]:
+        with self._lock:
+            return None if self._last_reset_applied_metadata is None else dict(self._last_reset_applied_metadata)
+
+    @property
+    def bridge_session_id(self) -> str:
+        return self._ros.bridge_session_id
+
+    @property
+    def puppet_command_session_id(self) -> str:
+        return self._ros.puppet_command_session_id
+
+    @property
     def last_apply_metadata(self) -> Optional[Mapping[str, Any]]:
         with self._lock:
             return None if self._last_apply_metadata is None else dict(self._last_apply_metadata)
@@ -1413,6 +1658,11 @@ class HardwareBackend:
                     self._latest_policy_source_sequence = ros_snapshot.policy_source_sequence
                     self._latest_policy_source_session = ros_snapshot.policy_source_session
                     self._latest_policy_action = ros_snapshot.policy_action
+                if ros_snapshot.reset_action is not None:
+                    self._latest_reset_timestamp = ros_snapshot.reset_action_timestamp
+                    self._latest_reset_source_sequence = ros_snapshot.reset_source_sequence
+                    self._latest_reset_descriptor = ros_snapshot.reset_descriptor
+                    self._latest_reset_action = ros_snapshot.reset_action
                 self._latest_puppet.update(ros_snapshot.puppet_feedback)
 
                 for side, master in self._masters.items():
@@ -1431,6 +1681,34 @@ class HardwareBackend:
                 policy_action_timestamp=ros_snapshot.policy_action_timestamp,
                 policy_source_sequence=ros_snapshot.policy_source_sequence,
                 policy_source_session=ros_snapshot.policy_source_session,
+                reset_action=ros_snapshot.reset_action,
+                reset_action_timestamp=ros_snapshot.reset_action_timestamp,
+                reset_source_sequence=ros_snapshot.reset_source_sequence,
+                reset_source_session=(
+                    None
+                    if ros_snapshot.reset_descriptor is None
+                    else ros_snapshot.reset_descriptor.reset_source_session
+                ),
+                reset_transaction_id=(
+                    None
+                    if ros_snapshot.reset_descriptor is None
+                    else ros_snapshot.reset_descriptor.reset_transaction_id
+                ),
+                reset_attempt_number=(
+                    None if ros_snapshot.reset_descriptor is None else ros_snapshot.reset_descriptor.attempt_number
+                ),
+                reset_config_id=(
+                    None if ros_snapshot.reset_descriptor is None else ros_snapshot.reset_descriptor.reset_config_id
+                ),
+                reset_config_hash=(
+                    None if ros_snapshot.reset_descriptor is None else ros_snapshot.reset_descriptor.reset_config_hash
+                ),
+                reset_bridge_epoch=(
+                    None if ros_snapshot.reset_descriptor is None else ros_snapshot.reset_descriptor.bridge_epoch
+                ),
+                reset_final=(None if ros_snapshot.reset_descriptor is None else ros_snapshot.reset_descriptor.final),
+                bridge_session_id=self.bridge_session_id,
+                puppet_command_session_id=self.puppet_command_session_id,
                 master_feedback=dict(self._latest_master),
                 puppet_feedback=dict(self._latest_puppet),
                 master_diagnostics=dict(self._latest_diagnostics),
@@ -1532,6 +1810,7 @@ class HardwareBackend:
         now: Optional[float] = None,
         *,
         require_policy_target: bool = False,
+        require_reset_target: bool = False,
     ) -> None:
         """Validate topic ownership plus active master/puppet freshness."""
 
@@ -1562,6 +1841,14 @@ class HardwareBackend:
                     raise HardwareIOError("policy target receipt timestamp is in the future")
                 if age > self.config.policy_timeout_seconds:
                     raise HardwareIOError(f"policy target is stale ({age:.3f}s)")
+            if require_reset_target:
+                if self._latest_reset_timestamp is None:
+                    raise HardwareIOError("synchronised left/right reset target is missing")
+                age = current_time - self._latest_reset_timestamp
+                if age < -1e-6:
+                    raise HardwareIOError("reset target receipt timestamp is in the future")
+                if age > self.config.reset_timeout_seconds:
+                    raise HardwareIOError(f"reset target is stale ({age:.3f}s)")
 
     def apply(self, intent: Optional[ServoIntent]) -> None:
         """Apply one 100 Hz intent; unchanged puppet actions are re-published."""
@@ -1577,10 +1864,10 @@ class HardwareBackend:
         try:
             if intent.action is None:
                 raise HardwareIOError("non-fault servo intent is missing its action")
-            if intent.source not in ("policy", "hold", "alignment", "human"):
+            if intent.source not in ("policy", "reset", "hold", "alignment", "human"):
                 raise HardwareIOError(f"unsupported servo intent source {intent.source!r}")
             action = validate_action14(intent.action)
-            if intent.source == "policy":
+            if intent.source in ("policy", "reset"):
                 with self._lock:
                     self._ensure_operational()
                     missing_initialization = set(self.config.active_sides) - self._policy_initialized_sides
@@ -1590,23 +1877,53 @@ class HardwareBackend:
                                 ", ".join(sorted(missing_initialization))
                             )
                         )
-            self.validate_ready(require_policy_target=intent.source == "policy")
+            self.validate_ready(
+                require_policy_target=intent.source == "policy",
+                require_reset_target=intent.source == "reset",
+            )
             with self._lock:
                 self._ensure_operational()
-                if intent.source == "policy" and self._standby_sides:
-                    raise HardwareIOError("policy JointCtrl requested after master standby")
-                if intent.source == "policy":
+                if intent.source in ("policy", "reset") and self._standby_sides:
+                    raise HardwareIOError(f"{intent.source} JointCtrl requested after master standby")
+                if intent.source in ("policy", "reset"):
                     for side in self.config.active_sides:
                         feedback = self._latest_master[side]
                         diagnostics = self._latest_diagnostics[side]
                         if feedback.ctrl_mode != 0x01 or not all(diagnostics.motor_enabled):
                             raise HardwareIOError(
-                                f"{side} policy master must remain ctrl_mode=1 with all six joints enabled"
+                                f"{side} {intent.source} master must remain ctrl_mode=1 with all six joints enabled"
                             )
-                    if self._latest_policy_action != action:
-                        raise HardwareIOError("policy servo intent does not match the latest sequenced ROS source")
-                    if self._latest_policy_source_sequence is None or self._latest_policy_source_session is None:
-                        raise HardwareIOError("policy servo intent is missing its source session/sequence")
+                    if intent.source == "policy":
+                        if self._latest_policy_action != action:
+                            raise HardwareIOError("policy servo intent does not match the latest sequenced ROS source")
+                        if self._latest_policy_source_sequence is None or self._latest_policy_source_session is None:
+                            raise HardwareIOError("policy servo intent is missing its source session/sequence")
+                    else:
+                        descriptor = self._latest_reset_descriptor
+                        if self._latest_reset_action != action or descriptor is None:
+                            raise HardwareIOError("reset servo intent does not match the latest sequenced ROS source")
+                        reset_identity = (
+                            intent.reset_source_session,
+                            intent.reset_transaction_id,
+                            intent.reset_source_sequence,
+                            intent.reset_attempt_number,
+                            intent.reset_config_id,
+                            intent.reset_config_hash,
+                            intent.reset_bridge_epoch,
+                            intent.reset_final,
+                        )
+                        latest_identity = (
+                            descriptor.reset_source_session,
+                            descriptor.reset_transaction_id,
+                            self._latest_reset_source_sequence,
+                            descriptor.attempt_number,
+                            descriptor.reset_config_id,
+                            descriptor.reset_config_hash,
+                            descriptor.bridge_epoch,
+                            descriptor.final,
+                        )
+                        if reset_identity != latest_identity:
+                            raise HardwareIOError("reset servo intent token does not match the latest ROS source")
                     if not self._startup_pair_gate_passed:
                         self._validate_pair_separation(
                             self.config.startup_pair_max_delta_rad,
@@ -1628,7 +1945,7 @@ class HardwareBackend:
 
                 # In HUMAN/alignment/hold the masters are feedback devices.
                 # Only POLICY sends their six arm joints, and never GripperCtrl.
-                if intent.source == "policy":
+                if intent.source in ("policy", "reset"):
                     for side in self.config.active_sides:
                         offset = 0 if side == "left" else 7
                         self._masters[side].command_policy_joints(action[offset : offset + 6])
@@ -1636,17 +1953,24 @@ class HardwareBackend:
                 acknowledgements = self._ros.wait_for_command_acks(puppet_command_sequence)
                 self._last_apply_metadata = {
                     "source": intent.source,
+                    "bridge_session_id": self.bridge_session_id,
+                    "puppet_command_session_id": self.puppet_command_session_id,
                     "bridge_command_sequence": puppet_command_sequence,
                     "driver_boot_ids": {side: acknowledgements[side].driver_boot_id for side in SIDE_ORDER},
                     "driver_ack_receipt_monotonic": {
                         side: acknowledgements[side].receipt_timestamp for side in SIDE_ORDER
                     },
-                    "active_master_sides": list(self.config.active_sides) if intent.source == "policy" else [],
-                    "master_jointctrl_returned": intent.source == "policy",
+                    "active_master_sides": (
+                        list(self.config.active_sides) if intent.source in ("policy", "reset") else []
+                    ),
+                    "master_jointctrl_returned": intent.source in ("policy", "reset"),
                     "ack_semantics": (
                         "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
-                        if intent.source == "policy"
-                        else "both_puppet_sdk_writes_returned_without_exception_no_master_position_write_not_physical_settle"
+                        if intent.source in ("policy", "reset")
+                        else (
+                            "both_puppet_sdk_writes_returned_without_exception_"
+                            "no_master_position_write_not_physical_settle"
+                        )
                     ),
                 }
                 if intent.source == "policy":
@@ -1659,11 +1983,20 @@ class HardwareBackend:
                             policy_source_session=self._latest_policy_source_session,
                             policy_source_sequence=self._latest_policy_source_sequence,
                             puppet_command_sequence=puppet_command_sequence,
+                            applied_action=action,
                             acknowledgements=acknowledgements,
                             active_master_sides=self.config.active_sides,
                         )
                         self._last_policy_applied = policy_identity
                         self._last_policy_applied_metadata = metadata
+                elif intent.source == "reset":
+                    assert self._latest_reset_descriptor is not None
+                    self._last_reset_applied_metadata = self._ros.publish_reset_applied(
+                        descriptor=self._latest_reset_descriptor,
+                        reset_source_sequence=self._latest_reset_source_sequence,
+                        action=action,
+                        hardware_apply=self._last_apply_metadata,
+                    )
         except Exception as exc:
             self.fail_closed(f"servo apply failed: {exc}")
             if isinstance(exc, HardwareIOError):
@@ -1715,7 +2048,8 @@ class HardwareBackend:
             raise HardwareIOError(f"{side} {kind} feedback is stale ({age:.3f}s)")
         if feedback.feedback_rate_hz <= self.config.minimum_feedback_hz:
             raise HardwareIOError(
-                f"{side} {kind} feedback rate {feedback.feedback_rate_hz:.1f} Hz is not > {self.config.minimum_feedback_hz:.1f} Hz"
+                f"{side} {kind} feedback rate {feedback.feedback_rate_hz:.1f} Hz is not > "
+                f"{self.config.minimum_feedback_hz:.1f} Hz"
             )
 
     def _validate_master_diagnostics(self, side: str, now: float) -> None:
@@ -1912,6 +2246,69 @@ def _policy_session_id(value: Any) -> str:
     ):
         raise HardwareIOError("policy source session contains unsafe characters")
     return session
+
+
+def _bounded_identifier(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise HardwareIOError(f"{name} must be a string")
+    normalized = value.strip()
+    if not normalized or len(normalized) > 256:
+        raise HardwareIOError(f"{name} must be a non-empty bounded string")
+    if any(ord(character) < 0x21 or ord(character) > 0x7E for character in normalized):
+        raise HardwareIOError(f"{name} contains unsafe characters")
+    return normalized
+
+
+def _parse_reset_descriptor(value: Any) -> _ResetDescriptor:
+    if not isinstance(value, str):
+        raise HardwareIOError("reset header.frame_id must contain a JSON descriptor")
+    try:
+        payload = json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise HardwareIOError("reset header.frame_id is not valid JSON") from exc
+    required = {
+        "schema_version",
+        "reset_source_session",
+        "reset_transaction_id",
+        "attempt_number",
+        "reset_config_id",
+        "reset_config_hash",
+        "bridge_epoch",
+        "final",
+    }
+    if not isinstance(payload, Mapping) or set(payload) != required:
+        raise HardwareIOError("reset header descriptor schema mismatch")
+    if payload.get("schema_version") != "tailrl_reset_target_v1":
+        raise HardwareIOError("reset target schema version mismatch")
+    attempt = payload.get("attempt_number")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+        raise HardwareIOError("reset target attempt_number must be positive")
+    config_hash = payload.get("reset_config_hash")
+    if (
+        not isinstance(config_hash, str)
+        or len(config_hash) != 64
+        or any(character not in "0123456789abcdef" for character in config_hash)
+    ):
+        raise HardwareIOError("reset target reset_config_hash must be lowercase SHA-256 hex")
+    epoch = payload.get("bridge_epoch")
+    if (
+        not isinstance(epoch, str)
+        or len(epoch) != 32
+        or any(character not in "0123456789abcdef" for character in epoch)
+    ):
+        raise HardwareIOError("reset target bridge_epoch must be lowercase 32-character hex")
+    final = payload.get("final")
+    if not isinstance(final, bool):
+        raise HardwareIOError("reset target final must be bool")
+    return _ResetDescriptor(
+        reset_source_session=_bounded_identifier(payload.get("reset_source_session"), "reset_source_session"),
+        reset_transaction_id=_bounded_identifier(payload.get("reset_transaction_id"), "reset_transaction_id"),
+        attempt_number=attempt,
+        reset_config_id=_bounded_identifier(payload.get("reset_config_id"), "reset_config_id"),
+        reset_config_hash=config_hash,
+        bridge_epoch=epoch,
+        final=final,
+    )
 
 
 def _parse_puppet_health(payload: Any, *, side: str, receipt: float) -> _PuppetHealthSample:

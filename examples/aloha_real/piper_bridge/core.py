@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
-PROTOCOL_VERSION = "tailrl_piper_bridge_v4"
+PROTOCOL_VERSION = "tailrl_piper_bridge_v5"
 ACTION_DIM = 14
 SIDE_ORDER = ("left", "right")
 GRIPPER_INDICES = (6, 13)
@@ -40,6 +40,7 @@ PHASE_WAITING_OPERATOR_CONFIRMATION = "waiting_operator_confirmation"
 PHASE_ALIGNING = "aligning"
 PHASE_READY_FOR_COMMIT = "ready_for_commit"
 PHASE_HUMAN = "human"
+PHASE_RESET = "reset"
 PHASE_FAULT = "fault"
 PHASE_CLOSED = "closed"
 
@@ -101,6 +102,9 @@ class BridgeConfig:
     active_sides: Tuple[str, ...] = ("right",)
     policy_target_left: str = "/tailrl/policy_target_left"
     policy_target_right: str = "/tailrl/policy_target_right"
+    reset_target_left: str = "/tailrl/reset_target_left"
+    reset_target_right: str = "/tailrl/reset_target_right"
+    reset_applied: str = "/tailrl/reset_applied"
     puppet_command_left: str = "/master/joint_left"
     puppet_command_right: str = "/master/joint_right"
     servo_rate_hz: float = 100.0
@@ -129,6 +133,9 @@ class BridgeConfig:
         topic_names = (
             "policy_target_left",
             "policy_target_right",
+            "reset_target_left",
+            "reset_target_right",
+            "reset_applied",
             "puppet_command_left",
             "puppet_command_right",
         )
@@ -240,6 +247,14 @@ class ServoIntent:
     fail_closed: bool = False
     policy_source_session: Optional[str] = None
     policy_source_sequence: Optional[int] = None
+    reset_source_session: Optional[str] = None
+    reset_transaction_id: Optional[str] = None
+    reset_source_sequence: Optional[int] = None
+    reset_attempt_number: Optional[int] = None
+    reset_config_id: Optional[str] = None
+    reset_config_hash: Optional[str] = None
+    reset_bridge_epoch: Optional[str] = None
+    reset_final: Optional[bool] = None
     transition_request_id: Optional[int] = None
     transition_attempt_number: Optional[int] = None
     transition_requested_command_seq: Optional[int] = None
@@ -264,6 +279,21 @@ class _PendingRequest:
     target_state: str
     requested_command_seq: int
     intervention_id: Optional[str]
+
+
+@dataclass(frozen=True)
+class _PendingReset:
+    round_id: str
+    group_id: str
+    episode_id: str
+    initial_config_id: str
+    member_index: int
+    attempt_number: int
+    reset_transaction_id: str
+    reset_config_hash: str
+    reset_source_session: str
+    policy_source_session: str
+    bridge_epoch: str
 
 
 class BridgeCore:
@@ -308,7 +338,28 @@ class BridgeCore:
         self._last_resumed_policy_source_sequence: Optional[int] = None
         self._pending_human_commit: Optional[_PendingRequest] = None
         self._pending_hold_ack: Optional[_PendingRequest] = None
+        self._pending_hold_reset: Optional[_PendingReset] = None
         self._pending_hold_reason: Optional[str] = None
+
+        # Bound by BridgeService before the first status or hardware write.
+        # This process epoch is then pinned into every source acknowledgement.
+        self._bridge_session_id: Optional[str] = None
+        self._puppet_command_session_id: Optional[str] = None
+
+        self._pending_reset: Optional[_PendingReset] = None
+        self._reset_action: Optional[Tuple[float, ...]] = None
+        self._reset_action_timestamp: Optional[float] = None
+        self._reset_source_session: Optional[str] = None
+        self._reset_transaction_id: Optional[str] = None
+        self._reset_source_sequence: Optional[int] = None
+        self._reset_final: Optional[bool] = None
+        self._last_applied_reset_source_session: Optional[str] = None
+        self._last_applied_reset_transaction_id: Optional[str] = None
+        self._last_applied_reset_source_sequence: Optional[int] = None
+        self._last_applied_reset_bridge_command_sequence: Optional[int] = None
+        self._last_applied_reset_action: Optional[Tuple[float, ...]] = None
+        self._last_applied_reset_final = False
+        self._last_completed_reset: Optional[Dict[str, Any]] = None
 
         self._standby_stable_since: Optional[float] = None
         self._teach_stable_since: Optional[float] = None
@@ -338,6 +389,94 @@ class BridgeCore:
         with self._lock:
             return self._fault
 
+    def bind_bridge_epoch(self, bridge_session_id: str, puppet_command_session_id: str) -> None:
+        """Pin the hardware-process epoch before publishing any status."""
+
+        bridge = self._validate_bridge_epoch(bridge_session_id)
+        command = f"tailrl_bridge_command:{bridge}"
+        if puppet_command_session_id != command:
+            raise ValueError("puppet command session does not match the bridge epoch")
+        with self._lock:
+            current = (self._bridge_session_id, self._puppet_command_session_id)
+            wanted = (bridge, command)
+            if current != (None, None) and current != wanted:
+                self._enter_fault("bridge epoch changed while the core was running")
+                raise ValueError("bridge epoch changed while the core was running")
+            self._bridge_session_id, self._puppet_command_session_id = wanted
+            self._status_dirty = True
+
+    def set_reset_action(
+        self,
+        action: Sequence[float],
+        timestamp: Optional[float],
+        *,
+        reset_source_session: str,
+        reset_transaction_id: str,
+        reset_source_sequence: int,
+        attempt_number: int,
+        reset_config_id: str,
+        reset_config_hash: str,
+        bridge_epoch: str,
+        final: bool,
+    ) -> None:
+        """Accept exactly one new paired RESET target for the active transaction."""
+
+        now = self._resolve_time(timestamp)
+        converted = _validate_vector(action, ACTION_DIM, "reset action")
+        session = self._validate_identifier(reset_source_session, "reset_source_session")
+        transaction = self._validate_identifier(reset_transaction_id, "reset_transaction_id")
+        config_id = self._validate_identifier(reset_config_id, "reset_config_id")
+        config_hash = self._validate_sha256(reset_config_hash, "reset_config_hash")
+        epoch = self._validate_bridge_epoch(bridge_epoch)
+        if isinstance(reset_source_sequence, bool) or not isinstance(reset_source_sequence, int):
+            raise ValueError("reset_source_sequence must be an integer")
+        if not 1 <= reset_source_sequence <= 2**32 - 1:
+            raise ValueError("reset_source_sequence must be in [1, 2^32-1]")
+        if isinstance(attempt_number, bool) or not isinstance(attempt_number, int) or attempt_number <= 0:
+            raise ValueError("reset attempt_number must be positive")
+        if not isinstance(final, bool):
+            raise ValueError("reset final must be bool")
+        with self._lock:
+            pending = self._pending_reset
+            if self._phase != PHASE_RESET or pending is None:
+                self._enter_fault("RESET target arrived without an active reset transaction")
+                raise ValueError("RESET target arrived without an active reset transaction")
+            expected = (
+                pending.reset_source_session,
+                pending.reset_transaction_id,
+                pending.attempt_number,
+                pending.initial_config_id,
+                pending.reset_config_hash,
+                pending.bridge_epoch,
+            )
+            received = (session, transaction, attempt_number, config_id, config_hash, epoch)
+            if received != expected:
+                self._enter_fault("RESET target identity does not match reset_prepare")
+                raise ValueError("RESET target identity does not match reset_prepare")
+            previous = self._reset_source_sequence or 0
+            if reset_source_sequence != previous + 1:
+                self._enter_fault(
+                    "RESET source sequence must be contiguous ({} != {})".format(
+                        reset_source_sequence,
+                        previous + 1,
+                    )
+                )
+                raise ValueError("RESET source sequence must be contiguous")
+            if self._reset_final is True:
+                self._enter_fault("RESET target arrived after the final source token")
+                raise ValueError("RESET target arrived after the final source token")
+            if self._pending_servo_intent is not None:
+                self._enter_fault("RESET target arrived before the prior hardware apply completed")
+                raise ValueError("RESET target arrived before the prior hardware apply completed")
+            self._reset_action = converted
+            self._reset_action_timestamp = now
+            self._reset_source_session = session
+            self._reset_transaction_id = transaction
+            self._reset_source_sequence = reset_source_sequence
+            self._reset_final = final
+            self._force_servo = True
+            self._status_dirty = True
+
     def set_policy_action(
         self,
         action: Sequence[float],
@@ -362,6 +501,9 @@ class BridgeCore:
         with self._lock:
             if self._phase in (PHASE_FAULT, PHASE_CLOSED):
                 return
+            if self._phase == PHASE_RESET:
+                self._enter_fault("POLICY target arrived while RESET owns the command source")
+                raise ValueError("POLICY target arrived while RESET owns the command source")
             if self._policy_source_session is not None and session != self._policy_source_session:
                 self._enter_fault("policy source session changed without a bridge restart")
                 raise ValueError("policy source session changed without a bridge restart")
@@ -494,6 +636,7 @@ class BridgeCore:
         apply_metadata: Mapping[str, Any],
         policy_applied_metadata: Optional[Mapping[str, Any]] = None,
         now: Optional[float] = None,
+        reset_applied_metadata: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], ...]:
         """Commit one intent only after the backend proves both SDK writes.
 
@@ -515,6 +658,7 @@ class BridgeCore:
             ):
                 raise ValueError("hardware apply bridge command sequence did not strictly advance")
             normalized_policy = None
+            normalized_reset = None
             if intent.source == "policy":
                 token_is_new = (intent.policy_source_session, intent.policy_source_sequence) != (
                     self._last_applied_policy_source_session,
@@ -541,6 +685,12 @@ class BridgeCore:
                     actual = (intent.policy_source_session, intent.policy_source_sequence)
                     if actual != expected:
                         raise ValueError("applied POLICY resume token differs from the requested seed token")
+            elif intent.source == "reset":
+                normalized_reset = self._validate_reset_applied_metadata(reset_applied_metadata, intent)
+                if normalized_reset["bridge_command_sequence"] != normalized_apply["bridge_command_sequence"]:
+                    raise ValueError("RESET and hardware apply acknowledgements identify different commands")
+                if normalized_reset["hardware_apply"] != normalized_apply:
+                    raise ValueError("RESET applied metadata does not contain the exact hardware apply evidence")
 
             self._pending_servo_intent = None
             self._last_applied_action = intent.action
@@ -563,6 +713,15 @@ class BridgeCore:
                     self._hold_action = None
                     self._set_phase(PHASE_POLICY, "POLICY resumed after the exact no-motion seed was applied")
                     messages.append(self._emit_status(current_time))
+            elif intent.source == "reset":
+                assert normalized_reset is not None
+                self._last_applied_reset_source_session = intent.reset_source_session
+                self._last_applied_reset_transaction_id = intent.reset_transaction_id
+                self._last_applied_reset_source_sequence = intent.reset_source_sequence
+                self._last_applied_reset_bridge_command_sequence = command_sequence
+                self._last_applied_reset_action = intent.action
+                self._last_applied_reset_final = bool(intent.reset_final)
+                self._status_dirty = True
             elif intent.source == "human":
                 human_message = self._human_command_message(intent, normalized_apply)
                 pending_commit = self._pending_human_commit
@@ -593,6 +752,7 @@ class BridgeCore:
             if reason is None:
                 return ()
             request = self._pending_hold_ack
+            reset = self._pending_hold_reset
             message: Dict[str, Any] = {
                 "protocol_version": PROTOCOL_VERSION,
                 "message_type": "hold_ack",
@@ -600,8 +760,12 @@ class BridgeCore:
                 "fault": self._fault,
                 "reason": reason,
                 "ack_timestamp": current_time,
+                "bridge_session_id": self._bridge_session_id,
+                "puppet_command_session_id": self._puppet_command_session_id,
                 "last_transition_sequence": self._transition_sequence,
                 "last_bridge_command_sequence": self._last_bridge_command_sequence or 0,
+                "last_reset_source_sequence": self._last_applied_reset_source_sequence or 0,
+                "last_reset_bridge_command_sequence": self._last_applied_reset_bridge_command_sequence or 0,
                 "hardware_fail_closed": True,
                 "ack_semantics": "hardware_fail_closed_returned_without_exception",
                 "active_sides": list(self._config.active_sides),
@@ -616,7 +780,10 @@ class BridgeCore:
                         "intervention_id": request.intervention_id,
                     }
                 )
+            if reset is not None:
+                message.update(self._reset_identity_payload(reset))
             self._pending_hold_ack = None
+            self._pending_hold_reset = None
             self._pending_hold_reason = None
             return (message,)
 
@@ -639,8 +806,18 @@ class BridgeCore:
                 raise ValueError("hold reason must be a string")
             normalized_reason = reason.strip() or "no reason supplied"
             self._pending_hold_ack = self._pending
+            self._pending_hold_reset = self._pending_reset
             self._pending_hold_reason = normalized_reason
             self._enter_fault(f"client hold: {normalized_reason}")
+            return
+
+        if message_type in ("reset_prepare", "reset_complete"):
+            self._validate_active_sides(payload.get("active_sides"))
+            pending = self._reset_from_payload(payload)
+            if message_type == "reset_prepare":
+                self._handle_reset_prepare(pending, now)
+            else:
+                self._handle_reset_complete(pending, payload, now)
             return
 
         if message_type in ("policy_pause", "policy_resume"):
@@ -671,6 +848,126 @@ class BridgeCore:
             self._handle_commit(request, now)
         else:
             raise ValueError(f"unsupported message_type {message_type!r}")
+
+    def _handle_reset_prepare(self, reset: _PendingReset, now: float) -> None:
+        if self._bridge_session_id is None or self._puppet_command_session_id is None:
+            raise ValueError("bridge epoch is not bound")
+        if reset.bridge_epoch != self._bridge_session_id:
+            raise ValueError("reset_prepare bridge epoch does not match this bridge process")
+        if self._pending is not None or self._pending_human_commit is not None or self._pending_reset is not None:
+            raise ValueError("reset_prepare is invalid while another request is pending")
+        if self._phase not in (PHASE_POLICY, PHASE_POLICY_PAUSED):
+            raise ValueError("reset_prepare is only valid from policy or policy_paused")
+        problem = self._feedback_problem(now)
+        if problem:
+            raise ValueError(problem)
+
+        if self._phase == PHASE_POLICY:
+            self._policy_pause_generation += 1
+            self._policy_pause_action_generation = self._policy_action_generation
+            if self._last_applied_policy_source_session is None:
+                # Initial startup has no unrecorded seed.  Reserve a recoverable
+                # baseline in the environment's policy session at sequence 0;
+                # the first post-reset seed must therefore be exact sequence 1.
+                if self._last_applied_action is not None:
+                    raise ValueError("applied POLICY action is missing its source token")
+                self._policy_pause_source_session = reset.policy_source_session
+                self._policy_pause_source_sequence = 0
+            else:
+                if self._last_applied_policy_source_session != reset.policy_source_session:
+                    raise ValueError("reset_prepare policy source session differs from the applied POLICY source")
+                self._policy_pause_source_session = self._last_applied_policy_source_session
+                self._policy_pause_source_sequence = self._last_applied_policy_source_sequence
+        else:
+            if self._policy_pause_source_session != reset.policy_source_session:
+                raise ValueError("reset_prepare policy source session differs from the active pause")
+
+        self._pending_reset = reset
+        self._reset_action = None
+        self._reset_action_timestamp = None
+        self._reset_source_session = None
+        self._reset_transaction_id = None
+        self._reset_source_sequence = None
+        self._reset_final = None
+        self._last_applied_reset_source_session = None
+        self._last_applied_reset_transaction_id = None
+        self._last_applied_reset_source_sequence = None
+        self._last_applied_reset_bridge_command_sequence = None
+        self._last_applied_reset_action = None
+        self._last_applied_reset_final = False
+        self._last_completed_reset = None
+        self._hold_action = None
+        self._set_phase(PHASE_RESET, "transactional RESET prepared; awaiting the first sequenced target")
+
+    def _handle_reset_complete(
+        self,
+        reset: _PendingReset,
+        payload: Mapping[str, Any],
+        now: float,
+    ) -> None:
+        if self._phase != PHASE_RESET or self._pending_reset is None:
+            raise ValueError("reset_complete requires an active RESET transaction")
+        if reset != self._pending_reset:
+            raise ValueError("reset_complete identity differs from reset_prepare")
+        if self._pending_servo_intent is not None:
+            raise ValueError("reset_complete cannot race an unacknowledged hardware intent")
+        source_sequence = payload.get("final_reset_source_sequence")
+        bridge_sequence = payload.get("final_bridge_command_sequence")
+        final_action = _validate_vector(payload.get("final_action"), ACTION_DIM, "reset final_action")
+        if (
+            isinstance(source_sequence, bool)
+            or not isinstance(source_sequence, int)
+            or source_sequence <= 0
+            or isinstance(bridge_sequence, bool)
+            or not isinstance(bridge_sequence, int)
+            or bridge_sequence <= 0
+        ):
+            raise ValueError("reset_complete watermarks must be positive integers")
+        if self._reset_source_sequence != self._last_applied_reset_source_sequence:
+            raise ValueError("reset_complete has a received RESET target that was not applied")
+        expected = (
+            self._last_applied_reset_source_session,
+            self._last_applied_reset_transaction_id,
+            self._last_applied_reset_source_sequence,
+            self._last_applied_reset_bridge_command_sequence,
+            self._last_applied_reset_action,
+            self._last_applied_reset_final,
+        )
+        actual = (
+            reset.reset_source_session,
+            reset.reset_transaction_id,
+            source_sequence,
+            bridge_sequence,
+            final_action,
+            True,
+        )
+        if expected != actual:
+            raise ValueError("reset_complete does not match the exact final applied RESET command")
+        self._last_completed_reset = {
+            "reset_transaction_id": reset.reset_transaction_id,
+            "attempt_number": reset.attempt_number,
+            "reset_source_session": reset.reset_source_session,
+            "final_reset_source_sequence": source_sequence,
+            "final_bridge_command_sequence": bridge_sequence,
+            "reset_config_id": reset.initial_config_id,
+            "reset_config_hash": reset.reset_config_hash,
+            "bridge_epoch": reset.bridge_epoch,
+            "final_action": list(final_action),
+            "completed_at": now,
+        }
+        # RESET prepare deliberately clears the earlier POLICY hold.  Once the
+        # exact final RESET command is acknowledged, preserve that same action
+        # as the 100 Hz paused hold until an exact no-motion POLICY seed resumes
+        # the bridge.  Hold intents write puppets only; masters keep their last
+        # successfully returned JointCtrl targets.
+        if self._last_applied_reset_action is None:  # pragma: no cover - guarded by exact match above
+            raise ValueError("reset_complete has no final applied action to hold")
+        self._hold_action = self._last_applied_reset_action
+        self._pending_reset = None
+        self._reset_action = None
+        self._reset_action_timestamp = None
+        self._reset_final = None
+        self._set_phase(PHASE_POLICY_PAUSED, "RESET completed at an exact durable watermark; POLICY remains paused")
 
     def _handle_policy_pause(self, generation: int, reason: str, now: float) -> None:
         if self._pending is not None or self._pending_human_commit is not None:
@@ -826,6 +1123,9 @@ class BridgeCore:
         if self._phase == PHASE_POLICY_PAUSED:
             return
 
+        if self._phase == PHASE_RESET:
+            return
+
         if self._phase == PHASE_STANDBY:
             if self._all_standby():
                 if self._standby_stable_since is None:
@@ -900,6 +1200,22 @@ class BridgeCore:
             action = self._master_target_action()
             source = "human"
             fail_closed = False
+        elif self._phase == PHASE_RESET:
+            token = (
+                self._reset_source_session,
+                self._reset_transaction_id,
+                self._reset_source_sequence,
+            )
+            applied = (
+                self._last_applied_reset_source_session,
+                self._last_applied_reset_transaction_id,
+                self._last_applied_reset_source_sequence,
+            )
+            if self._reset_action is None or token == applied:
+                return None
+            action = self._reset_action
+            source = "reset"
+            fail_closed = False
         else:
             # Never turn a merely received policy target into a command while
             # failing closed. Only a successfully applied target is safe to
@@ -922,6 +1238,22 @@ class BridgeCore:
             fail_closed=fail_closed,
             policy_source_session=self._policy_source_session if source == "policy" else None,
             policy_source_sequence=self._policy_source_sequence if source == "policy" else None,
+            reset_source_session=self._reset_source_session if source == "reset" else None,
+            reset_transaction_id=self._reset_transaction_id if source == "reset" else None,
+            reset_source_sequence=self._reset_source_sequence if source == "reset" else None,
+            reset_attempt_number=(
+                self._pending_reset.attempt_number if source == "reset" and self._pending_reset is not None else None
+            ),
+            reset_config_id=(
+                self._pending_reset.initial_config_id if source == "reset" and self._pending_reset is not None else None
+            ),
+            reset_config_hash=(
+                self._pending_reset.reset_config_hash if source == "reset" and self._pending_reset is not None else None
+            ),
+            reset_bridge_epoch=(
+                self._pending_reset.bridge_epoch if source == "reset" and self._pending_reset is not None else None
+            ),
+            reset_final=self._reset_final if source == "reset" else None,
             transition_request_id=None if transition_request is None else transition_request.request_id,
             transition_attempt_number=None if transition_request is None else transition_request.attempt_number,
             transition_requested_command_seq=(
@@ -1133,6 +1465,8 @@ class BridgeCore:
             raise ValueError("hardware apply metadata must be a mapping")
         required = {
             "source",
+            "bridge_session_id",
+            "puppet_command_session_id",
             "bridge_command_sequence",
             "driver_boot_ids",
             "driver_ack_receipt_monotonic",
@@ -1142,6 +1476,14 @@ class BridgeCore:
         }
         if set(metadata) != required or metadata.get("source") != source:
             raise ValueError("hardware apply metadata schema/source mismatch")
+        bridge_session = self._validate_bridge_epoch(metadata.get("bridge_session_id"))
+        command_session = metadata.get("puppet_command_session_id")
+        if (
+            bridge_session != self._bridge_session_id
+            or command_session != self._puppet_command_session_id
+            or command_session != f"tailrl_bridge_command:{bridge_session}"
+        ):
+            raise ValueError("hardware apply metadata belongs to a different bridge epoch")
         command_sequence = metadata.get("bridge_command_sequence")
         if (
             isinstance(command_sequence, bool)
@@ -1155,9 +1497,9 @@ class BridgeCore:
         )
         active_master_sides = metadata.get("active_master_sides")
         master_write = metadata.get("master_jointctrl_returned")
-        if source == "policy":
+        if source in ("policy", "reset"):
             if active_master_sides != list(self._config.active_sides) or master_write is not True:
-                raise ValueError("POLICY apply metadata is missing active-master JointCtrl evidence")
+                raise ValueError("active-master apply metadata is missing JointCtrl evidence")
             expected_semantics = (
                 "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
             )
@@ -1171,6 +1513,8 @@ class BridgeCore:
             raise ValueError("hardware apply acknowledgement semantics mismatch")
         return {
             "source": source,
+            "bridge_session_id": bridge_session,
+            "puppet_command_session_id": command_session,
             "bridge_command_sequence": command_sequence,
             "driver_boot_ids": boots,
             "driver_ack_receipt_monotonic": receipts,
@@ -1197,9 +1541,10 @@ class BridgeCore:
             "driver_ack_receipt_monotonic",
             "active_master_sides",
             "master_jointctrl_returned",
+            "applied_action",
             "ack_semantics",
         }
-        if set(metadata) != required or metadata.get("schema_version") != "tailrl_policy_applied_v1":
+        if set(metadata) != required or metadata.get("schema_version") != "tailrl_policy_applied_v2":
             raise ValueError("POLICY applied metadata schema mismatch")
         session, sequence = self._validate_policy_source_token(
             metadata.get("policy_source_session"),
@@ -1217,6 +1562,8 @@ class BridgeCore:
         command_session = metadata.get("puppet_command_session_id")
         if command_session != f"tailrl_bridge_command:{bridge_session}":
             raise ValueError("POLICY applied puppet command session does not match the bridge session")
+        if bridge_session != self._bridge_session_id or command_session != self._puppet_command_session_id:
+            raise ValueError("POLICY applied acknowledgement belongs to a different bridge epoch")
         command_sequence = metadata.get("puppet_command_sequence")
         if (
             isinstance(command_sequence, bool)
@@ -1235,8 +1582,11 @@ class BridgeCore:
             or metadata.get("ack_semantics") != expected_semantics
         ):
             raise ValueError("POLICY applied active-master evidence is invalid")
+        applied_action = _validate_vector(metadata.get("applied_action"), ACTION_DIM, "POLICY applied_action")
+        if applied_action != intent.action:
+            raise ValueError("POLICY applied action does not match the pending hardware intent")
         return {
-            "schema_version": "tailrl_policy_applied_v1",
+            "schema_version": "tailrl_policy_applied_v2",
             "policy_source_session": session,
             "policy_source_sequence": sequence,
             "bridge_session_id": bridge_session,
@@ -1246,7 +1596,77 @@ class BridgeCore:
             "driver_ack_receipt_monotonic": receipts,
             "active_master_sides": list(self._config.active_sides),
             "master_jointctrl_returned": True,
+            "applied_action": list(applied_action),
             "ack_semantics": expected_semantics,
+        }
+
+    def _validate_reset_applied_metadata(
+        self,
+        metadata: Any,
+        intent: ServoIntent,
+    ) -> Dict[str, Any]:
+        if not isinstance(metadata, Mapping):
+            raise ValueError("RESET applied metadata must be a mapping")
+        required = {
+            "schema_version",
+            "reset_source_session",
+            "reset_transaction_id",
+            "reset_source_sequence",
+            "attempt_number",
+            "reset_config_id",
+            "reset_config_hash",
+            "bridge_epoch",
+            "bridge_command_sequence",
+            "final",
+            "applied_action",
+            "hardware_apply",
+        }
+        if set(metadata) != required or metadata.get("schema_version") != "tailrl_reset_applied_v1":
+            raise ValueError("RESET applied metadata schema mismatch")
+        action = _validate_vector(metadata.get("applied_action"), ACTION_DIM, "RESET applied_action")
+        expected_identity = (
+            intent.reset_source_session,
+            intent.reset_transaction_id,
+            intent.reset_source_sequence,
+            intent.reset_attempt_number,
+            intent.reset_config_id,
+            intent.reset_config_hash,
+            intent.reset_bridge_epoch,
+            intent.reset_final,
+            intent.action,
+        )
+        received_identity = (
+            metadata.get("reset_source_session"),
+            metadata.get("reset_transaction_id"),
+            metadata.get("reset_source_sequence"),
+            metadata.get("attempt_number"),
+            metadata.get("reset_config_id"),
+            metadata.get("reset_config_hash"),
+            metadata.get("bridge_epoch"),
+            metadata.get("final"),
+            action,
+        )
+        if received_identity != expected_identity:
+            raise ValueError("RESET applied metadata does not match the pending source token")
+        hardware_apply = self._validate_hardware_apply_metadata(metadata.get("hardware_apply"), "reset")
+        bridge_sequence = metadata.get("bridge_command_sequence")
+        if bridge_sequence != hardware_apply["bridge_command_sequence"]:
+            raise ValueError("RESET applied bridge command watermark disagrees with hardware evidence")
+        if metadata.get("bridge_epoch") != hardware_apply["bridge_session_id"]:
+            raise ValueError("RESET applied bridge epoch disagrees with hardware evidence")
+        return {
+            "schema_version": "tailrl_reset_applied_v1",
+            "reset_source_session": intent.reset_source_session,
+            "reset_transaction_id": intent.reset_transaction_id,
+            "reset_source_sequence": intent.reset_source_sequence,
+            "attempt_number": intent.reset_attempt_number,
+            "reset_config_id": intent.reset_config_id,
+            "reset_config_hash": intent.reset_config_hash,
+            "bridge_epoch": intent.reset_bridge_epoch,
+            "bridge_command_sequence": bridge_sequence,
+            "final": intent.reset_final,
+            "applied_action": list(action),
+            "hardware_apply": hardware_apply,
         }
 
     def _human_command_message(
@@ -1382,9 +1802,14 @@ class BridgeCore:
             "topics": {
                 "policy_target_left": self._config.policy_target_left,
                 "policy_target_right": self._config.policy_target_right,
+                "reset_target_left": self._config.reset_target_left,
+                "reset_target_right": self._config.reset_target_right,
+                "reset_applied": self._config.reset_applied,
                 "puppet_command_left": self._config.puppet_command_left,
                 "puppet_command_right": self._config.puppet_command_right,
             },
+            "bridge_session_id": self._bridge_session_id,
+            "puppet_command_session_id": self._puppet_command_session_id,
             "phase": self._phase,
             "detail": self._detail,
             "status_timestamp": now,
@@ -1407,6 +1832,10 @@ class BridgeCore:
             # proves that all preceding TRANSITION command messages are the
             # complete durable tail that the client must persist.
             "last_transition_sequence": self._transition_sequence,
+            "last_applied_reset_source_session": self._last_applied_reset_source_session,
+            "last_applied_reset_transaction_id": self._last_applied_reset_transaction_id,
+            "last_applied_reset_source_sequence": self._last_applied_reset_source_sequence,
+            "last_applied_reset_bridge_command_sequence": self._last_applied_reset_bridge_command_sequence,
         }
         if self._policy_pause_action_generation is not None:
             message["policy_pause_action_generation"] = self._policy_pause_action_generation
@@ -1422,6 +1851,10 @@ class BridgeCore:
                     "intervention_id": self._pending.intervention_id,
                 }
             )
+        if self._pending_reset is not None:
+            message.update(self._reset_identity_payload(self._pending_reset))
+        if self._last_completed_reset is not None:
+            message["last_completed_reset"] = dict(self._last_completed_reset)
         return message
 
     def _emit_status(self, now: float) -> Dict[str, Any]:
@@ -1447,6 +1880,86 @@ class BridgeCore:
         elif intervention_id is not None:
             raise ValueError("POLICY request must not carry intervention_id")
         return _PendingRequest(target_state=target_state, intervention_id=intervention_id, **values)
+
+    def _reset_from_payload(self, payload: Mapping[str, Any]) -> _PendingReset:
+        member_index = payload.get("member_index")
+        attempt_number = payload.get("attempt_number")
+        if isinstance(member_index, bool) or not isinstance(member_index, int) or member_index < 0:
+            raise ValueError("reset member_index must be a non-negative integer")
+        if isinstance(attempt_number, bool) or not isinstance(attempt_number, int) or attempt_number <= 0:
+            raise ValueError("reset attempt_number must be a positive integer")
+        return _PendingReset(
+            round_id=self._validate_identifier(payload.get("round_id"), "round_id"),
+            group_id=self._validate_identifier(payload.get("group_id"), "group_id"),
+            episode_id=self._validate_identifier(payload.get("episode_id"), "episode_id"),
+            initial_config_id=self._validate_identifier(
+                payload.get("initial_config_id"),
+                "initial_config_id",
+            ),
+            member_index=member_index,
+            attempt_number=attempt_number,
+            reset_transaction_id=self._validate_identifier(
+                payload.get("reset_transaction_id"),
+                "reset_transaction_id",
+            ),
+            reset_config_hash=self._validate_sha256(payload.get("reset_config_hash"), "reset_config_hash"),
+            reset_source_session=self._validate_identifier(
+                payload.get("reset_source_session"),
+                "reset_source_session",
+            ),
+            policy_source_session=self._validate_identifier(
+                payload.get("policy_source_session"),
+                "policy_source_session",
+            ),
+            bridge_epoch=self._validate_bridge_epoch(payload.get("bridge_epoch")),
+        )
+
+    @staticmethod
+    def _reset_identity_payload(reset: _PendingReset) -> Dict[str, Any]:
+        return {
+            "round_id": reset.round_id,
+            "group_id": reset.group_id,
+            "episode_id": reset.episode_id,
+            "initial_config_id": reset.initial_config_id,
+            "member_index": reset.member_index,
+            "attempt_number": reset.attempt_number,
+            "reset_transaction_id": reset.reset_transaction_id,
+            "reset_config_hash": reset.reset_config_hash,
+            "reset_source_session": reset.reset_source_session,
+            "policy_source_session": reset.policy_source_session,
+            "bridge_epoch": reset.bridge_epoch,
+        }
+
+    @staticmethod
+    def _validate_identifier(value: Any, name: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be a string")
+        normalized = value.strip()
+        if not normalized or len(normalized) > 256:
+            raise ValueError(f"{name} must be a non-empty bounded string")
+        if any(ord(character) < 0x21 or ord(character) > 0x7E for character in normalized):
+            raise ValueError(f"{name} contains unsafe characters")
+        return normalized
+
+    @staticmethod
+    def _validate_sha256(value: Any, name: str) -> str:
+        if (
+            not isinstance(value, str)
+            or len(value) != 64
+            or any(character not in "0123456789abcdef" for character in value)
+        ):
+            raise ValueError(f"{name} must be a lowercase SHA-256 hex digest")
+        return value
+
+    @staticmethod
+    def _validate_bridge_epoch(value: Any) -> str:
+        if (
+            not isinstance(value, str)
+            or len(value) != 32
+            or any(character not in "0123456789abcdef" for character in value)
+        ):
+            raise ValueError("bridge epoch must be a lowercase 32-character hex ID")
+        return value
 
     def _require_matching_request(self, request: _PendingRequest) -> None:
         if self._pending is None or request != self._pending:
@@ -1525,6 +2038,7 @@ __all__ = [
     "PHASE_POLICY",
     "PHASE_POLICY_PAUSED",
     "PHASE_POLICY_RESUMING",
+    "PHASE_RESET",
     "PHASE_READY_FOR_COMMIT",
     "PHASE_STANDBY",
     "PHASE_WAITING_OPERATOR_CONFIRMATION",

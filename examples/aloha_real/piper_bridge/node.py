@@ -71,12 +71,18 @@ class NodeConfig:
         bridge_topics = (
             self.bridge.policy_target_left,
             self.bridge.policy_target_right,
+            self.bridge.reset_target_left,
+            self.bridge.reset_target_right,
+            self.bridge.reset_applied,
             self.bridge.puppet_command_left,
             self.bridge.puppet_command_right,
         )
         hardware_topics = (
             self.hardware.policy_target_left,
             self.hardware.policy_target_right,
+            self.hardware.reset_target_left,
+            self.hardware.reset_target_right,
+            self.hardware.reset_applied,
             self.hardware.puppet_command_left,
             self.hardware.puppet_command_right,
         )
@@ -116,6 +122,9 @@ class NodeConfig:
             "topics": {
                 "policy_target_left": self.bridge.policy_target_left,
                 "policy_target_right": self.bridge.policy_target_right,
+                "reset_target_left": self.bridge.reset_target_left,
+                "reset_target_right": self.bridge.reset_target_right,
+                "reset_applied": self.bridge.reset_applied,
                 "puppet_feedback_left": self.hardware.puppet_feedback_left,
                 "puppet_feedback_right": self.hardware.puppet_feedback_right,
                 "puppet_command_left": self.bridge.puppet_command_left,
@@ -359,6 +368,18 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=_env("PIPER_POLICY_TARGET_RIGHT", "/tailrl/policy_target_right"),
     )
     parser.add_argument(
+        "--reset-target-left",
+        default=_env("PIPER_RESET_TARGET_LEFT", "/tailrl/reset_target_left"),
+    )
+    parser.add_argument(
+        "--reset-target-right",
+        default=_env("PIPER_RESET_TARGET_RIGHT", "/tailrl/reset_target_right"),
+    )
+    parser.add_argument(
+        "--reset-applied",
+        default=_env("PIPER_RESET_APPLIED", "/tailrl/reset_applied"),
+    )
+    parser.add_argument(
         "--puppet-feedback-left",
         default=_env("PIPER_PUPPET_FEEDBACK_LEFT", "/puppet/joint_left"),
     )
@@ -398,6 +419,9 @@ def config_from_args(args: argparse.Namespace) -> NodeConfig:
     common_topics = {
         "policy_target_left": str(args.policy_target_left),
         "policy_target_right": str(args.policy_target_right),
+        "reset_target_left": str(args.reset_target_left),
+        "reset_target_right": str(args.reset_target_right),
+        "reset_applied": str(args.reset_applied),
         "puppet_command_left": str(args.puppet_command_left),
         "puppet_command_right": str(args.puppet_command_right),
     }

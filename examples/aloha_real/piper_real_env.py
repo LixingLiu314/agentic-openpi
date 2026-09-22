@@ -84,8 +84,10 @@ MAX_ABS_JOINT_RAD = 2.0 * math.pi
 
 CAPTURE_TIMING_SCHEMA_VERSION = "piper_capture_timing_v1"
 CAPTURE_BUNDLE_SEMANTICS = "latest_sample_bundle_not_hardware_synchronized"
-POLICY_APPLIED_SCHEMA_VERSION = "tailrl_policy_applied_v1"
+POLICY_APPLIED_SCHEMA_VERSION = "tailrl_policy_applied_v2"
+RESET_APPLIED_SCHEMA_VERSION = "tailrl_reset_applied_v1"
 POLICY_SOURCE_PREFIX = "tailrl_policy_source:"
+RESET_SOURCE_PREFIX = "tailrl_reset_source:"
 DIRECT_COMMAND_PREFIX = "tailrl_bridge_command:direct_env_"
 _CAPTURE_SOURCE_NAMES = (
     "cam_high",
@@ -132,6 +134,44 @@ class PolicyAppliedReceipt:
             "publish_monotonic_seconds": self.token.publish_monotonic_seconds,
             "ack_receipt_monotonic_seconds": self.ack_receipt_monotonic_seconds,
             "ack_semantics": self.bridge_payload.get("ack_semantics", ""),
+            "bridge": dict(self.bridge_payload),
+        }
+
+
+@dataclass(frozen=True)
+class ResetStepIntent:
+    """Pre-publication identity, observation, and action for one RESET point."""
+
+    reset_source_session: str
+    reset_transaction_id: str
+    sequence: int
+    action: np.ndarray
+    observation: Mapping[str, Any]
+    observation_timestamp: float
+    input_conversion: Mapping[str, Any]
+    scheduled_publish_monotonic_seconds: float
+    final: bool
+
+
+@dataclass(frozen=True)
+class ResetAppliedReceipt:
+    """Exact bridge/driver proof for one RESET point."""
+
+    reset_source_session: str
+    reset_transaction_id: str
+    sequence: int
+    publish_monotonic_seconds: float
+    ack_receipt_monotonic_seconds: float
+    bridge_payload: Mapping[str, Any]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "piper_env_reset_ack_v1",
+            "reset_source_session": self.reset_source_session,
+            "reset_transaction_id": self.reset_transaction_id,
+            "reset_source_sequence": self.sequence,
+            "publish_monotonic_seconds": self.publish_monotonic_seconds,
+            "ack_receipt_monotonic_seconds": self.ack_receipt_monotonic_seconds,
             "bridge": dict(self.bridge_payload),
         }
 
@@ -295,8 +335,13 @@ class PiperRealEnv:
         cmd_left_topic: str = "/master/joint_left",
         cmd_right_topic: str = "/master/joint_right",
         policy_applied_topic: str = "/tailrl/policy_applied",
+        reset_target_left_topic: str = "/tailrl/reset_target_left",
+        reset_target_right_topic: str = "/tailrl/reset_target_right",
+        reset_applied_topic: str = "/tailrl/reset_applied",
         require_policy_applied_ack: bool = False,
+        require_reset_applied_ack: bool = False,
         policy_apply_timeout_seconds: float = 0.25,
+        reset_apply_timeout_seconds: float = 0.25,
         expected_active_master_sides: tuple[str, ...] = ("right",),
         gripper_open: float = DEFAULT_GRIPPER_OPEN,
         gripper_close: float = DEFAULT_GRIPPER_CLOSE,
@@ -317,8 +362,21 @@ class PiperRealEnv:
             raise ValueError("topic_wait_timeout must be finite and non-negative")
         if not math.isfinite(policy_apply_timeout_seconds) or policy_apply_timeout_seconds <= 0:
             raise ValueError("policy_apply_timeout_seconds must be finite and positive")
+        if not math.isfinite(reset_apply_timeout_seconds) or reset_apply_timeout_seconds <= 0:
+            raise ValueError("reset_apply_timeout_seconds must be finite and positive")
         if not isinstance(policy_applied_topic, str) or not policy_applied_topic.startswith("/"):
             raise ValueError("policy_applied_topic must be an absolute ROS topic")
+        reset_topics = (reset_target_left_topic, reset_target_right_topic, reset_applied_topic)
+        if any(not isinstance(topic, str) or not topic.startswith("/") for topic in reset_topics):
+            raise ValueError("reset topics must be absolute ROS topics")
+        all_command_topics = (
+            cmd_left_topic,
+            cmd_right_topic,
+            policy_applied_topic,
+            *reset_topics,
+        )
+        if len(set(all_command_topics)) != len(all_command_topics):
+            raise ValueError("policy/reset command and applied topics must be distinct")
         expected_sides = tuple(expected_active_master_sides)
         if (
             not expected_sides
@@ -330,7 +388,9 @@ class PiperRealEnv:
         self._reset_move_time = float(reset_move_time)
         self._dry_run = bool(dry_run)
         self._require_policy_applied_ack = bool(require_policy_applied_ack)
+        self._require_reset_applied_ack = bool(require_reset_applied_ack)
         self._policy_apply_timeout_seconds = float(policy_apply_timeout_seconds)
+        self._reset_apply_timeout_seconds = float(reset_apply_timeout_seconds)
         self._expected_active_master_sides = expected_sides
 
         bindings = _load_ros_bindings() if _ros_bindings is None else _ros_bindings
@@ -346,6 +406,7 @@ class PiperRealEnv:
             if self._require_policy_applied_ack
             else f"{DIRECT_COMMAND_PREFIX}{session_uuid}"
         )
+        self._reset_source_session = f"{RESET_SOURCE_PREFIX}{uuid.uuid4().hex}"
         self._policy_sequence = 0
         self._last_published_sequence = 0
         self._last_applied_sequence = 0
@@ -354,7 +415,15 @@ class PiperRealEnv:
         self._driver_boot_ids: dict[str, str] = {}
         self._policy_ack_fault = ""
         self._policy_applied_receipts: dict[int, tuple[dict[str, Any], float]] = {}
+        self._published_policy_actions: dict[int, tuple[float, ...]] = {}
         self._last_command_receipt: PolicyAppliedReceipt | None = None
+        self._active_reset_transaction_id: str | None = None
+        self._reset_sequence = 0
+        self._last_reset_applied_sequence = 0
+        self._last_reset_bridge_command_sequence = 0
+        self._reset_ack_fault = ""
+        self._reset_applied_receipts: dict[tuple[str, int], tuple[dict[str, Any], float]] = {}
+        self._last_reset_command_receipt: ResetAppliedReceipt | None = None
 
         self._img_high: np.ndarray | None = None
         self._img_left: np.ndarray | None = None
@@ -403,10 +472,35 @@ class PiperRealEnv:
                     tcp_nodelay=True,
                 )
             )
+        if self._require_reset_applied_ack:
+            self._subscribers.append(
+                self._ros.Subscriber(
+                    reset_applied_topic,
+                    bindings.string_type,
+                    self._cb_reset_applied,
+                    queue_size=10,
+                    tcp_nodelay=True,
+                )
+            )
 
         self._pub_left = self._ros.Publisher(cmd_left_topic, bindings.joint_state_type, queue_size=10)
         self._pub_right = self._ros.Publisher(cmd_right_topic, bindings.joint_state_type, queue_size=10)
-        self._publishers = [self._pub_left, self._pub_right]
+        self._pub_reset_left = self._ros.Publisher(
+            reset_target_left_topic,
+            bindings.joint_state_type,
+            queue_size=10,
+        )
+        self._pub_reset_right = self._ros.Publisher(
+            reset_target_right_topic,
+            bindings.joint_state_type,
+            queue_size=10,
+        )
+        self._publishers = [
+            self._pub_left,
+            self._pub_right,
+            self._pub_reset_left,
+            self._pub_reset_right,
+        ]
 
         self._ros.loginfo("[PiperRealEnv] Waiting for all topics (timeout=%.0fs)...", topic_wait_timeout)
         try:
@@ -476,6 +570,7 @@ class PiperRealEnv:
                 "driver_ack_receipt_monotonic",
                 "active_master_sides",
                 "master_jointctrl_returned",
+                "applied_action",
                 "ack_semantics",
             }
             if set(raw) != required or raw.get("schema_version") != POLICY_APPLIED_SCHEMA_VERSION:
@@ -543,12 +638,24 @@ class PiperRealEnv:
             with self._command_condition:
                 if sequence > self._last_published_sequence:
                     raise ValueError(
-                        f"policy-applied sequence {sequence} was never published (latest {self._last_published_sequence})"
+                        f"policy-applied sequence {sequence} was never published "
+                        f"(latest {self._last_published_sequence})"
                     )
                 if sequence <= self._last_applied_sequence:
                     raise ValueError(
                         f"policy-applied sequence must increase ({sequence} <= {self._last_applied_sequence})"
                     )
+                expected_action = self._published_policy_actions.get(sequence)
+                applied_action = tuple(
+                    float(value)
+                    for value in _as_finite_vector(
+                        raw.get("applied_action"),
+                        shape=(ACTION_DIM,),
+                        name="policy-applied applied_action",
+                    )
+                )
+                if expected_action is None or applied_action != expected_action:
+                    raise ValueError("policy-applied action does not match the exact published command")
                 if command_sequence <= self._last_applied_puppet_command_sequence:
                     raise ValueError("policy-applied puppet command sequence is stale or out of order")
                 if self._bridge_session_id and bridge_session_id != self._bridge_session_id:
@@ -564,6 +671,130 @@ class PiperRealEnv:
         except Exception as exc:
             with self._command_condition:
                 self._policy_ack_fault = f"invalid policy-applied ACK: {exc}"
+                self._command_condition.notify_all()
+
+    def _cb_reset_applied(self, msg: Any) -> None:
+        """Accept only the active transaction's next exact RESET ACK."""
+
+        try:
+            raw = json.loads(msg.data)
+            required = {
+                "schema_version",
+                "reset_source_session",
+                "reset_transaction_id",
+                "reset_source_sequence",
+                "attempt_number",
+                "reset_config_id",
+                "reset_config_hash",
+                "bridge_epoch",
+                "bridge_command_sequence",
+                "final",
+                "applied_action",
+                "hardware_apply",
+            }
+            if (
+                not isinstance(raw, dict)
+                or set(raw) != required
+                or raw.get("schema_version") != RESET_APPLIED_SCHEMA_VERSION
+            ):
+                raise ValueError("reset-applied payload schema mismatch")
+            if raw.get("reset_source_session") != self._reset_source_session:
+                return
+            transaction = raw.get("reset_transaction_id")
+            with self._command_condition:
+                if transaction != self._active_reset_transaction_id:
+                    return
+            sequence = raw.get("reset_source_sequence")
+            if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0:
+                raise ValueError("reset-applied source sequence is invalid")
+            if not isinstance(raw.get("final"), bool):
+                raise ValueError("reset-applied final flag is invalid")
+            action = validate_action14(raw.get("applied_action"))
+            hardware = raw.get("hardware_apply")
+            hardware_keys = {
+                "source",
+                "bridge_session_id",
+                "puppet_command_session_id",
+                "bridge_command_sequence",
+                "driver_boot_ids",
+                "driver_ack_receipt_monotonic",
+                "active_master_sides",
+                "master_jointctrl_returned",
+                "ack_semantics",
+            }
+            if not isinstance(hardware, dict) or set(hardware) != hardware_keys:
+                raise ValueError("reset-applied hardware evidence schema mismatch")
+            if hardware.get("source") != "reset":
+                raise ValueError("reset-applied hardware source mismatch")
+            epoch = raw.get("bridge_epoch")
+            if (
+                not isinstance(epoch, str)
+                or len(epoch) != 32
+                or any(character not in "0123456789abcdef" for character in epoch)
+                or hardware.get("bridge_session_id") != epoch
+                or hardware.get("puppet_command_session_id") != f"tailrl_bridge_command:{epoch}"
+            ):
+                raise ValueError("reset-applied bridge epoch evidence is invalid")
+            bridge_sequence = raw.get("bridge_command_sequence")
+            if (
+                isinstance(bridge_sequence, bool)
+                or not isinstance(bridge_sequence, int)
+                or bridge_sequence <= 0
+                or hardware.get("bridge_command_sequence") != bridge_sequence
+            ):
+                raise ValueError("reset-applied bridge command sequence is invalid")
+            if (
+                hardware.get("active_master_sides") != list(self._expected_active_master_sides)
+                or hardware.get("master_jointctrl_returned") is not True
+                or hardware.get("ack_semantics")
+                != "active_master_and_both_puppet_sdk_writes_returned_without_exception_not_physical_settle"
+            ):
+                raise ValueError("reset-applied active-master evidence is invalid")
+            boot_ids = hardware.get("driver_boot_ids")
+            receipts = hardware.get("driver_ack_receipt_monotonic")
+            if not isinstance(boot_ids, dict) or set(boot_ids) != {"left", "right"}:
+                raise ValueError("reset-applied driver boot IDs are invalid")
+            if not all(
+                isinstance(value, str)
+                and len(value) == 32
+                and all(character in "0123456789abcdef" for character in value)
+                for value in boot_ids.values()
+            ):
+                raise ValueError("reset-applied driver boot ID is invalid")
+            if not isinstance(receipts, dict) or set(receipts) != {"left", "right"}:
+                raise ValueError("reset-applied driver receipts are invalid")
+            if not all(
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+                and float(value) >= 0
+                for value in receipts.values()
+            ):
+                raise ValueError("reset-applied driver receipt is invalid")
+            receipt = float(self._monotonic())
+            if not math.isfinite(receipt):
+                raise ValueError("monotonic clock returned a non-finite reset ACK receipt")
+            with self._command_condition:
+                if sequence > self._reset_sequence:
+                    raise ValueError("reset-applied ACK identifies an unpublished source sequence")
+                if sequence != self._last_reset_applied_sequence + 1:
+                    raise ValueError("reset-applied source sequence is missing, duplicate, or out of order")
+                if bridge_sequence <= self._last_reset_bridge_command_sequence:
+                    raise ValueError("reset-applied bridge command sequence did not strictly increase")
+                if self._bridge_session_id and epoch != self._bridge_session_id:
+                    raise ValueError("reset-applied bridge epoch changed")
+                if self._driver_boot_ids and boot_ids != self._driver_boot_ids:
+                    raise ValueError("reset-applied puppet driver boot ID changed")
+                raw["applied_action"] = action.tolist()
+                self._bridge_session_id = epoch
+                self._driver_boot_ids = dict(boot_ids)
+                self._last_reset_applied_sequence = sequence
+                self._last_reset_bridge_command_sequence = bridge_sequence
+                self._reset_applied_receipts[(transaction, sequence)] = (dict(raw), receipt)
+                self._command_condition.notify_all()
+        except Exception as exc:
+            with self._command_condition:
+                self._reset_ack_fault = f"invalid reset-applied ACK: {exc}"
                 self._command_condition.notify_all()
 
     # ------------------------------------------------------------------ #
@@ -714,6 +945,7 @@ class PiperRealEnv:
                 raise RuntimeError("monotonic clock returned a non-finite command publish timestamp")
             token = PolicyCommandToken(self._command_frame_id, sequence, published)
             self._last_published_sequence = sequence
+            self._published_policy_actions[sequence] = tuple(float(value) for value in np.concatenate((left, right)))
         for pub, cmd in ((self._pub_left, left), (self._pub_right, right)):
             msg = self._joint_state_type()
             msg.header.seq = sequence
@@ -735,6 +967,7 @@ class PiperRealEnv:
                     payload, receipt_monotonic = applied
                     receipt = PolicyAppliedReceipt(token, receipt_monotonic, payload)
                     self._last_command_receipt = receipt
+                    self._published_policy_actions.pop(sequence, None)
                     return token
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -760,12 +993,154 @@ class PiperRealEnv:
             wait_for_apply=False,
         )
 
+    def wait_policy_applied(self, token: PolicyCommandToken) -> dict[str, Any]:
+        """Wait for and return the exact hardware ACK for a published seed.
+
+        ``publish_policy_seed`` cannot wait while the bridge is paused.  The
+        caller must first pass the returned token to the acknowledged bridge
+        resume protocol, then call this method to make the resulting
+        active-master and dual-puppet write durable before starting a RESET
+        reservation's rollout.
+        """
+
+        if not isinstance(token, PolicyCommandToken):
+            raise TypeError("policy applied wait requires a PolicyCommandToken")
+        if token.source_session != self._command_frame_id:
+            raise RuntimeError("policy applied wait token belongs to another source session")
+        if (
+            isinstance(token.sequence, bool)
+            or not isinstance(token.sequence, int)
+            or not 1 <= token.sequence <= 2**32 - 1
+        ):
+            raise RuntimeError("policy applied wait token sequence is invalid")
+        if not math.isfinite(token.publish_monotonic_seconds):
+            raise RuntimeError("policy applied wait token publication timestamp is invalid")
+        with self._command_condition:
+            if token.sequence != self._last_published_sequence:
+                raise RuntimeError("policy applied wait token is not the latest command published by this env")
+        deadline = time.monotonic() + self._policy_apply_timeout_seconds
+        with self._command_condition:
+            while True:
+                if self._policy_ack_fault:
+                    raise RuntimeError(self._policy_ack_fault)
+                applied = self._policy_applied_receipts.pop(token.sequence, None)
+                if applied is not None:
+                    payload, receipt_monotonic = applied
+                    receipt = PolicyAppliedReceipt(token, receipt_monotonic, payload)
+                    self._last_command_receipt = receipt
+                    self._published_policy_actions.pop(token.sequence, None)
+                    return receipt.as_dict()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "timed out waiting for exact active-master/dual-puppet SDK-write ACK for "
+                        f"POLICY seed {token.source_session} sequence {token.sequence}"
+                    )
+                self._command_condition.wait(timeout=remaining)
+
+    @property
+    def policy_source_session(self) -> str:
+        return self._command_frame_id
+
+    @property
+    def reset_source_session(self) -> str:
+        return self._reset_source_session
+
+    def reset_program_config(self, initial_config_metadata: Mapping[str, Any]) -> dict[str, Any]:
+        """Return the exact physical program used by transactional RESET."""
+
+        return {
+            "initial_config_metadata": dict(initial_config_metadata),
+            "reset_pose_rad": list(self._reset_position),
+            "gripper_open_m": self._gripper_open,
+            "move_time_seconds": self._reset_move_time,
+            "control_rate_hz": _RESET_HZ,
+            "action_layout": "left_joints_6_gripper_m_right_joints_6_gripper_m",
+        }
+
     @property
     def last_command_ack_metadata(self) -> dict[str, Any] | None:
         """Return a copy of the latest normal step/reset ACK metadata."""
 
         with self._lock:
             return None if self._last_command_receipt is None else self._last_command_receipt.as_dict()
+
+    @property
+    def last_reset_command_ack_metadata(self) -> dict[str, Any] | None:
+        with self._lock:
+            receipt = self._last_reset_command_receipt
+            return None if receipt is None else receipt.as_dict()
+
+    def _publish_reset_cmd(
+        self,
+        intent: ResetStepIntent,
+        *,
+        attempt_number: int,
+        reset_config_id: str,
+        reset_config_hash: str,
+        bridge_epoch: str,
+    ) -> dict[str, Any]:
+        if self._dry_run:
+            raise RuntimeError("transactional RESET is unavailable in dry_run")
+        action = validate_action14(intent.action)
+        descriptor = {
+            "schema_version": "tailrl_reset_target_v1",
+            "reset_source_session": intent.reset_source_session,
+            "reset_transaction_id": intent.reset_transaction_id,
+            "attempt_number": attempt_number,
+            "reset_config_id": reset_config_id,
+            "reset_config_hash": reset_config_hash,
+            "bridge_epoch": bridge_epoch,
+            "final": intent.final,
+        }
+        frame_id = json.dumps(descriptor, sort_keys=True, separators=(",", ":"))
+        published = float(self._monotonic())
+        if not math.isfinite(published):
+            raise RuntimeError("monotonic clock returned a non-finite RESET publish timestamp")
+        for publisher, command in (
+            (self._pub_reset_left, action[:SIDE_COMMAND_DIM]),
+            (self._pub_reset_right, action[SIDE_COMMAND_DIM:]),
+        ):
+            message = self._joint_state_type()
+            message.header.seq = intent.sequence
+            message.header.stamp = self._ros.Time.now()
+            message.header.frame_id = frame_id
+            message.name = self._JOINT_NAMES
+            message.position = command.tolist()
+            publisher.publish(message)
+
+        deadline = time.monotonic() + self._reset_apply_timeout_seconds
+        with self._command_condition:
+            while True:
+                if self._reset_ack_fault:
+                    raise RuntimeError(self._reset_ack_fault)
+                applied = self._reset_applied_receipts.pop(
+                    (intent.reset_transaction_id, intent.sequence),
+                    None,
+                )
+                if applied is not None:
+                    payload, receipt_monotonic = applied
+                    if tuple(payload.get("applied_action", ())) != tuple(action):
+                        raise RuntimeError("RESET applied ACK action differs from the published command")
+                    if payload.get("final") is not intent.final:
+                        raise RuntimeError("RESET applied ACK final flag differs from the published command")
+                    receipt = ResetAppliedReceipt(
+                        reset_source_session=intent.reset_source_session,
+                        reset_transaction_id=intent.reset_transaction_id,
+                        sequence=intent.sequence,
+                        publish_monotonic_seconds=published,
+                        ack_receipt_monotonic_seconds=receipt_monotonic,
+                        bridge_payload=payload,
+                    )
+                    self._last_reset_command_receipt = receipt
+                    return receipt.as_dict()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "timed out waiting for exact RESET active-master/dual-puppet SDK-write ACK for "
+                        f"{intent.reset_transaction_id} sequence {intent.sequence}"
+                    )
+                self._command_condition.wait(timeout=remaining)
 
     @staticmethod
     def _build_state14(pos_l: list, pos_r: list) -> np.ndarray:
@@ -835,13 +1210,196 @@ class PiperRealEnv:
             self._publish_cmd(left_cmd, right_cmd)
             time.sleep(_RESET_DT)
 
-    def reset(self, *, fake: bool = False) -> dm_env.TimeStep:
+    def _move_to_position_transactional(
+        self,
+        *,
+        reset_transaction_id: str,
+        attempt_number: int,
+        reset_config_id: str,
+        reset_config_hash: str,
+        bridge_epoch: str,
+        before_reset_step: Callable[[ResetStepIntent], None],
+        after_reset_step: Callable[[ResetStepIntent, Mapping[str, Any]], None],
+    ) -> None:
+        start_observation = self.get_observation()
+        try:
+            raw_start_qpos = np.asarray(start_observation["qpos"], dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("RESET start observation qpos must be a finite 14-vector") from exc
+        if raw_start_qpos.shape != (ACTION_DIM,) or not np.isfinite(raw_start_qpos).all():
+            raise RuntimeError("RESET start observation qpos must be a finite 14-vector")
+        _validate_arm_vector(raw_start_qpos[LEFT_ARM_SLICE], name="RESET left start feedback")
+        _validate_arm_vector(raw_start_qpos[RIGHT_ARM_SLICE], name="RESET right start feedback")
+        curr_qpos = raw_start_qpos.copy()
+        raw_grippers = {
+            "left": float(curr_qpos[LEFT_GRIPPER_INDEX]),
+            "right": float(curr_qpos[RIGHT_GRIPPER_INDEX]),
+        }
+        clipped_grippers = {
+            side: float(np.clip(value, PIPER_GRIPPER_MIN_M, PIPER_GRIPPER_MAX_M))
+            for side, value in raw_grippers.items()
+        }
+        curr_qpos[LEFT_GRIPPER_INDEX] = clipped_grippers["left"]
+        curr_qpos[RIGHT_GRIPPER_INDEX] = clipped_grippers["right"]
+        input_conversion = {
+            "schema_version": "piper_reset_feedback_gripper_clip_v1",
+            "left": {
+                "raw_m": raw_grippers["left"],
+                "clipped_m": clipped_grippers["left"],
+                "clipped": raw_grippers["left"] != clipped_grippers["left"],
+            },
+            "right": {
+                "raw_m": raw_grippers["right"],
+                "clipped_m": clipped_grippers["right"],
+                "clipped": raw_grippers["right"] != clipped_grippers["right"],
+            },
+        }
+        n = max(1, int(self._reset_move_time * _RESET_HZ))
+        target = _validate_arm_vector(self._reset_position, name="reset target")
+        left_arm_traj = np.linspace(curr_qpos[LEFT_ARM_SLICE], target, n)
+        right_arm_traj = np.linspace(curr_qpos[RIGHT_ARM_SLICE], target, n)
+        left_grip_traj = np.linspace(
+            min(float(curr_qpos[LEFT_GRIPPER_INDEX]), PIPER_GRIPPER_MAX_M),
+            self._gripper_open,
+            n,
+        )
+        right_grip_traj = np.linspace(
+            min(float(curr_qpos[RIGHT_GRIPPER_INDEX]), PIPER_GRIPPER_MAX_M),
+            self._gripper_open,
+            n,
+        )
+
+        with self._command_condition:
+            if self._active_reset_transaction_id is not None:
+                raise RuntimeError("a transactional RESET is already active")
+            self._active_reset_transaction_id = reset_transaction_id
+            self._reset_sequence = 0
+            self._last_reset_applied_sequence = 0
+            self._last_reset_bridge_command_sequence = 0
+            self._reset_ack_fault = ""
+            self._reset_applied_receipts.clear()
+            self._last_reset_command_receipt = None
+        program_started = float(self._monotonic())
+        if not math.isfinite(program_started):
+            raise RuntimeError("monotonic clock returned a non-finite RESET schedule timestamp")
+        last_publish: float | None = None
+        try:
+            for index in range(n):
+                # The first durable artifact must be the exact same feedback
+                # snapshot that defines the np.linspace start point.  Taking a
+                # second sample here would make normal sensor noise look like a
+                # forged trajectory to the live/offline validators.
+                observation = start_observation if index == 0 else self.get_observation()
+                capture_timing = observation.get("capture_timing")
+                if not isinstance(capture_timing, Mapping):
+                    raise RuntimeError("RESET pre-command observation omitted capture_timing")
+                observation_timestamp = capture_timing.get("snapshot_monotonic_seconds")
+                if (
+                    isinstance(observation_timestamp, bool)
+                    or not isinstance(observation_timestamp, int | float)
+                    or not math.isfinite(observation_timestamp)
+                ):
+                    raise RuntimeError("RESET pre-command observation timestamp is invalid")
+                action = np.concatenate(
+                    (
+                        left_arm_traj[index],
+                        [left_grip_traj[index]],
+                        right_arm_traj[index],
+                        [right_grip_traj[index]],
+                    )
+                ).astype(np.float64)
+                with self._command_condition:
+                    self._reset_sequence += 1
+                    sequence = self._reset_sequence
+                intent = ResetStepIntent(
+                    reset_source_session=self._reset_source_session,
+                    reset_transaction_id=reset_transaction_id,
+                    sequence=sequence,
+                    action=action,
+                    observation=observation,
+                    observation_timestamp=float(observation_timestamp),
+                    input_conversion=input_conversion,
+                    scheduled_publish_monotonic_seconds=program_started + index * _RESET_DT,
+                    final=index == n - 1,
+                )
+                # Durability gate: no target publication is allowed until the
+                # exact pre-command observation artifact is safely written.
+                before_reset_step(intent)
+                earliest_publish = intent.scheduled_publish_monotonic_seconds
+                if last_publish is not None:
+                    earliest_publish = max(earliest_publish, last_publish + _RESET_DT)
+                now = float(self._monotonic())
+                if not math.isfinite(now):
+                    raise RuntimeError("monotonic clock returned a non-finite RESET pacing timestamp")
+                if now < earliest_publish:
+                    time.sleep(earliest_publish - now)
+                acknowledgement = self._publish_reset_cmd(
+                    intent,
+                    attempt_number=attempt_number,
+                    reset_config_id=reset_config_id,
+                    reset_config_hash=reset_config_hash,
+                    bridge_epoch=bridge_epoch,
+                )
+                published = acknowledgement.get("publish_monotonic_seconds")
+                if (
+                    isinstance(published, bool)
+                    or not isinstance(published, int | float)
+                    or not math.isfinite(published)
+                ):
+                    raise RuntimeError("RESET acknowledgement omitted its finite publication timestamp")
+                if last_publish is not None and float(published) < last_publish + _RESET_DT - 1e-9:
+                    raise RuntimeError("RESET publication cadence attempted a catch-up burst")
+                last_publish = float(published)
+                # A subsequent trajectory point is forbidden until the ACKed
+                # command is durably recorded by the collection session.
+                after_reset_step(intent, acknowledgement)
+        finally:
+            with self._command_condition:
+                self._active_reset_transaction_id = None
+
+    def reset(
+        self,
+        *,
+        fake: bool = False,
+        reset_transaction: Mapping[str, Any] | None = None,
+        before_reset_step: Callable[[ResetStepIntent], None] | None = None,
+        after_reset_step: Callable[[ResetStepIntent, Mapping[str, Any]], None] | None = None,
+    ) -> dm_env.TimeStep:
         if not fake and not self._dry_run:
-            self._move_to_position(
-                self._reset_position,
-                self._gripper_open,
-                self._reset_move_time,
-            )
+            if reset_transaction is None:
+                if self._require_reset_applied_ack:
+                    raise RuntimeError("strict Piper RESET requires a reserved transaction and audit callbacks")
+                self._move_to_position(
+                    self._reset_position,
+                    self._gripper_open,
+                    self._reset_move_time,
+                )
+            else:
+                if not self._require_reset_applied_ack:
+                    raise RuntimeError("transactional RESET requires reset_applied ACK support")
+                if not callable(before_reset_step) or not callable(after_reset_step):
+                    raise RuntimeError("transactional RESET requires before/after durability callbacks")
+                required = {
+                    "reset_transaction_id",
+                    "attempt_number",
+                    "reset_config_id",
+                    "reset_config_hash",
+                    "bridge_epoch",
+                    "reset_source_session",
+                }
+                if not isinstance(reset_transaction, Mapping) or set(reset_transaction) != required:
+                    raise ValueError("reset_transaction schema mismatch")
+                if reset_transaction.get("reset_source_session") != self._reset_source_session:
+                    raise ValueError("reset transaction source session differs from this environment")
+                self._move_to_position_transactional(
+                    reset_transaction_id=str(reset_transaction["reset_transaction_id"]),
+                    attempt_number=int(reset_transaction["attempt_number"]),
+                    reset_config_id=str(reset_transaction["reset_config_id"]),
+                    reset_config_hash=str(reset_transaction["reset_config_hash"]),
+                    bridge_epoch=str(reset_transaction["bridge_epoch"]),
+                    before_reset_step=before_reset_step,
+                    after_reset_step=after_reset_step,
+                )
         return dm_env.TimeStep(
             step_type=dm_env.StepType.FIRST,
             reward=self.get_reward(),
