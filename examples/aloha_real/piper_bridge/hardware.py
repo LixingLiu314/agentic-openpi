@@ -903,6 +903,9 @@ class _PuppetHealthSample:
     receipt_timestamp: float
     boot_id: str
     command_session_id: str
+    watchdog_holding: bool
+    last_command_sequence: int
+    last_applied_sequence: int
     healthy: bool
     fault: str
     ctrl_mode: int
@@ -1259,7 +1262,13 @@ class RosPuppetIO:
         self._reset_applied_publisher.publish(message)
         return payload
 
-    def validate_puppet_health(self, side: str, now: float) -> None:
+    def validate_puppet_health(
+        self,
+        side: str,
+        now: float,
+        *,
+        require_watchdog_holding: bool = False,
+    ) -> None:
         _validate_side(side)
         with self._lock:
             self._ensure_healthy()
@@ -1271,6 +1280,8 @@ class RosPuppetIO:
                 raise HardwareIOError(f"{side} supervised puppet health is stale ({age:.3f}s)")
             if not sample.healthy or sample.fault:
                 raise HardwareIOError(f"{side} supervised puppet health reports fault: {sample.fault or 'unhealthy'}")
+            if require_watchdog_holding and not sample.watchdog_holding:
+                raise HardwareIOError(f"{side} supervised puppet has not entered measured-pose watchdog HOLD")
             if sample.ctrl_mode != 0x01:
                 raise HardwareIOError(f"{side} supervised puppet ctrl_mode is not CAN mode 1")
             if len(sample.motor_enabled) != JOINTS_PER_ARM or not all(sample.motor_enabled):
@@ -1743,7 +1754,7 @@ class HardwareBackend:
                     now = _clock_value(self._clock())
                     for side in SIDE_ORDER:
                         self._validate_feedback(side, "puppet", self._latest_puppet.get(side), now)
-                        self._ros.validate_puppet_health(side, now)
+                        self._ros.validate_puppet_health(side, now, require_watchdog_holding=True)
                     return
             except HardwareIOError as exc:
                 last_reason = str(exc)
@@ -2373,10 +2384,27 @@ def _parse_puppet_health(payload: Any, *, side: str, receipt: float) -> _PuppetH
     command_session_id = payload.get("command_session_id")
     if not isinstance(command_session_id, str):
         raise HardwareIOError("health command_session_id must be a string")
+    watchdog_holding = payload.get("watchdog_holding")
+    if not isinstance(watchdog_holding, bool):
+        raise HardwareIOError("health watchdog_holding must be bool")
+    last_command_sequence = payload.get("last_command_sequence")
+    last_applied_sequence = payload.get("last_applied_sequence")
+    if (
+        isinstance(last_command_sequence, bool)
+        or not isinstance(last_command_sequence, int)
+        or last_command_sequence < 0
+        or isinstance(last_applied_sequence, bool)
+        or not isinstance(last_applied_sequence, int)
+        or not 0 <= last_applied_sequence <= last_command_sequence
+    ):
+        raise HardwareIOError("health command/application watermarks are invalid")
     return _PuppetHealthSample(
         receipt_timestamp=receipt,
         boot_id=boot_id,
         command_session_id=command_session_id,
+        watchdog_holding=watchdog_holding,
+        last_command_sequence=last_command_sequence,
+        last_applied_sequence=last_applied_sequence,
         healthy=healthy,
         fault=fault,
         ctrl_mode=ctrl_mode,

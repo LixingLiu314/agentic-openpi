@@ -1400,6 +1400,7 @@ class EvalRunner:
         self._controller_held = False
         self._controller_hold_audit_sealed = False
         self._piper_policy_paused = False
+        self._retired_bridge_epoch_seal: Optional[dict[str, Any]] = None
         self._connected = False
         self._connect_metadata: Optional[dict] = None
         self._lifecycle_lock = threading.RLock()
@@ -2486,13 +2487,7 @@ class EvalRunner:
         confirmed_by: str = "operator",
     ) -> None:
         self._require_tailrl_session()
-        if getattr(self, "_controller_held", False):
-            self._on_event(
-                "error",
-                {"msg": "Cannot start a new attempt while the controller is held; restart/reconnect the bridge."},
-            )
-            return
-        if self._uses_piper_bridge_controller():
+        if self._uses_piper_bridge_controller() and not getattr(self, "_controller_held", False):
             try:
                 if self._piper_policy_paused:
                     self._controller_adapter.assert_policy_paused()
@@ -2502,6 +2497,12 @@ class EvalRunner:
                 if not isinstance(exc, _TailRLControllerSafetyError):
                     self._latch_piper_controller_unusable(str(exc))
                 return
+        if getattr(self, "_controller_held", False) and (self._thread is None or not self._thread.is_alive()):
+            self._on_event(
+                "error",
+                {"msg": "Cannot rebind a held bridge after the collection worker stopped; reconnect the session."},
+            )
+            return
         if self._thread is None or not self._thread.is_alive():
             with self._command_boundary_lock:
                 self._cfg.tailrl_group_id = group_id
@@ -2612,6 +2613,8 @@ class EvalRunner:
                     if not self._hold_independent_controller(f"episode ended: {payload['reason'].value}"):
                         raise RuntimeError("independent HUMAN controller could not enter hold")
                     attempt = self._end_tailrl_attempt(session, payload["reason"])
+                    if self._controller_held:
+                        self._retire_held_piper_controller_epoch(session)
                     self._running.clear()
                     assisted = session.state_machine.ever_intervened
                     outcome = (
@@ -2624,6 +2627,8 @@ class EvalRunner:
                     with self._command_boundary_lock:
                         if session.snapshot().attempt_active:
                             raise RuntimeError("end the active attempt before starting a new one")
+                        if self._controller_held:
+                            self._rebind_held_piper_controller(session)
                         self._assert_piper_reset_ready()
                         identity = session.reserve_attempt(
                             group_id=payload["group_id"],
@@ -2665,6 +2670,75 @@ class EvalRunner:
         self._tailrl_pending_takeover_boundary_ref = None
         return attempt
 
+    def _retire_held_piper_controller_epoch(self, session: _collection.TailRLCollectionSession) -> None:
+        """Seal and disconnect a HUMAN-held bridge while preserving the round."""
+
+        if not self._uses_piper_bridge_controller() or not self._controller_held:
+            return
+        if self._retired_bridge_epoch_seal is not None:
+            return
+        hold_ack = getattr(self._controller_adapter, "last_hold_ack_metadata", None)
+        if not isinstance(hold_ack, Mapping):
+            raise TailRLCollectionProtocolError("held Piper controller omitted its terminal hardware ACK")
+        seal = session.seal_bridge_epoch(hold_ack)
+        close = getattr(self._controller_adapter, "close", None)
+        if callable(close):
+            close()
+        self._controller_connected = False
+        self._controller_connect_attempted = False
+        self._retired_bridge_epoch_seal = dict(seal)
+        self._tailrl_transition_hold_evt.clear()
+        self._emit_tailrl_status(
+            "Bridge epoch sealed. Restart the standalone bridge, then choose New Attempt to rebind this round."
+        )
+
+    def _rebind_held_piper_controller(self, session: _collection.TailRLCollectionSession) -> None:
+        """Attach a restarted bridge without recreating the ledger or JSONL."""
+
+        seal = self._retired_bridge_epoch_seal
+        if not self._uses_piper_bridge_controller() or not self._controller_held or seal is None:
+            raise RuntimeError("no durably sealed Piper bridge epoch is ready for replacement")
+        previous_epoch = str(seal["bridge_session_id"])
+        previous_transition_sequence = int(seal["last_transition_sequence"])
+        replacement = _build_controller_adapter(self._cfg)
+        connect_replacement = getattr(replacement, "connect_replacement", None)
+        if not callable(connect_replacement):
+            raise RuntimeError("configured Piper adapter has no safe replacement-bridge protocol")
+        try:
+            replacement_epoch = connect_replacement(
+                previous_bridge_session_id=previous_epoch,
+                previous_transition_sequence=previous_transition_sequence,
+            )
+            if self._env is None:
+                raise RuntimeError("robot environment is unavailable during bridge rebind")
+            rotate_epoch = getattr(self._env, "rebind_bridge_epoch", None)
+            if not callable(rotate_epoch):
+                raise RuntimeError("robot environment has no bridge epoch rebind protocol")
+            rotate_epoch(
+                expected_previous_epoch=previous_epoch,
+                replacement_epoch=replacement_epoch,
+            )
+            session.bind_replacement_controller(
+                replacement,
+                previous_bridge_session_id=previous_epoch,
+                previous_transition_sequence=previous_transition_sequence,
+            )
+        except Exception:
+            close = getattr(replacement, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+            raise
+        self._controller_adapter = replacement
+        self._controller_connected = True
+        self._controller_connect_attempted = True
+        self._controller_held = False
+        self._controller_hold_audit_sealed = False
+        self._piper_policy_paused = False
+        self._retired_bridge_epoch_seal = None
+        self._tailrl_transition_hold_evt.clear()
+        self._emit_tailrl_status(f"Replacement bridge {replacement_epoch} bound to the existing round.")
+
     def _close_controller_adapter(self) -> None:
         with self._lifecycle_lock:
             if not self._controller_connect_attempted and not self._controller_connected:
@@ -2682,6 +2756,7 @@ class EvalRunner:
         self._controller_held = False
         self._controller_hold_audit_sealed = False
         self._piper_policy_paused = False
+        self._retired_bridge_epoch_seal = None
 
     def _close_env(self) -> None:
         env = self._env

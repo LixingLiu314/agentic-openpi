@@ -1435,6 +1435,87 @@ def test_transition_hold_requires_retry_until_audit_seal_is_durable() -> None:
     assert runner._tailrl_session.drains == 2
 
 
+def test_held_piper_bridge_rebind_preserves_runner_session_and_environment(monkeypatch) -> None:
+    old_epoch = "a" * 32
+    new_epoch = "b" * 32
+    hold_ack = {"bridge_session_id": old_epoch}
+    seal = {
+        "bridge_session_id": old_epoch,
+        "last_transition_sequence": 7,
+    }
+    lifecycle: list[str] = []
+
+    class _OldAdapter:
+        last_hold_ack_metadata = hold_ack
+
+        def close(self) -> None:
+            lifecycle.append("old_close")
+
+    class _ReplacementAdapter:
+        def connect_replacement(self, **kwargs) -> str:
+            assert kwargs == {
+                "previous_bridge_session_id": old_epoch,
+                "previous_transition_sequence": 7,
+            }
+            lifecycle.append("replacement_connect")
+            return new_epoch
+
+        def close(self) -> None:
+            lifecycle.append("replacement_close")
+
+    class _Session:
+        def seal_bridge_epoch(self, ack):
+            assert ack is hold_ack
+            lifecycle.append("seal")
+            return seal
+
+        def bind_replacement_controller(self, adapter, **kwargs) -> None:
+            assert isinstance(adapter, _ReplacementAdapter)
+            assert kwargs == {
+                "previous_bridge_session_id": old_epoch,
+                "previous_transition_sequence": 7,
+            }
+            lifecycle.append("bind")
+
+    class _Env:
+        def rebind_bridge_epoch(self, **kwargs) -> None:
+            assert kwargs == {
+                "expected_previous_epoch": old_epoch,
+                "replacement_epoch": new_epoch,
+            }
+            lifecycle.append("env_rebind")
+
+    session = _Session()
+    env = _Env()
+    replacement = _ReplacementAdapter()
+    monkeypatch.setattr(_eval_runner, "_build_controller_adapter", lambda cfg: replacement)
+    runner = object.__new__(EvalRunner)
+    runner._cfg = RunnerConfig(tailrl_collection=True, tailrl_controller_backend="piper_bridge")
+    runner._tailrl_session = session
+    runner._env = env
+    runner._controller_adapter = _OldAdapter()
+    runner._controller_held = True
+    runner._controller_hold_audit_sealed = True
+    runner._piper_policy_paused = False
+    runner._controller_connected = True
+    runner._controller_connect_attempted = True
+    runner._retired_bridge_epoch_seal = None
+    runner._tailrl_transition_hold_evt = threading.Event()
+    runner._emit_tailrl_status = lambda *_args: None
+
+    runner._retire_held_piper_controller_epoch(session)
+    assert runner._tailrl_session is session
+    assert runner._env is env
+    assert runner._controller_held
+    runner._rebind_held_piper_controller(session)
+
+    assert runner._tailrl_session is session
+    assert runner._env is env
+    assert runner._controller_adapter is replacement
+    assert not runner._controller_held
+    assert lifecycle == ["seal", "old_close", "replacement_connect", "env_rebind", "bind"]
+
+
 def test_master_light_confirmation_and_waiting_status_are_explicitly_pushed():
     class _Session:
         def poll_controller(self, **kwargs):

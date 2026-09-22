@@ -412,6 +412,7 @@ class PiperRealEnv:
         self._last_applied_sequence = 0
         self._last_applied_puppet_command_sequence = 0
         self._bridge_session_id = ""
+        self._retired_bridge_session_ids: set[str] = set()
         self._driver_boot_ids: dict[str, str] = {}
         self._policy_ack_fault = ""
         self._policy_applied_receipts: dict[int, tuple[dict[str, Any], float]] = {}
@@ -636,6 +637,8 @@ class PiperRealEnv:
             if not math.isfinite(receipt):
                 raise ValueError("monotonic clock returned a non-finite ACK receipt")
             with self._command_condition:
+                if bridge_session_id in self._retired_bridge_session_ids:
+                    return
                 if sequence > self._last_published_sequence:
                     raise ValueError(
                         f"policy-applied sequence {sequence} was never published "
@@ -1045,6 +1048,45 @@ class PiperRealEnv:
     @property
     def reset_source_session(self) -> str:
         return self._reset_source_session
+
+    def rebind_bridge_epoch(self, *, expected_previous_epoch: str, replacement_epoch: str) -> None:
+        """Rotate only bridge-local ACK state while preserving rollout source IDs.
+
+        The collection, policy source sequence, and artifact counters remain
+        monotonic across a bridge-process restart. Delayed ACKs from the
+        durably retired epoch are ignored and can never satisfy a new wait.
+        """
+
+        def _epoch(value: str, name: str) -> str:
+            if (
+                not isinstance(value, str)
+                or len(value) != 32
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise ValueError(f"{name} must be a lowercase 32-character hex ID")
+            return value
+
+        previous = _epoch(expected_previous_epoch, "expected_previous_epoch")
+        replacement = _epoch(replacement_epoch, "replacement_epoch")
+        if previous == replacement:
+            raise ValueError("replacement bridge epoch must differ from the retired epoch")
+        with self._command_condition:
+            if self._active_reset_transaction_id is not None:
+                raise RuntimeError("cannot rebind the bridge during a transactional RESET")
+            if self._bridge_session_id != previous:
+                raise RuntimeError("environment bridge epoch does not match the epoch being retired")
+            self._retired_bridge_session_ids.add(previous)
+            self._bridge_session_id = replacement
+            self._last_applied_puppet_command_sequence = 0
+            self._last_reset_bridge_command_sequence = 0
+            self._policy_ack_fault = ""
+            self._reset_ack_fault = ""
+            self._policy_applied_receipts.clear()
+            self._reset_applied_receipts.clear()
+            self._published_policy_actions.clear()
+            self._last_command_receipt = None
+            self._last_reset_command_receipt = None
+            self._command_condition.notify_all()
 
     def reset_program_config(self, initial_config_metadata: Mapping[str, Any]) -> dict[str, Any]:
         """Return the exact physical program used by transactional RESET."""

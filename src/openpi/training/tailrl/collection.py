@@ -1154,6 +1154,12 @@ class TailRLCollectionSession:
         self._pending_transition_hardware_commands: deque[ControllerCommand] = deque()
         self._pending_transition_boundary_seal: tuple[dict[str, Any], dict[str, Any]] | None = None
         self._transition_hold_seals: set[tuple[int, int]] = set()
+        try:
+            controller_epoch = getattr(controller, "bridge_epoch")
+        except Exception:  # noqa: BLE001 - non-Piper adapters have no epoch contract
+            controller_epoch = None
+        self._active_bridge_epoch = controller_epoch if isinstance(controller_epoch, str) else None
+        self._sealed_bridge_epoch: dict[str, Any] | None = None
         self._closed = False
         self._logger.start()
         self._emit(
@@ -1200,6 +1206,14 @@ class TailRLCollectionSession:
     @property
     def controller(self) -> ControllerAdapter:
         return self._controller
+
+    @property
+    def active_bridge_epoch(self) -> str | None:
+        return self._active_bridge_epoch
+
+    @property
+    def last_transition_hardware_sequence(self) -> int:
+        return self._last_transition_hardware_sequence
 
     @property
     def ledger(self) -> RoundCollectionLedger:
@@ -1369,6 +1383,10 @@ class TailRLCollectionSession:
                 or any(character not in "0123456789abcdef" for character in bridge_epoch)
             ):
                 raise ValueError("bridge_epoch must be the lowercase 32-hex bridge session ID")
+            if self._active_bridge_epoch is not None and bridge_epoch != self._active_bridge_epoch:
+                raise ValueError("RESET bridge epoch differs from the active collection controller epoch")
+            if self._active_bridge_epoch is None:
+                self._active_bridge_epoch = bridge_epoch
             if (
                 not isinstance(reset_source_session, str)
                 or not reset_source_session.strip()
@@ -3485,6 +3503,117 @@ class TailRLCollectionSession:
                 replacement=previous_revision is not None,
                 wall_timestamp=self._wall_clock(),
             )
+
+    def seal_bridge_epoch(self, hold_ack: Mapping[str, Any]) -> dict[str, Any]:
+        """Close a held bridge process without closing the round ledger/log."""
+
+        with self._lock:
+            if self._machine.attempt_active or self._machine.state is not ControlState.STOPPED:
+                raise RuntimeError("bridge epoch can be sealed only after the attempt ended")
+            if self._pending_reservation is not None or self._pending_reset is not None:
+                raise RuntimeError("bridge epoch cannot be sealed with a pending attempt/RESET")
+            if self._machine.pending_request is not None or self._active_decision_id is not None:
+                raise RuntimeError("bridge epoch cannot be sealed with pending control work")
+            required = {
+                "protocol_version",
+                "message_type",
+                "phase",
+                "bridge_session_id",
+                "puppet_command_session_id",
+                "last_transition_sequence",
+                "last_bridge_command_sequence",
+                "hardware_fail_closed",
+                "ack_semantics",
+            }
+            if not isinstance(hold_ack, Mapping) or not required.issubset(hold_ack):
+                raise ValueError("bridge epoch seal requires a complete hardware hold acknowledgement")
+            epoch = hold_ack.get("bridge_session_id")
+            transition_sequence = hold_ack.get("last_transition_sequence")
+            bridge_sequence = hold_ack.get("last_bridge_command_sequence")
+            if (
+                hold_ack.get("protocol_version") != PIPER_BRIDGE_PROTOCOL_VERSION
+                or hold_ack.get("message_type") != "hold_ack"
+                or hold_ack.get("phase") != "fault"
+                or hold_ack.get("hardware_fail_closed") is not True
+                or hold_ack.get("ack_semantics") != "hardware_fail_closed_returned_without_exception"
+                or epoch != self._active_bridge_epoch
+                or hold_ack.get("puppet_command_session_id") != f"tailrl_bridge_command:{epoch}"
+                or isinstance(transition_sequence, bool)
+                or not isinstance(transition_sequence, int)
+                or transition_sequence != self._last_transition_hardware_sequence
+                or isinstance(bridge_sequence, bool)
+                or not isinstance(bridge_sequence, int)
+                or bridge_sequence < self._last_transition_bridge_command_sequence
+            ):
+                raise ValueError("bridge epoch seal disagrees with the collection audit watermark")
+            if self._sealed_bridge_epoch is not None:
+                if self._sealed_bridge_epoch["bridge_session_id"] != epoch:
+                    raise RuntimeError("a different bridge epoch is already sealed")
+                return dict(self._sealed_bridge_epoch)
+            seal = {
+                "schema_version": "tailrl_bridge_epoch_seal_v1",
+                "bridge_session_id": epoch,
+                "puppet_command_session_id": hold_ack["puppet_command_session_id"],
+                "last_transition_sequence": transition_sequence,
+                "last_bridge_command_sequence": bridge_sequence,
+                "next_command_id": self._machine.next_command_id,
+                "hold_ack": _json_value(dict(hold_ack)),
+            }
+            self._emit(
+                "bridge_epoch_sealed",
+                bridge_epoch_seal=seal,
+                monotonic_timestamp=self._clock(),
+                wall_timestamp=self._wall_clock(),
+                training_eligible=False,
+            )
+            self._sealed_bridge_epoch = seal
+            self._active_bridge_epoch = None
+            return dict(seal)
+
+    def bind_replacement_controller(
+        self,
+        controller: ControllerAdapter,
+        *,
+        previous_bridge_session_id: str,
+        previous_transition_sequence: int,
+    ) -> str:
+        """Swap only the controller process while preserving round/ledger IDs."""
+
+        with self._lock:
+            seal = self._sealed_bridge_epoch
+            if seal is None or seal["bridge_session_id"] != previous_bridge_session_id:
+                raise RuntimeError("replacement controller requires the matching durable epoch seal")
+            if previous_transition_sequence != self._last_transition_hardware_sequence:
+                raise ValueError("replacement controller transition watermark changed")
+            if self._machine.attempt_active or self._pending_reservation is not None or self._pending_reset is not None:
+                raise RuntimeError("replacement controller requires an idle collection boundary")
+            if not controller.available:
+                raise ControllerUnavailableError("replacement controller is unavailable")
+            epoch = getattr(controller, "bridge_epoch", None)
+            if (
+                not isinstance(epoch, str)
+                or len(epoch) != 32
+                or any(character not in "0123456789abcdef" for character in epoch)
+                or epoch == previous_bridge_session_id
+            ):
+                raise ValueError("replacement controller epoch is invalid or reused")
+            self._controller = controller
+            self._active_bridge_epoch = epoch
+            self._sealed_bridge_epoch = None
+            self._last_transition_bridge_command_sequence = 0
+            self._pending_transition_hardware_commands.clear()
+            self._pending_transition_boundary_seal = None
+            self._emit(
+                "bridge_epoch_bound",
+                previous_bridge_session_id=previous_bridge_session_id,
+                bridge_session_id=epoch,
+                previous_transition_sequence=previous_transition_sequence,
+                next_command_id=self._machine.next_command_id,
+                monotonic_timestamp=self._clock(),
+                wall_timestamp=self._wall_clock(),
+                training_eligible=False,
+            )
+            return epoch
 
     def close(self) -> None:
         with self._lock:

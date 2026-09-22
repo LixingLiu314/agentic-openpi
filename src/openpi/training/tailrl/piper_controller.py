@@ -346,6 +346,8 @@ class PiperBridgeTransport(Protocol):
 
     def drain_transition_hardware_commands(self) -> tuple[ReceivedBridgeMessage, ...]: ...
 
+    def prime_transition_sequence(self, sequence: int) -> None: ...
+
     def latest_commit_ack(self) -> ReceivedBridgeMessage | None: ...
 
     def latest_hold_ack(self) -> ReceivedBridgeMessage | None: ...
@@ -560,6 +562,18 @@ class JsonSocketPiperBridgeTransport:
             self._transition_audit_commands.clear()
             return messages
 
+    def prime_transition_sequence(self, sequence: int) -> None:
+        """Set the predecessor's durable audit watermark before a rebind."""
+
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            raise ValueError("transition sequence floor must be a non-negative integer")
+        with self._message_lock:
+            if self._transition_commands or self._transition_audit_commands:
+                raise RuntimeError("cannot prime a transport after TRANSITION messages arrived")
+            if self._last_received_transition_sequence != 0:
+                raise RuntimeError("transport TRANSITION sequence is already active")
+            self._last_received_transition_sequence = sequence
+
     def latest_commit_ack(self) -> ReceivedBridgeMessage | None:
         with self._message_lock:
             return self._commit_ack
@@ -740,6 +754,60 @@ class PiperBridgeControllerAdapter:
         raise ControllerUnavailableError(
             f"Piper bridge at {self._config.host}:{self._config.port} did not publish a valid heartbeat"
         )
+
+    def connect_replacement(
+        self,
+        *,
+        previous_bridge_session_id: str,
+        previous_transition_sequence: int,
+    ) -> str:
+        """Connect a fresh bridge without resetting collection-global audit IDs."""
+
+        if (
+            not isinstance(previous_bridge_session_id, str)
+            or len(previous_bridge_session_id) != 32
+            or any(character not in "0123456789abcdef" for character in previous_bridge_session_id)
+        ):
+            raise ValueError("previous bridge session ID must be 32 lowercase hex characters")
+        if (
+            isinstance(previous_transition_sequence, bool)
+            or not isinstance(previous_transition_sequence, int)
+            or not 0 <= previous_transition_sequence <= 2**32 - 1
+        ):
+            raise ValueError("previous transition sequence must be in [0, 2^32-1]")
+        try:
+            self.connect()
+            replacement_epoch = self._require_bridge_epoch()
+            if replacement_epoch == previous_bridge_session_id:
+                raise PiperBridgeProtocolError("replacement bridge reused the retired process epoch")
+            self._transport.send(
+                {
+                    "protocol_version": PIPER_BRIDGE_PROTOCOL_VERSION,
+                    "message_type": "audit_resume",
+                    "active_sides": list(self._config.active_sides),
+                    "previous_bridge_session_id": previous_bridge_session_id,
+                    "previous_transition_sequence": previous_transition_sequence,
+                }
+            )
+            deadline = self._clock() + self._config.status_timeout_seconds
+            while self._clock() < deadline:
+                status = self._validated_status(require_fresh=True)
+                if status is not None and (
+                    status.payload.get("previous_bridge_session_id") == previous_bridge_session_id
+                    and status.payload.get("last_transition_sequence") == previous_transition_sequence
+                    and status.payload.get("phase") == "policy"
+                ):
+                    self._transport.prime_transition_sequence(previous_transition_sequence)
+                    self._last_transition_sequence = previous_transition_sequence
+                    self._last_transition_audit_sequence = previous_transition_sequence
+                    self._last_transition_bridge_command_sequence = 0
+                    self._last_transition_audit_bridge_command_sequence = 0
+                    return replacement_epoch
+                self._sleep(0.001)
+            raise ControllerUnavailableError("replacement bridge did not acknowledge its audit watermark")
+        except Exception:
+            self.close()
+            raise
 
     def _validated_status(
         self,

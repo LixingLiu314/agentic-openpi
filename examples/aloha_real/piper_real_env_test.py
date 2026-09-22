@@ -71,6 +71,7 @@ class _FakeRos:
         self.subscribers = {}
         self.auto_ack = auto_ack
         self.ack_active_master_sides = ["right"]
+        self.ack_bridge_session_id = "b" * 32
         self.last_policy_left = [0.0] * 7
         left = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.04]
         right = [-0.7, 0.8, -0.9, 1.0, -1.1, 1.2, 0.07]
@@ -110,8 +111,8 @@ class _FakeRos:
             "schema_version": "tailrl_policy_applied_v2",
             "policy_source_session": message.header.frame_id,
             "policy_source_sequence": message.header.seq,
-            "bridge_session_id": "b" * 32,
-            "puppet_command_session_id": "tailrl_bridge_command:" + "b" * 32,
+            "bridge_session_id": self.ack_bridge_session_id,
+            "puppet_command_session_id": "tailrl_bridge_command:" + self.ack_bridge_session_id,
             "puppet_command_sequence": message.header.seq + 100,
             "driver_boot_ids": {"left": "d" * 32, "right": "e" * 32},
             "driver_ack_receipt_monotonic": {"left": 30.1, "right": 30.2},
@@ -250,6 +251,28 @@ def test_bridge_step_waits_for_exact_applied_ack_and_exposes_local_receipt_metad
     assert metadata["ack_receipt_monotonic_seconds"] == pytest.approx(20.1)
     assert metadata["bridge"]["driver_boot_ids"] == {"left": "d" * 32, "right": "e" * 32}
     assert timestep.step_type == piper_real_env.dm_env.StepType.MID
+
+
+def test_bridge_epoch_rebind_preserves_policy_source_but_accepts_new_ack_epoch() -> None:
+    environment, ros = _make_env(
+        cmd_left_topic="/tailrl/policy_target_left",
+        cmd_right_topic="/tailrl/policy_target_right",
+        require_policy_applied_ack=True,
+    )
+    environment.step(_valid_action())
+    source_session = environment.policy_source_session
+
+    environment.rebind_bridge_epoch(
+        expected_previous_epoch="b" * 32,
+        replacement_epoch="c" * 32,
+    )
+    ros.ack_bridge_session_id = "c" * 32
+    environment.step(_valid_action())
+
+    metadata = environment.last_command_ack_metadata
+    assert metadata["source_session"] == source_session
+    assert metadata["source_sequence"] == 2
+    assert metadata["bridge"]["bridge_session_id"] == "c" * 32
 
 
 def test_publish_policy_seed_returns_exact_token_without_waiting_for_apply() -> None:

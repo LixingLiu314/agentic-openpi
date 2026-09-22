@@ -345,6 +345,7 @@ class BridgeCore:
         # This process epoch is then pinned into every source acknowledgement.
         self._bridge_session_id: Optional[str] = None
         self._puppet_command_session_id: Optional[str] = None
+        self._previous_bridge_session_id: Optional[str] = None
 
         self._pending_reset: Optional[_PendingReset] = None
         self._reset_action: Optional[Tuple[float, ...]] = None
@@ -811,6 +812,11 @@ class BridgeCore:
             self._enter_fault(f"client hold: {normalized_reason}")
             return
 
+        if message_type == "audit_resume":
+            self._validate_active_sides(payload.get("active_sides"))
+            self._handle_audit_resume(payload)
+            return
+
         if message_type in ("reset_prepare", "reset_complete"):
             self._validate_active_sides(payload.get("active_sides"))
             pending = self._reset_from_payload(payload)
@@ -848,6 +854,35 @@ class BridgeCore:
             self._handle_commit(request, now)
         else:
             raise ValueError(f"unsupported message_type {message_type!r}")
+
+    def _handle_audit_resume(self, payload: Mapping[str, Any]) -> None:
+        """Continue the collection-global TRANSITION sequence on a fresh bridge.
+
+        A replacement bridge has no command state yet.  It may inherit only
+        the audit counter from a durably held predecessor; hardware command
+        counters remain process-local and restart at one.
+        """
+
+        if self._phase != PHASE_POLICY:
+            raise ValueError("audit_resume is only valid in the initial POLICY phase")
+        if (
+            self._policy_action is not None
+            or self._last_applied_action is not None
+            or self._pending is not None
+            or self._pending_reset is not None
+            or self._transition_sequence != 0
+            or self._previous_bridge_session_id is not None
+        ):
+            raise ValueError("audit_resume must precede every command and control request")
+        previous_epoch = self._validate_bridge_epoch(payload.get("previous_bridge_session_id"))
+        if previous_epoch == self._bridge_session_id:
+            raise ValueError("replacement bridge epoch must differ from its predecessor")
+        sequence = payload.get("previous_transition_sequence")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or not 0 <= sequence <= 2**32 - 1:
+            raise ValueError("previous_transition_sequence must be an integer in [0, 2^32-1]")
+        self._previous_bridge_session_id = previous_epoch
+        self._transition_sequence = sequence
+        self._set_phase(PHASE_POLICY, "replacement bridge inherited the durable TRANSITION audit watermark")
 
     def _handle_reset_prepare(self, reset: _PendingReset, now: float) -> None:
         if self._bridge_session_id is None or self._puppet_command_session_id is None:
@@ -1837,6 +1872,8 @@ class BridgeCore:
             "last_applied_reset_source_sequence": self._last_applied_reset_source_sequence,
             "last_applied_reset_bridge_command_sequence": self._last_applied_reset_bridge_command_sequence,
         }
+        if self._previous_bridge_session_id is not None:
+            message["previous_bridge_session_id"] = self._previous_bridge_session_id
         if self._policy_pause_action_generation is not None:
             message["policy_pause_action_generation"] = self._policy_pause_action_generation
         if self._fault:

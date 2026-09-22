@@ -239,6 +239,25 @@ def make_core(active_sides=("right",)):
     return core, clock, rig
 
 
+def test_fresh_bridge_resumes_only_the_collection_transition_watermark() -> None:
+    core, _clock, _rig = make_core()
+
+    status = core.handle_client_message(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "message_type": "audit_resume",
+            "active_sides": ["right"],
+            "previous_bridge_session_id": "b" * 32,
+            "previous_transition_sequence": 9,
+        }
+    )
+
+    assert status["phase"] == PHASE_POLICY
+    assert status["previous_bridge_session_id"] == "b" * 32
+    assert status["last_transition_sequence"] == 9
+    assert core.tick().servo_intent is None
+
+
 def reach_waiting_operator(core, clock, rig, policy_action=None):
     if policy_action is None:
         policy_action = (0.0,) * 14

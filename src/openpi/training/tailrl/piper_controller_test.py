@@ -173,6 +173,17 @@ class _Transport:
                 },
                 self.clock(),
             )
+        elif payload.get("message_type") == "audit_resume" and self.auto_lifecycle_ack:
+            self.set_status(
+                "policy",
+                policy_action_generation=0,
+                policy_source_session=None,
+                policy_source_sequence=None,
+                last_applied_policy_source_session=None,
+                last_applied_policy_source_sequence=None,
+                last_transition_sequence=payload["previous_transition_sequence"],
+                previous_bridge_session_id=payload["previous_bridge_session_id"],
+            )
 
     def latest_status(self):
         return self.status
@@ -198,6 +209,10 @@ class _Transport:
         commands = tuple(self.transition_audit_commands)
         self.transition_audit_commands.clear()
         return commands
+
+    def prime_transition_sequence(self, sequence: int) -> None:
+        assert self.last_transition_sequence == 0
+        self.last_transition_sequence = sequence
 
     def latest_commit_ack(self):
         return self.commit_ack
@@ -893,6 +908,29 @@ def test_connect_default_allows_status_after_more_than_five_seconds() -> None:
 
     assert config.connect_timeout_seconds == 15.0
     assert adapter.available
+
+
+def test_replacement_connect_preserves_transition_audit_watermark() -> None:
+    clock = _Clock()
+    transport = _Transport(clock)
+    transport.set_status(
+        "policy",
+        policy_action_generation=0,
+        policy_source_session=None,
+        policy_source_sequence=None,
+        last_applied_policy_source_session=None,
+        last_applied_policy_source_sequence=None,
+    )
+    adapter = PiperBridgeControllerAdapter(PiperControllerConfig(), transport=transport, clock=clock)
+
+    epoch = adapter.connect_replacement(
+        previous_bridge_session_id="b" * 32,
+        previous_transition_sequence=7,
+    )
+
+    assert epoch == BRIDGE_EPOCH
+    assert transport.last_transition_sequence == 7
+    assert transport.sent[-1]["message_type"] == "audit_resume"
 
 
 def test_commit_uses_bound_first_human_command_when_latest_is_already_sequence_two() -> None:
