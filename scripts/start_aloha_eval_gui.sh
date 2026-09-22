@@ -19,6 +19,22 @@ set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+# The normal path below remains GUI-only.  This explicit profile delegates to
+# the foreground supervisor that owns a complete Piper TailRL cold start.
+stack_launch=false
+stack_args=()
+for argument in "$@"; do
+    if [[ "${argument}" == "--tailrl-piper-stack" ]]; then
+        stack_launch=true
+    else
+        stack_args+=("${argument}")
+    fi
+done
+if ${stack_launch}; then
+    exec bash "${SCRIPT_DIR}/start_tailrl_piper_eval.sh" "${stack_args[@]}"
+fi
+
 cd "${REPO_ROOT}"
 
 # ROS env.  PIPER_ROS_SETUP may point at a checkout-specific overlay.

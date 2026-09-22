@@ -127,6 +127,23 @@ PIPER_BRIDGE_PYTHON="$PIPER_BRIDGE_PYTHON" \
 
 先关闭以前的采集 tmux、Piper/readonly/MIT launch、CAN 调试程序和旧 ROS master。下面每一步使用独立终端，并在该终端重新执行第 2 节所需的环境设置。
 
+完成第 2、3 节的环境和只读检查后，推荐使用同一个入口完成冷启动：
+
+```bash
+cd "$OPENPI_RL_ROOT"
+bash scripts/start_aloha_eval_gui.sh --tailrl-piper-stack --execute
+```
+
+默认是 right-only、building-block basic、policy 端口 8000、bridge 端口 8765。该入口在内部仍隔离启动 ROS master、两个 supervised puppet driver、三路相机、Flow-SDE server、bridge 和 GUI，以满足 Python 3.8/3.11 的依赖边界；用户不需要逐条输入下面六个终端命令。GUI 退出后，supervisor 会按 GUI → bridge → policy server → camera → puppet driver → 自建 roscore 的逆序清理，并把日志写入仓库相对目录 `logs/tailrl_piper_stack/`。如果检测到既有 policy/bridge 端口，会拒绝混用；若只想连接已经运行的服务，继续使用不带 `--tailrl-piper-stack` 的 GUI-only 命令。
+
+不带 `--execute` 的同一命令只做依赖、serial 和 launcher dry-run，不创建控制进程：
+
+```bash
+bash scripts/start_aloha_eval_gui.sh --tailrl-piper-stack
+```
+
+以下分终端步骤保留用于首次部署诊断和定位某个组件的日志。
+
 ### 终端 1：唯一 ROS master
 
 ```bash
