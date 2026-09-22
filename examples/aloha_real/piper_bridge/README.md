@@ -263,7 +263,7 @@ right-only 模式下按以下顺序操作：
 8. GUI 控制/记录循环仍为 30 Hz。HUMAN 时 GUI 不会额外调用一次 `env.step()`，因此不会与 bridge 的 100 Hz 物理命令竞争；它只采样最近的 master command 和 observation 用于训练记录。
 9. 完成人工 correction 后标记 `Correction eligible`；若不应进入 correction SFT，则填写非空原因并选择排除。随后结束 attempt 并评分。
 
-当前不要从 HUMAN 切回 POLICY。接管后的 attempt 结束、pause、reset 或 stop 会先要求 bridge hold 并使该 bridge session fail closed。重新启动前，操作者必须再次按实体重力补偿/示教按钮退出 teach，确认 master 已恢复非示教状态；软件不能可靠替代这个实体操作。然后关闭 GUI client、重启 bridge 并重新连接，物理 reset 只在新的 POLICY session 中进行。
+当前不要从 HUMAN 切回 POLICY。接管后的 attempt 结束会先要求 bridge hold，使该 bridge epoch fail closed，并在落盘最终硬件水位后关闭旧 bridge 连接。操作者必须再次按实体重力补偿/示教按钮退出 teach，确认 master 已恢复非示教状态；软件不能可靠替代这个实体操作。随后保持 GUI 和当前 round 不退出，只重启 standalone bridge，再点击 `New Attempt`。GUI 会校验并绑定新的 bridge epoch，保留同一份 ledger、JSONL 和全局 command/artifact 序号，然后执行有逐命令 ACK 和审计记录的 RESET。若关闭 GUI，则当前 collection session 会结束，不能用普通 Connect 冒充同一 round 的续采。
 
 ## 7. 保存内容、频率与时钟
 
@@ -349,7 +349,8 @@ puppet launcher 会先发 SIGTERM 并等待 driver 的有界清理；若最新�
 
 重启前确认机械臂状态和工作区安全，清掉旧进程。此处必须区分两种恢复方式：
 
-- **只重启 bridge/GUI，两个 supervised puppet driver 仍健康运行：**不要重新运行 CAN helper，也不要把接口 down。退出实体 teach、按第 3 节重跑只读 resolver/bridge dry-run，确认 topic ownership 和 master/puppet 对齐后，只重启终端 5、6。
+- **同一 4×8 round 内仅轮换 bridge epoch，两个 supervised puppet driver 和 GUI 仍健康运行：**不要重新运行 CAN helper，也不要把接口 down，更不要关闭终端 6。先结束并评分当前 attempt，等待 GUI 显示旧 epoch 已封存；退出实体 teach、按第 3 节重跑只读 resolver/bridge dry-run，再只重启终端 5。bridge 就绪后在原 GUI 点击 `New Attempt`；GUI 会重绑新 epoch，并在开始 rollout 前完成事务 RESET。
+- **放弃当前 collection、重新启动 bridge/GUI：**可以关闭终端 5、6后重新连接，但这会建立新的 collection session，而不是继续旧 round。旧 JSONL/NPZ/manifest 必须保留作审计，不能把两个 session 手工拼成一个 4×8 round。
 - **完整 puppet + bridge stack 都已退出：**`DisconnectPort()` 不会自动把 Linux CAN interface 变回 DOWN，而外部 `can_config_tailrl_four_arm.sh --apply --up` 会有意拒绝任何仍为 UP 的接口。先确认没有 bridge、puppet、Piper、ROS launch、`candump` 或 `cansend` 进程占用四臂 CAN；再按 immutable serial 解析当次接口并逐个 down，绝不能沿用旧的 `canN`：
 
 ```bash

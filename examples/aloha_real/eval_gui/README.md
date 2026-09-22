@@ -57,11 +57,14 @@ sample and persist the latest bridge command and observation at 30 Hz.
 HUMAN -> POLICY remains disabled by default and its GUI control stays disabled;
 `--tailrl-piper-allow-policy-return` is an explicit expert-only opt-in after the
 physical return sequence has been validated.  Pause/end/reset while the bridge
-may own HUMAN motion first request a fail-closed bridge hold.  Physical reset is
-still rejected and requires restarting/reconnecting the bridge.  If an adapter
-does not implement hold, these operations are rejected rather than pretending
-the independent servo loop stopped.  `MockControllerAdapter` remains CPU-test
-only.
+may own HUMAN motion first request a fail-closed bridge hold.  After an assisted
+attempt ends, keep this GUI/session open, restart only the standalone bridge,
+then choose **New Attempt**.  The runner seals the old hardware epoch, binds the
+replacement epoch without recreating the round ledger or artifact indices, and
+runs the acknowledged RESET transaction before rollout.  The standalone RTZ
+button remains disabled for TailRL.  If an adapter does not implement hold,
+these operations are rejected rather than pretending the independent servo
+loop stopped.  `MockControllerAdapter` remains CPU-test only.
 
 Collection refuses an ordinary ODE policy server.  On connect it requires and
 locks `tailrl_enabled=true`, the `flow_sde` backend, policy/preprocessing/
