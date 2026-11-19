@@ -518,6 +518,8 @@ class _StepInputLogger:
             "timestamp_unix": time.time(),
             "mode": mode,
             "text_prompt": str(payload.get("prompt", "") or ""),
+            "thinking_modalities": payload.get("thinking_modalities", []),
+            "generated_hints": payload.get("generated_hints", {}),
             "state": state.tolist(),
             "state_shape": list(state.shape),
             "image_keys": list(images.keys()),
@@ -654,6 +656,11 @@ class _BrokerAdapter:
     def infer(self, raw_obs):
         with self._handler_lock:
             payload = self._handler.build_obs(raw_obs, self._runtime)
+        automatic = self._handler.name == "eai_auto"
+        result = None
+        if automatic:
+            result = self._ws_policy.infer(payload)
+            self._handler.apply_result(result, payload, self._runtime)
         # Dump-on-demand: cheap snapshot of the post-repack payload + raw frames.
         if self._runner._pending_dump:
             try:
@@ -665,7 +672,7 @@ class _BrokerAdapter:
             self._runner._cache_latest_model_input(payload, raw_obs)
         except Exception as e:                           # noqa: BLE001
             logger.warning("Input log failed: %s", e)
-        return self._ws_policy.infer(payload)
+        return result if automatic else self._ws_policy.infer(payload)
 
     def reset(self):
         self._ws_policy.reset()
@@ -738,6 +745,8 @@ class EvalRunner:
         self._policy = _ws.WebsocketClientPolicy(host=self._cfg.host, port=self._cfg.port)
         metadata = self._policy.get_server_metadata()
         self._on_event("info", {"msg": f"Server metadata: {metadata}"})
+        if self._handler.name == "eai_auto" and metadata.get("inference_pipeline") != "eai_automatic_thinking_v1":
+            raise RuntimeError("当前服务未加载 EAI 自动提示模型，请核对端口和模型配置。")
 
         self._on_event("info", {"msg": "Initialising Piper ROS env ..."})
         self._env = _real.make_real_env(

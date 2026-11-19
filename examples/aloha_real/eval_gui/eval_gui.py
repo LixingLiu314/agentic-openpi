@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 _MODE_DESCRIPTIONS = {
+    "eai_auto": "EAI 自动提示 — 使用训练好的生成器，可组合三类信息。",
     "basic":   "Basic — VLA inference with task prompt only.",
     "traj":    "Add Trajectory — manual L/R waypoint annotation by default.",
     "subtask": "Add Subtasks — number keys override the subtask label.",
@@ -42,6 +43,11 @@ _MODE_DESCRIPTIONS = {
 }
 
 _POLICY_PRESETS = {
+    "eai_auto": {
+        "label": "EAI dropout + generated hints",
+        "config": "pi05_aloha_eai_all_cot_dropout",
+        "dir": "/home/agilex/agentic-openpi/checkpoints/pi05_aloha_eai_all_cot_dropout/eai_all_cot_dropout_seed42_20261118/{step}",
+    },
     "basic": {
         "label": "basic - aloha_wipe baseline",
         "config": "pi05_aloha_wipe_baseline",
@@ -699,7 +705,7 @@ class EvalGUI(QtWidgets.QMainWindow):
         mode_row = QtWidgets.QHBoxLayout()
         mode_row.addWidget(QtWidgets.QLabel("Mode:"))
         self.cb_mode = QtWidgets.QComboBox()
-        for m in ("basic", "traj", "subtask", "triple_cot", "subgoal"):
+        for m in ("eai_auto", "basic", "traj", "subtask", "triple_cot", "subgoal"):
             self.cb_mode.addItem(m)
         self.cb_mode.currentTextChanged.connect(self._on_mode_changed)
         mode_row.addWidget(self.cb_mode)
@@ -707,6 +713,28 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.lbl_mode_help.setStyleSheet("color:#888;")
         mode_row.addWidget(self.lbl_mode_help, 1)
         left.addLayout(mode_row)
+
+        self.gb_eai_hints = QtWidgets.QGroupBox("自动生成的提示")
+        eai_layout = QtWidgets.QVBoxLayout(self.gb_eai_hints)
+        eai_row = QtWidgets.QHBoxLayout()
+        self.eai_checks = {}
+        for key, title in (("subtask", "Subtask"), ("traj", "Traj"), ("subgoal", "子目标图像")):
+            box = QtWidgets.QCheckBox(title)
+            box.setChecked(key in self._runtime.thinking_modalities)
+            box.toggled.connect(self._on_eai_selection_changed)
+            self.eai_checks[key] = box
+            eai_row.addWidget(box)
+        eai_row.addStretch()
+        eai_layout.addLayout(eai_row)
+        self.le_eai_subtask = QtWidgets.QLineEdit(
+            "/home/agilex/agentic-openpi/checkpoints/eai_pali/eai_pali_subtask_seed42_20261118/step_005000")
+        self.le_eai_traj = QtWidgets.QLineEdit(
+            "/home/agilex/agentic-openpi/checkpoints/eai_pali/eai_pali_traj_seed42_20261118/step_005000")
+        form = QtWidgets.QFormLayout()
+        form.addRow("Subtask 权重", self.le_eai_subtask)
+        form.addRow("Traj 权重", self.le_eai_traj)
+        eai_layout.addLayout(form)
+        left.addWidget(self.gb_eai_hints)
 
         # Task
         task_row = QtWidgets.QHBoxLayout()
@@ -824,7 +852,9 @@ class EvalGUI(QtWidgets.QMainWindow):
         self.sp_interval.setValue(self._step_interval)
         self.sp_interval.valueChanged.connect(self._on_interval_changed)
         sm_row.addWidget(self.sp_interval)
-        left.addLayout(sm_row)
+        self.legacy_execution_controls = QtWidgets.QWidget()
+        self.legacy_execution_controls.setLayout(sm_row)
+        left.addWidget(self.legacy_execution_controls)
 
         self.gb_traj_source = QtWidgets.QGroupBox("Trajectory annotation")
         traj_source_layout = QtWidgets.QVBoxLayout(self.gb_traj_source)
@@ -1653,11 +1683,92 @@ class EvalGUI(QtWidgets.QMainWindow):
         except OSError:
             return False
 
+    def _on_eai_selection_changed(self, *_):
+        selected = tuple(key for key, box in self.eai_checks.items() if box.isChecked())
+        if not selected:
+            sender = self.sender()
+            old = sender.blockSignals(True)
+            sender.setChecked(True)
+            sender.blockSignals(old)
+            return
+        with self._runtime._lock:
+            self._runtime.thinking_modalities = selected
+
+    def _sync_eai_controls(self):
+        automatic = self._runtime.mode == "eai_auto"
+        self.gb_eai_hints.setVisible(automatic)
+        self.legacy_execution_controls.setVisible(not automatic)
+        self.gb_subtask.setVisible(not automatic)
+        if automatic and not getattr(self, "_eai_endpoint_initialized", False):
+            self._eai_endpoint_initialized = True
+            if self.le_fhost.text().strip() == "127.0.0.1":
+                self.le_fhost.setText("10.2.152.17")
+                self.le_fport.setText("5118")
+
+    def _start_eai_server(self):
+        action = self._checkpoint_text()
+        subtask = self.le_eai_subtask.text().strip()
+        traj = self.le_eai_traj.text().strip()
+        action, subtask, traj = (
+            str((_REPO_ROOT / pathlib.Path(value).expanduser()).resolve())
+            for value in (action, subtask, traj)
+        )
+        paths = (action, subtask, traj)
+        required = [action]
+        if self.eai_checks["subtask"].isChecked():
+            required.append(subtask)
+        if self.eai_checks["traj"].isChecked():
+            required.append(traj)
+        for value in required:
+            path = pathlib.Path(value).expanduser()
+            if not (path / "model.safetensors").is_file():
+                raise FileNotFoundError(f"模型权重尚未安装或训练尚未结束: {path}")
+        port = int(self.le_port.text())
+        foreact_host = self.le_fhost.text().strip()
+        foreact_port = int(self.le_fport.text())
+        spec = ("eai_auto", *paths, foreact_host, foreact_port, port)
+        if self._policy_proc is not None and self._policy_proc.poll() is None:
+            if self._policy_spec == spec:
+                return
+            self._stop_policy_server()
+        if self._port_is_open("127.0.0.1", port):
+            from openpi_client import msgpack_numpy
+            from websockets.sync.client import connect
+            with connect(f"ws://127.0.0.1:{port}", compression=None, max_size=None,
+                         open_timeout=3, close_timeout=1) as socket:
+                metadata = msgpack_numpy.unpackb(socket.recv(timeout=3))
+            matching = (
+                metadata.get("inference_pipeline") == "eai_automatic_thinking_v1"
+                and metadata.get("action_model", {}).get("checkpoint") == action
+                and metadata.get("generators", {}).get("subtask", {}).get("checkpoint") == subtask
+                and metadata.get("generators", {}).get("traj", {}).get("checkpoint") == traj
+                and metadata.get("generators", {}).get("subgoal", {}).get("service")
+                    == f"ws://{foreact_host}:{foreact_port}"
+            )
+            if not matching:
+                raise RuntimeError(f"端口 {port} 的模型配置不同，请停止旧服务或选择空闲端口。")
+            self.le_host.setText("127.0.0.1")
+            self._log_info("已连接到匹配的 EAI 自动提示模型服务")
+            return
+        self.le_host.setText("127.0.0.1")
+        cmd = [
+            "bash", "/home/agilex/agentic-openpi/scripts/start_eai_auto_server.sh",
+            "--action-checkpoint", action, "--subtask-checkpoint", subtask, "--traj-checkpoint", traj,
+            "--port", str(port), "--foreact-host", foreact_host, "--foreact-port", str(foreact_port),
+        ]
+        self._policy_proc = subprocess.Popen(cmd, cwd="/home/agilex/agentic-openpi")
+        self._policy_spec = spec
+        self._remember_checkpoint(mode="eai_auto", path=action)
+        self._log_info("正在加载 EAI dropout 和两个独立 PaliGemma 生成器")
+
     def _start_policy_server_if_needed(self) -> None:
         if not self.cb_local_policy.isChecked():
             return
 
         mode = self._runtime.mode
+        if mode == "eai_auto":
+            self._start_eai_server()
+            return
         config = _POLICY_PRESETS.get(mode, _POLICY_PRESETS["basic"])["config"]
         self.le_policy_config.setText(config)
         policy_dir = self._checkpoint_text()
@@ -1889,6 +2000,9 @@ class EvalGUI(QtWidgets.QMainWindow):
 
     def _build_handler(self, mode: str) -> _modes.ModeHandler:
         mode = self._canonical_mode(mode)
+        if mode == "eai_auto":
+            from .automatic_thinking import AutomaticThinkingMode
+            return AutomaticThinkingMode()
         kwargs = dict(
             foreact_host=self.le_fhost.text().strip(),
             foreact_port=int(self.le_fport.text()),
@@ -2447,7 +2561,7 @@ class EvalGUI(QtWidgets.QMainWindow):
                 images = obs.get("images", {})
                 cam_high = images.get("cam_high")
                 traj_image = snap.get("traj_image")
-                if snap.get("mode") in _TRAJECTORY_SOURCE_MODES and traj_image is not None:
+                if snap.get("mode") in (_TRAJECTORY_SOURCE_MODES | {"eai_auto"}) and traj_image is not None:
                     cam_high = traj_image
                     self.lbl_cam_title.setText("cam_high (trajectory overlay)")
                 else:
@@ -2465,7 +2579,10 @@ class EvalGUI(QtWidgets.QMainWindow):
         sg = snap["subgoal_image"]
         if sg is not None:
             self.lbl_subgoal.setPixmap(_np_to_qpixmap(sg, 480, 360))
+        elif snap["mode"] == "eai_auto":
+            self.lbl_subgoal.clear()
 
+        self._sync_eai_controls()
         self.gb_subtask.setEnabled(snap["mode"] in _SUBTASK_PROMPT_MODES)
         active = f"active: {snap['subtask_key']}"
         if snap.get("waiting_for_subtask_input"):
@@ -2554,12 +2671,12 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Aloha eval GUI")
     p.add_argument(
         "--mode",
-        default="subtask",
-        choices=["basic", "traj", "subtask", "triple_cot", "triple-cot", "subgoal"],
+        default="eai_auto",
+        choices=["eai_auto", "basic", "traj", "subtask", "triple_cot", "triple-cot", "subgoal"],
     )
-    p.add_argument("--task", default=_modes.DEFAULT_TASK_PROMPT)
+    p.add_argument("--task")
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--port", type=int)
     p.add_argument("--action_horizon", type=int, default=25)
     p.add_argument("--max_steps", type=int, default=2000)
     p.add_argument(
@@ -2573,6 +2690,11 @@ def main() -> None:
     p.add_argument("--dump_dir", default="debug_inputs")
     p.add_argument("--log", default="INFO")
     args = p.parse_args()
+    automatic = args.mode == "eai_auto"
+    if args.task is None:
+        args.task = 'Construct the letters "EAI" using sticks' if automatic else _modes.DEFAULT_TASK_PROMPT
+    if args.port is None:
+        args.port = 8003 if automatic else 8000
 
     logging.basicConfig(level=args.log.upper(), force=True,
                         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")

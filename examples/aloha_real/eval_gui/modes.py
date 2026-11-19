@@ -146,6 +146,7 @@ def to_chw_uint8(img_hwc_rgb: np.ndarray, h: int = 224, w: int = 224) -> np.ndar
 class RuntimeState:
     """Mutable state shared between the GUI thread and the eval runner thread."""
 
+    thinking_modalities: tuple = ("subtask", "traj", "subgoal")
     mode: str = "basic"                   # one of: basic | traj | subtask | triple_cot | subgoal
     task: str = DEFAULT_TASK_PROMPT
 
@@ -282,6 +283,7 @@ class RuntimeState:
         with self._lock:
             return {
                 "mode": self.mode,
+                "thinking_modalities": list(self.thinking_modalities),
                 "task": self.task,
                 "subtask_key": self.subtask_key,
                 "subtask_label": self.last_subtask_label,

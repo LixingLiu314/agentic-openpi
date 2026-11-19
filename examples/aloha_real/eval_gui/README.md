@@ -1,5 +1,21 @@
 # Aloha Eval GUI
 
+## EAI 自动提示
+
+在 Agilex 上启动窗口：
+
+```bash
+bash /home/agilex/workspace/xiahongyu/agentic-openpi/scripts/start_eai_auto_eval.sh
+```
+
+普通 GUI 入口现在也默认打开 eai_auto。勾选 Subtask、Traj、子目标图像中的一项或多项，共支持七种非空组合。每次重新预测动作时，服务根据当前三路图像、机器人状态和总任务自动生成选中的提示。切换组合会清除旧动作块，提示生成期间改变组合后，旧请求的返回结果会被丢弃。
+
+动作模型固定使用 EAI dropout 配方。Subtask 和 Traj 由两个独立 PaliGemma 生成器提供，Traj 使用已有双臂文本语法约束。Subtask、Traj 权重框默认指向各自最终 5000 步目录。未选择的提示不要求其权重已经就绪。ForeAct 服务配置为 10.2.152.17:5118，本次复用旧平台默认 checkpoint-7510。
+
+Connect/load 只加载模型和连接原评测环境。原来的 Start、Pause、Stop、回零、三相机视频和 JSONL 记录继续由原评测流程管理。自动模式隐藏人工子任务选择和轨迹标注面板。JSONL 记录每步实际提示组合、生成文本和子目标图像，并记录所用生成器的训练步数与权重身份。
+
+模型服务入口位于 /home/agilex/agentic-openpi/scripts/start_eai_auto_server.sh。默认监听 127.0.0.1:8003，采用 Agilex 的既有 GPU 进程租约。
+
 A unified PyQt5 evaluation pipeline for the `aloha_food`
 `pi05_aloha_food_*` policies.
 One window, one task field, one mode dropdown — the backend swaps the right
