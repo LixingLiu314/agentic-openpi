@@ -748,10 +748,11 @@ class EvalRunner:
         if self._handler.name == "eai_auto" and metadata.get("inference_pipeline") != "eai_automatic_thinking_v1":
             raise RuntimeError("当前服务未加载 EAI 自动提示模型，请核对端口和模型配置。")
 
+        native_eai = self._handler.name == "eai_auto"
         self._on_event("info", {"msg": "Initialising Piper ROS env ..."})
         self._env = _real.make_real_env(
             init_node=True,
-            reset_position=metadata.get("reset_pose"),
+            reset_position=[0.0] * 6 if native_eai else metadata.get("reset_pose"),
             img_front_topic=self._cfg.img_front_topic,
             img_left_topic=self._cfg.img_left_topic,
             img_right_topic=self._cfg.img_right_topic,
@@ -761,9 +762,10 @@ class EvalRunner:
             cmd_right_topic=self._cfg.cmd_right_topic,
             topic_wait_timeout=self._cfg.topic_wait_timeout,
             ros_disable_signals=True,
-            gripper_open=self._cfg.gripper_open,
-            gripper_close=self._cfg.gripper_close,
-            reset_move_time=self._cfg.reset_move_time,
+            gripper_open=0.07 if native_eai else self._cfg.gripper_open,
+            gripper_close=0.0 if native_eai else self._cfg.gripper_close,
+            reset_move_time=max(6.0, self._cfg.reset_move_time) if native_eai else self._cfg.reset_move_time,
+            reset_max_joint_speed=0.25 if native_eai else None,
             dry_run=self._cfg.dry_run,
         )
 

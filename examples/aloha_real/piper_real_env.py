@@ -79,6 +79,7 @@ class PiperRealEnv:
         gripper_open:  float = DEFAULT_GRIPPER_OPEN,
         gripper_close: float = DEFAULT_GRIPPER_CLOSE,
         reset_move_time: float = 2.0,
+        reset_max_joint_speed: Optional[float] = None,
         topic_wait_timeout: float = 120.0,
         ros_disable_signals: bool = False,
         dry_run: bool = False,
@@ -87,6 +88,7 @@ class PiperRealEnv:
         self._gripper_open    = gripper_open
         self._gripper_close   = gripper_close
         self._reset_move_time = reset_move_time
+        self._reset_max_joint_speed = reset_max_joint_speed
         self._dry_run         = dry_run
 
         self._bridge = CvBridge()
@@ -289,8 +291,17 @@ class PiperRealEnv:
         curr_right_arm  = curr_qpos[7:13]
         curr_right_grip = float(curr_qpos[13])
 
-        n = max(1, int(move_time * _RESET_HZ))
         target = np.asarray(target_arm, dtype=np.float32)
+        if self._reset_max_joint_speed is None:
+            n = max(1, int(move_time * _RESET_HZ))
+        else:
+            speed = float(self._reset_max_joint_speed)
+            if not np.isfinite(speed) or speed <= 0:
+                raise ValueError("Reset joint speed must be positive and finite")
+            distance = max(float(np.max(np.abs(target - curr_left_arm))),
+                           float(np.max(np.abs(target - curr_right_arm))))
+            duration = max(6.0, float(move_time), distance / speed)
+            n = max(2, int(np.ceil(duration * _RESET_HZ)) + 1)
 
         left_arm_traj   = np.linspace(curr_left_arm,   target, n)
         right_arm_traj  = np.linspace(curr_right_arm,  target, n)
