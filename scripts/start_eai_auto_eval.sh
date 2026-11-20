@@ -9,4 +9,4 @@ conda activate aloha
     source /home/agilex/cobot_magic/Piper_ros_private-ros-noetic/devel/setup.bash
 export PYTHONPATH="$PWD:$PWD/src:$PWD/packages/openpi-client/src:$PYTHONPATH"
 exec python -B -m examples.aloha_real.eval_gui.eval_gui \
-    --mode eai_auto --port 8003 --task 'Construct the letters "EAI" using sticks' "$@"
+    --mode eai_auto --connect --port 8003 --task 'Construct the letters "EAI" using sticks' "$@"

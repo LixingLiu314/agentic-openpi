@@ -682,6 +682,7 @@ class EvalGUI(QtWidgets.QMainWindow):
 
         self.setWindowTitle("Aloha Eval — agentic-openpi")
         self._build_ui()
+        self._sync_eai_controls()
 
         self._ui_timer = QtCore.QTimer(self)
         self._ui_timer.setInterval(33)         # ~30 Hz refresh
@@ -2677,6 +2678,7 @@ def main() -> None:
     p.add_argument("--task")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int)
+    p.add_argument("--connect", action="store_true", help="Connect the model and sensors without starting execution")
     p.add_argument("--action_horizon", type=int, default=25)
     p.add_argument("--max_steps", type=int, default=2000)
     p.add_argument(
@@ -2714,6 +2716,8 @@ def main() -> None:
     win = EvalGUI(cfg, runtime)
     win.resize(1280, 900)
     win.show()
+    if args.connect:
+        QtCore.QTimer.singleShot(500, win._on_connect)
     sys.exit(app.exec_())
 
 
