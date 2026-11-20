@@ -749,6 +749,7 @@ class EvalRunner:
             raise RuntimeError("当前服务未加载 EAI 自动提示模型，请核对端口和模型配置。")
 
         native_eai = self._handler.name == "eai_auto"
+        from .can_transport import CANTransportGuard
         self._on_event("info", {"msg": "Initialising Piper ROS env ..."})
         self._env = _real.make_real_env(
             init_node=True,
@@ -766,6 +767,7 @@ class EvalRunner:
             gripper_close=0.0 if native_eai else self._cfg.gripper_close,
             reset_move_time=max(6.0, self._cfg.reset_move_time) if native_eai else self._cfg.reset_move_time,
             reset_max_joint_speed=0.25 if native_eai else None,
+            transport_guard=CANTransportGuard() if native_eai else None,
             dry_run=self._cfg.dry_run,
         )
 
@@ -1155,6 +1157,22 @@ class EvalRunner:
                 self._on_event("info", {"msg": f"Video recording issue: {recorder.sampler_error}"})
 
     # ------------------------------------------------------------------ #
+    def _record_execution_fault(self, artifact_prefix: str, phase: str, error: Exception) -> None:
+        guard = getattr(self._env, "_transport_guard", None)
+        report = {
+            "type": "execution_fault", "timestamp_unix": time.time(), "phase": phase,
+            "error": str(error), "control_steps_published": self._step_count,
+            "physical_completion_confirmed": False, "publishing_stopped": True,
+            "transport": guard.snapshot if guard is not None else None,
+        }
+        output = pathlib.Path(self._cfg.video_dir or self._cfg.dump_dir)
+        try:
+            output.mkdir(parents=True, exist_ok=True)
+            path = output / f"{artifact_prefix}_fault.json"
+            path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        except Exception:
+            logger.exception("Could not save execution fault")
+
     def _run_loop(self) -> None:
         period = 1.0 / max(1.0, self._cfg.max_hz)
         self._input_log_counter = 0
@@ -1175,6 +1193,10 @@ class EvalRunner:
             except Exception as e:                          # noqa: BLE001
                 logger.exception("Reset failed")
                 self._on_event("error", {"msg": f"Reset failed: {e}"})
+                if self._runtime.mode == "eai_auto":
+                    self._stop_evt.set()
+                    self._running.clear()
+                    self._record_execution_fault(artifact_prefix, "reset", e)
                 return
 
             while not self._stop_evt.is_set() and self._step_count < self._cfg.max_steps:
@@ -1242,8 +1264,18 @@ class EvalRunner:
                     self._on_event("step", {"step": self._step_count})
                     self._log_step_model_input(self._step_count)
                 except Exception as e:                       # noqa: BLE001
+                    if self._runtime.mode == "eai_auto" and isinstance(e, InterruptedError):
+                        # A changed hint selection cancels its in-flight reply.
+                        if self._broker is not None:
+                            self._broker.reset()
+                        continue
                     logger.exception("Inference / step failed")
                     self._on_event("error", {"msg": f"Step failed: {e}"})
+                    if self._runtime.mode == "eai_auto":
+                        self._stop_evt.set()
+                        self._running.clear()
+                        self._record_execution_fault(artifact_prefix, "control", e)
+                        break
                     time.sleep(0.5)
                     continue
 

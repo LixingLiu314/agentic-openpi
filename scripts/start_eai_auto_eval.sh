@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Open the existing evaluation window in automatic EAI mode.
 set -e
-cd /home/agilex/workspace/xiahongyu/agentic-openpi
+cd "$(dirname "$0")/.."
 source /home/agilex/miniconda3/etc/profile.d/conda.sh
 conda activate aloha
 [ ! -f /opt/ros/noetic/setup.bash ] || source /opt/ros/noetic/setup.bash

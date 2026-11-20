@@ -80,6 +80,7 @@ class PiperRealEnv:
         gripper_close: float = DEFAULT_GRIPPER_CLOSE,
         reset_move_time: float = 2.0,
         reset_max_joint_speed: Optional[float] = None,
+        transport_guard=None,
         topic_wait_timeout: float = 120.0,
         ros_disable_signals: bool = False,
         dry_run: bool = False,
@@ -89,6 +90,7 @@ class PiperRealEnv:
         self._gripper_close   = gripper_close
         self._reset_move_time = reset_move_time
         self._reset_max_joint_speed = reset_max_joint_speed
+        self._transport_guard = transport_guard
         self._dry_run         = dry_run
 
         self._bridge = CvBridge()
@@ -230,6 +232,8 @@ class PiperRealEnv:
 
     def _publish_cmd(self, left_cmd: np.ndarray, right_cmd: np.ndarray) -> None:
         """Publish 7-dim (arm×6 + gripper×1) JointState to both arms."""
+        if self._transport_guard is not None:
+            self._transport_guard.check()
         for pub, cmd in ((self._pub_left, left_cmd), (self._pub_right, right_cmd)):
             msg = JointState()
             msg.header.stamp = rospy.Time.now()
