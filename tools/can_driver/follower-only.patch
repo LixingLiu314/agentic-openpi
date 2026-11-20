@@ -1,0 +1,25 @@
+--- gs_usb_eai.c
++++ gs_usb_eai.c
+@@ -962,6 +962,13 @@
+ 	unsigned int icount, i;
+ 	struct gs_host_config *hconf;
+ 	struct gs_device_config *dconf;
++	const char *serial = interface_to_usbdev(intf)->serial;
++
++	/* This backport is restricted to the two project-owned follower adapters. */
++	if (!serial ||
++	    (strcmp(serial, "001A00245631511920313857") &&
++	     strcmp(serial, "002200325443571620393433")))
++		return -ENODEV;
+ 
+ 	hconf = kmalloc(sizeof(*hconf), GFP_KERNEL);
+ 	if (!hconf)
+@@ -1087,7 +1094,7 @@
+ MODULE_DEVICE_TABLE(usb, gs_usb_table);
+ 
+ static struct usb_driver gs_usb_driver = {
+-	.name       = "gs_usb",
++	.name       = "gs_usb_eai",
+ 	.probe      = gs_usb_probe,
+ 	.disconnect = gs_usb_disconnect,
+ 	.id_table   = gs_usb_table,
