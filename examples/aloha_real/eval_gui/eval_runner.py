@@ -31,6 +31,7 @@ from openpi_client import action_chunk_broker as _broker
 from openpi_client import websocket_client_policy as _ws
 
 from . import modes as _modes
+from examples.aloha_real.eai_harness.gui_mode import PROTOCOL, PlannerFinished
 
 logger = logging.getLogger(__name__)
 
@@ -653,14 +654,42 @@ class _BrokerAdapter:
     def set_handler(self, handler) -> None:
         self._handler = handler
 
+    def _infer_harness(self, handler, payload, raw_obs):
+        for _ in range(4):
+            result = self._ws_policy.infer(payload)
+            if (
+                self._runner._stop_evt.is_set()
+                or not self._runner._running.is_set()
+                or self._runner._reset_evt.is_set()
+                or self._runner._replan_evt.is_set()
+            ):
+                raise InterruptedError("Operator interrupted harness planning")
+            with self._handler_lock:
+                if self._handler is not handler:
+                    raise InterruptedError("Harness mode changed")
+                handler.validate_reply(result, payload)
+                if not result.get("resample"):
+                    handler.apply_result(result, payload, self._runtime)
+                    return {"actions": result["actions"]}, payload, raw_obs
+            with self._runner._env_lock:
+                raw_obs = self._runner._env.get_observation()
+            with self._handler_lock:
+                payload = handler.build_obs(raw_obs, self._runtime)
+        raise RuntimeError("No stable observation after repeated harness planning")
+
     def infer(self, raw_obs):
         with self._handler_lock:
-            payload = self._handler.build_obs(raw_obs, self._runtime)
-        automatic = self._handler.name == "eai_auto"
+            handler = self._handler
+            if handler.name == "eai_harness":
+                handler.execution_mode = "shadow" if self._runner._cfg.dry_run else "live"
+            payload = handler.build_obs(raw_obs, self._runtime)
+        automatic = handler.name == "eai_auto"
         result = None
-        if automatic:
+        if handler.name == "eai_harness":
+            result, payload, raw_obs = self._infer_harness(handler, payload, raw_obs)
+        elif automatic:
             result = self._ws_policy.infer(payload)
-            self._handler.apply_result(result, payload, self._runtime)
+            handler.apply_result(result, payload, self._runtime)
         # Dump-on-demand: cheap snapshot of the post-repack payload + raw frames.
         if self._runner._pending_dump:
             try:
@@ -672,9 +701,11 @@ class _BrokerAdapter:
             self._runner._cache_latest_model_input(payload, raw_obs)
         except Exception as e:                           # noqa: BLE001
             logger.warning("Input log failed: %s", e)
-        return result if automatic else self._ws_policy.infer(payload)
+        return result if result is not None else self._ws_policy.infer(payload)
 
     def reset(self):
+        if self._handler.name == "eai_harness":
+            self._handler.reset()
         self._ws_policy.reset()
 
 
@@ -746,9 +777,17 @@ class EvalRunner:
         metadata = self._policy.get_server_metadata()
         self._on_event("info", {"msg": f"Server metadata: {metadata}"})
         if self._handler.name == "eai_auto" and metadata.get("inference_pipeline") != "eai_automatic_thinking_v1":
+            self._policy.close()
             raise RuntimeError("当前服务未加载 EAI 自动提示模型，请核对端口和模型配置。")
 
-        native_eai = self._handler.name == "eai_auto"
+        harness = self._handler.name == "eai_harness"
+        if harness != (metadata.get("inference_pipeline") == PROTOCOL):
+            self._policy.close()
+            raise RuntimeError("EAI harness mode requires its matching endpoint (default port 8004).")
+        if harness and not 1 <= self._cfg.action_horizon <= 50:
+            self._policy.close()
+            raise ValueError("EAI execution horizon must be between 1 and 50.")
+        native_eai = harness or self._handler.name == "eai_auto"
         from .can_transport import CANTransportGuard
         self._on_event("info", {"msg": "Initialising Piper ROS env ..."})
         self._env = _real.make_real_env(
@@ -802,6 +841,8 @@ class EvalRunner:
 
     def pause(self) -> None:
         self._running.clear()
+        if self._handler.name == "eai_harness":
+            self._replan_evt.set()
         self._runtime.wake_subtask_waiters()
 
     def resume(self) -> None:
@@ -811,6 +852,8 @@ class EvalRunner:
         self._stop_evt.set()
         self._running.set()
         self._runtime.wake_subtask_waiters()
+        if self._handler.name == "eai_harness" and self._policy is not None:
+            self._policy.close()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
         self._stop_active_artifacts()
@@ -1184,6 +1227,8 @@ class EvalRunner:
             self._input_logger = input_logger
 
         episode_started = False
+        if self._handler.name == "eai_harness":
+            self._broker.reset()
         try:
             try:
                 with self._env_lock:
@@ -1193,7 +1238,7 @@ class EvalRunner:
             except Exception as e:                          # noqa: BLE001
                 logger.exception("Reset failed")
                 self._on_event("error", {"msg": f"Reset failed: {e}"})
-                if self._runtime.mode == "eai_auto":
+                if self._runtime.mode in ("eai_auto", "eai_harness"):
                     self._stop_evt.set()
                     self._running.clear()
                     self._record_execution_fault(artifact_prefix, "reset", e)
@@ -1211,6 +1256,11 @@ class EvalRunner:
                         self._on_event("info", {"msg": "Return-to-zero done."})
                     except Exception as e:                  # noqa: BLE001
                         self._on_event("error", {"msg": f"RTZ failed: {e}"})
+                        if self._runtime.mode == "eai_harness":
+                            self._stop_evt.set()
+                            self._running.clear()
+                            self._record_execution_fault(artifact_prefix, "reset", e)
+                            break
 
                 if not self._running.is_set():
                     # Still publish observations to the GUI even when paused.
@@ -1250,6 +1300,8 @@ class EvalRunner:
                         continue
 
                     action = self._broker.infer(raw_obs)
+                    if handler.name == "eai_harness" and (self._replan_evt.is_set() or self._reset_evt.is_set()):
+                        continue
                     if self._stop_evt.is_set():
                         break
                     if not self._running.is_set():
@@ -1263,15 +1315,21 @@ class EvalRunner:
                     self._step_count += 1
                     self._on_event("step", {"step": self._step_count})
                     self._log_step_model_input(self._step_count)
+                except PlannerFinished as e:
+                    self._on_event("info", {"msg": f"Astra ended this rollout: {e}"})
+                    self._running.clear()
+                    break
                 except Exception as e:                       # noqa: BLE001
-                    if self._runtime.mode == "eai_auto" and isinstance(e, InterruptedError):
+                    if self._stop_evt.is_set():
+                        break
+                    if self._runtime.mode in ("eai_auto", "eai_harness") and isinstance(e, InterruptedError):
                         # A changed hint selection cancels its in-flight reply.
                         if self._broker is not None:
                             self._broker.reset()
                         continue
                     logger.exception("Inference / step failed")
                     self._on_event("error", {"msg": f"Step failed: {e}"})
-                    if self._runtime.mode == "eai_auto":
+                    if self._runtime.mode in ("eai_auto", "eai_harness"):
                         self._stop_evt.set()
                         self._running.clear()
                         self._record_execution_fault(artifact_prefix, "control", e)

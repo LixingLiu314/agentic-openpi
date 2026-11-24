@@ -1592,6 +1592,9 @@ def make_handler(
 ) -> ModeHandler:
     """Factory used by ``EvalRunner`` and CLI wrappers."""
     mode = mode.lower().replace("-", "_")
+    if mode == "eai_harness":
+        from examples.aloha_real.eai_harness.gui_mode import HarnessMode
+        return HarnessMode()
     if mode == "basic":
         return BasicMode()
     if mode == "subtask":

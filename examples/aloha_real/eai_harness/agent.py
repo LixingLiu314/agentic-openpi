@@ -1,0 +1,79 @@
+"""Image-conditioned Astra requests. Select the actual deployment with environment variables."""
+
+import base64
+import io
+import json
+import os
+from urllib.request import Request, urlopen
+
+from PIL import Image
+from .tools import rgb
+
+
+class Astra:
+    def __init__(self, url=None, model=None):
+        self.url = url or os.environ["ASTRA_CHAT_URL"]
+        self.model = model or os.environ["ASTRA_MODEL"]
+
+    def ask(self, instruction, evidence, images):
+        content = [{"type": "text", "text": json.dumps(evidence, ensure_ascii=False)}]
+        for label, image in images.items():
+            buf = io.BytesIO()
+            thumb = Image.fromarray(rgb(image))
+            thumb.thumbnail((640, 480))
+            thumb.save(buf, format="JPEG", quality=88)
+            data = base64.b64encode(buf.getvalue()).decode()
+            content += [
+                {"type": "text", "text": label},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + data}},
+            ]
+        body = dict(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": instruction + " Return a single JSON object."},
+                {"role": "user", "content": content},
+            ],
+        )
+        headers = {"Content-Type": "application/json"}
+        if os.getenv("ASTRA_API_KEY"):
+            headers["Authorization"] = "Bearer " + os.environ["ASTRA_API_KEY"]
+        req = Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
+        with urlopen(req, timeout=160) as response:
+            answer = json.load(response)["choices"][0]["message"]["content"]
+        value = json.loads(answer)
+        if not isinstance(value, dict):
+            raise ValueError("Expected a JSON object from Astra")
+        return value
+
+
+PLANNER = """Choose tools to carry out the EAI task using the current observation and recorded evidence.
+Use a flat JSON object with action, goal, modes, id or reason as appropriate. start takes letter (E, A or I), goal (an observable letter-level objective)
+and modes (one or more of subtask, traj, subgoal). The modes stay fixed for this attempt.
+generate and refresh take modes, a subset of the locked modes. check inspects current hints against
+the scene and against each other. execute returns a bounded native action chunk when all hints exist.
+retry closes this attempt and permits another selection. finish ends the session; provide a reason and outcome=succeeded only when the complete task looks done.
+skill takes a listed numeric id. You may choose any legal tools. Past successes are evidence for the
+chosen combination only. If repeated generation returns identical evidence, decide whether to execute, retry with another subset, or finish. Never infer success from the number of calls or joint motion alone."""
+CHECK = """Inspect generated conditioning for this attempt. Use the named observation images,
+generation frames, generated subgoal and trajectory overlay when available. Check target identity,
+freshness relative to the current scene, and compatibility of present modalities. ForeAct predicts a short-horizon future view. A partial letter can be compatible with a letter-level semantic goal. Trajectory points describe gripper paths, not the desired stick contour. Report status
+compatible/conflict/uncertain and a short evidence string describing what is visible."""
+VERIFY = """Compare the named before and after real observations against the active subtask goal.
+Report status progressing/stalled/succeeded/failed/uncertain and a short evidence string.
+Success requires visible evidence of the requested letter arrangement. Motion alone cannot prove
+progress. Report uncertain when the observation does not distinguish the outcomes."""
+
+
+REVIEW = (
+    "Review the observed attempt. Propose a reusable check/refresh recipe only when the "
+    "record supports it. Return name, ops (up to three check/refresh steps), reason and limitations, or "
+    "ops=[] to abstain. Avoid claims about untried combinations."
+)
+
+
+def configured_agent():
+    if os.environ.get("ASTRA_TRANSPORT") == "codex":
+        from .astra_cli import CodexAstra
+
+        return CodexAstra(os.environ["ASTRA_MODEL"])
+    return Astra()

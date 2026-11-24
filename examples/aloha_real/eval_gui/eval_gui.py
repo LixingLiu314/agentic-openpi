@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 _MODE_DESCRIPTIONS = {
+    "eai_harness": "Astra 根据当前观测选择提示组合，可按需检查和刷新。",
     "eai_auto": "EAI 自动提示 — 使用训练好的生成器，可组合三类信息。",
     "basic":   "Basic — VLA inference with task prompt only.",
     "traj":    "Add Trajectory — manual L/R waypoint annotation by default.",
@@ -74,6 +75,7 @@ _POLICY_PRESETS = {
         "dir": "/home/agilex/workspace/xiahongyu/agentic-openpi/checkpoints/wipe/pi05_aloha_wipe_subgoal/{step}",
     },
 }
+_POLICY_PRESETS["eai_harness"] = _POLICY_PRESETS["eai_auto"]
 
 _SUBTASK_PROMPT_MODES = {"subtask", "triple_cot"}
 _TRAJECTORY_SOURCE_MODES = {"traj", "triple_cot"}
@@ -706,7 +708,7 @@ class EvalGUI(QtWidgets.QMainWindow):
         mode_row = QtWidgets.QHBoxLayout()
         mode_row.addWidget(QtWidgets.QLabel("Mode:"))
         self.cb_mode = QtWidgets.QComboBox()
-        for m in ("eai_auto", "basic", "traj", "subtask", "triple_cot", "subgoal"):
+        for m in ("eai_auto", "eai_harness", "basic", "traj", "subtask", "triple_cot", "subgoal"):
             self.cb_mode.addItem(m)
         self.cb_mode.currentTextChanged.connect(self._on_mode_changed)
         mode_row.addWidget(self.cb_mode)
@@ -1698,8 +1700,16 @@ class EvalGUI(QtWidgets.QMainWindow):
     def _sync_eai_controls(self):
         automatic = self._runtime.mode == "eai_auto"
         self.gb_eai_hints.setVisible(automatic)
-        self.legacy_execution_controls.setVisible(not automatic)
-        self.gb_subtask.setVisible(not automatic)
+        harness = self._runtime.mode == "eai_harness"
+        self.legacy_execution_controls.setVisible(not (automatic or harness))
+        self.gb_subtask.setVisible(not (automatic or harness))
+        if harness and self.cb_local_policy.isEnabled():
+            self._previous_local_policy = self.cb_local_policy.isChecked()
+            self.cb_local_policy.setChecked(False)
+            self.cb_local_policy.setEnabled(False)
+        elif not harness and not self.cb_local_policy.isEnabled():
+            self.cb_local_policy.setEnabled(True)
+            self.cb_local_policy.setChecked(self._previous_local_policy)
         if automatic and not getattr(self, "_eai_endpoint_initialized", False):
             self._eai_endpoint_initialized = True
             if self.le_fhost.text().strip() == "127.0.0.1":
@@ -1967,19 +1977,25 @@ class EvalGUI(QtWidgets.QMainWindow):
 
     def _on_mode_changed(self, mode: str) -> None:
         mode = self._canonical_mode(mode)
-        if self._runner is not None and self.cb_local_policy.isChecked():
+        old_mode = self._runtime.mode
+        harness_transition = "eai_harness" in (mode, old_mode)
+        if self._connecting or (self._runner is not None and (self.cb_local_policy.isChecked() or harness_transition)):
             self._log_error(
-                "Stop the run before changing mode while using the local policy server, "
-                "so the matching checkpoint can be loaded."
+                "Disconnect before changing policy endpoints or switching a local policy."
             )
             old = self.cb_mode.blockSignals(True)
             self.cb_mode.setCurrentText(self._runtime.mode)
             self.cb_mode.blockSignals(old)
             return
 
+        if harness_transition:
+            default_ports = {"eai_auto": 8003, "eai_harness": 8004}
+            if self.le_port.text().strip() == str(default_ports.get(old_mode, 8000)):
+                self.le_port.setText(str(default_ports.get(mode, 8000)))
         self.lbl_mode_help.setText(_MODE_DESCRIPTIONS.get(mode, ""))
         with self._runtime._lock:
             self._runtime.mode = mode
+        self._sync_eai_controls()
         self._sync_execution_controls_for_mode(mode)
         self._refresh_policy_fields_for_mode(mode, prefer_history=True)
         self._update_traj_source_controls()
@@ -2562,7 +2578,7 @@ class EvalGUI(QtWidgets.QMainWindow):
                 images = obs.get("images", {})
                 cam_high = images.get("cam_high")
                 traj_image = snap.get("traj_image")
-                if snap.get("mode") in (_TRAJECTORY_SOURCE_MODES | {"eai_auto"}) and traj_image is not None:
+                if snap.get("mode") in (_TRAJECTORY_SOURCE_MODES | {"eai_auto", "eai_harness"}) and traj_image is not None:
                     cam_high = traj_image
                     self.lbl_cam_title.setText("cam_high (trajectory overlay)")
                 else:
@@ -2580,7 +2596,7 @@ class EvalGUI(QtWidgets.QMainWindow):
         sg = snap["subgoal_image"]
         if sg is not None:
             self.lbl_subgoal.setPixmap(_np_to_qpixmap(sg, 480, 360))
-        elif snap["mode"] == "eai_auto":
+        elif snap["mode"] in ("eai_auto", "eai_harness"):
             self.lbl_subgoal.clear()
 
         self._sync_eai_controls()
@@ -2673,7 +2689,7 @@ def main() -> None:
     p.add_argument(
         "--mode",
         default="eai_auto",
-        choices=["eai_auto", "basic", "traj", "subtask", "triple_cot", "triple-cot", "subgoal"],
+        choices=["eai_auto", "eai_harness", "basic", "traj", "subtask", "triple_cot", "triple-cot", "subgoal"],
     )
     p.add_argument("--task")
     p.add_argument("--host", default="127.0.0.1")
@@ -2692,11 +2708,11 @@ def main() -> None:
     p.add_argument("--dump_dir", default="debug_inputs")
     p.add_argument("--log", default="INFO")
     args = p.parse_args()
-    automatic = args.mode == "eai_auto"
+    automatic = args.mode in ("eai_auto", "eai_harness")
     if args.task is None:
         args.task = 'Construct the letters "EAI" using sticks' if automatic else _modes.DEFAULT_TASK_PROMPT
     if args.port is None:
-        args.port = 8003 if automatic else 8000
+        args.port = {"eai_harness": 8004, "eai_auto": 8003}.get(args.mode, 8000)
 
     logging.basicConfig(level=args.log.upper(), force=True,
                         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")

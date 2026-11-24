@@ -319,7 +319,7 @@ class PiperRealEnv:
             time.sleep(_RESET_DT)
 
     def reset(self, *, fake: bool = False) -> dm_env.TimeStep:
-        if not fake:
+        if not fake and not self._dry_run:
             self._move_to_position(
                 self._reset_position,
                 self._gripper_open,

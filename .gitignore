@@ -190,3 +190,5 @@ node_modules/
 
 package.json
 package-lock.json
+# EAI harness rollout memory and camera evidence
+/logs/eai_harness_memory/

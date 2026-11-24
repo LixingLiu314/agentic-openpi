@@ -26,6 +26,9 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
         self._api_key = api_key
         self._ws, self._server_metadata = self._wait_for_server()
 
+    def close(self) -> None:
+        self._ws.close()
+
     def get_server_metadata(self) -> Dict:
         return self._server_metadata
 
