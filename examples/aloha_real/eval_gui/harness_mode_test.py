@@ -56,6 +56,24 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotEqual(old_session, self.mode.session)
         self.assertEqual(self.mode.sequence, 0)
 
+    def test_first_reply_reaches_broker_without_another_camera_read(self):
+        def ready(payload):
+            return dict(
+                protocol=PROTOCOL,
+                sequence=payload["sequence"],
+                session=payload["session"],
+                selected=["subtask"],
+                attempt="a",
+                actions=np.zeros((50, 14)),
+                conditioning={"subtask": "construct letter 'E'", "traj_cot": "", "subgoal_images": {}},
+            )
+
+        self.socket.infer.side_effect = ready
+        self.assertEqual(self.broker.infer(self.raw)["actions"].shape, (14,))
+        self.socket.infer.assert_called_once()
+        self.runner._env.get_observation.assert_not_called()
+        self.runner._env.step.assert_not_called()
+
     def test_pause_before_reply_discards_it_even_after_resume(self):
         def late_response(payload):
             self.runner.pause()

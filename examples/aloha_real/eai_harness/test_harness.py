@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 
 from .agent import CHECK, VERIFY
 from .gui_mode import HarnessMode
-from .harness import Harness, NeedObservation, SessionEnded
+from .harness import Harness, SessionEnded
 from .memory import Memory
 from .serving import Endpoint
 from .tools import MODES, condition_payload, validate_hint
@@ -83,32 +83,17 @@ def test_seven_subsets(tmp_path, selected):
     }
 
 
-def test_attempt_locks_and_rechecks_fresh_observation(tmp_path):
+@pytest.mark.parametrize("mode", ["live", "shadow"])
+def test_locked_hints_execute_on_original_observation_without_resampling(tmp_path, mode):
     selected = ["subtask"]
     agent = Agent(steps(selected)[:-1] + [dict(action="refresh", modes=["traj"]), dict(action="execute")])
     model = Providers()
-    h = Harness(agent, model, Memory(tmp_path), mode="live")
+    h = Harness(agent, model, Memory(tmp_path), mode=mode)
     obs = observation()
-    with pytest.raises(NeedObservation):
-        h.infer(obs)
-    assert not model.payloads and model.calls == selected
-    obs["state"][0] = 0.001
     assert h.infer(obs)["actions"].shape == (50, 14)
-    assert model.payloads[0]["state"][0] == 0.001
-
-
-def test_stale_plan_rolls_over_without_motion(tmp_path):
-    model = Providers()
-    agent = Agent(steps(["traj"]) + [dict(action="finish", reason="scene changed")])
-    h = Harness(agent, model, Memory(tmp_path), mode="live")
-    obs = observation()
-    with pytest.raises(NeedObservation):
-        h.infer(obs)
-    obs["state"][0] = 0.2
-    with pytest.raises(SessionEnded):
-        h.infer(obs)
-    assert not model.payloads
-    assert h.memory.db.execute("SELECT status FROM outcomes").fetchone()[0] == "stale"
+    assert model.calls == selected and len(model.payloads) == 1
+    assert model.payloads[0]["state"] is obs["state"]
+    assert h.observations == 1
 
 
 def test_flat_feedback_suspicion_is_not_success(tmp_path):
@@ -161,8 +146,7 @@ def test_gui_transport_and_session_reset(tmp_path):
                     return payload, msgpack_numpy.unpackb(await sock.recv())
 
                 payload, result = await exchange()
-                assert result["resample"] and not provider.payloads
-                payload, result = await exchange()
+                assert "resample" not in result and len(provider.payloads) == 1
                 handler.apply_result(result, payload, runtime)
                 assert runtime.last_subtask_label == "construct letter 'E'"
                 handler.reset()
@@ -180,8 +164,6 @@ def test_invalid_trajectory():
 def test_live_transport_suspicion_stops_without_policy_retry(tmp_path):
     h = Harness(Agent(steps(["subtask"])), Providers(), Memory(tmp_path), mode="live", verify_every=8)
     obs = observation()
-    with pytest.raises(NeedObservation):
-        h.infer(obs)
     h.infer(obs)
     h.infer(obs)
     with pytest.raises(SessionEnded, match="transport"):
@@ -246,3 +228,174 @@ def test_matched_control_locks_subset_and_uses_same_tools(tmp_path):
     assert h.infer(observation())["actions"].shape == (50, 14)
     assert tools.calls == ["traj"]
     assert h.selected == ["traj"]
+
+
+class ScheduledAgent(Agent):
+    def __init__(self, replies):
+        super().__init__(steps(["traj"]))
+        self.replies = iter(replies)
+        self.check_started = threading.Event()
+        self.release = threading.Event()
+        self.inputs = []
+
+    def ask(self, prompt, evidence, images):
+        if prompt != VERIFY:
+            return super().ask(prompt, evidence, images)
+        self.inputs.append((evidence, images))
+        self.check_started.set()
+        assert self.release.wait(5)
+        return next(self.replies)
+
+
+def progressing(interval):
+    return dict(
+        status="progressing",
+        evidence="Still carrying the stick.",
+        next_check_in_chunks=interval,
+        schedule_reason="Prior nearby trials first show a settled stroke later.",
+    )
+
+
+def test_background_schedule_uses_frozen_snapshot_and_history(tmp_path):
+    mem = Memory(tmp_path)
+    task = observation()["prompt"]
+    mem.outcome("prior", "sample", task, "letter E", "shadow", ["traj"], "succeeded", "E settled")
+    mem.event("prior", "sample", "verify", dict(status="progressing", next_check_in_chunks=3))
+    agent = ScheduledAgent([progressing(3), progressing(2)])
+    h = Harness(agent, Providers(), mem, mode="shadow", verify_every=2)
+    obs = observation()
+
+    def advance(n):
+        obs["state"][:] = n * 0.02
+        return h.infer(obs)
+
+    try:
+        for n in range(3):
+            assert advance(n)["actions"].shape == (50, 14)
+        assert agent.check_started.wait(1) and not h.verification.done()
+        assert h.chunks == 3  # A further chunk was issued while the worker was blocked.
+        obs["foreact_image"][:] = 255
+        context, frames = agent.inputs[0]
+        assert frames["current cam_high"].max() == 0
+        assert context["observed_chunk"] == 2 and context["memory"][0]["checks"][0]["next_check_in_chunks"] == 3
+        agent.release.set()
+        h.verification.result(timeout=2)
+        advance(3)
+        assert h.next_check == 5 and h.verification is None
+        advance(4)
+        assert h.verification is None
+        advance(5)
+        assert h.verify_chunk == 5
+    finally:
+        agent.release.set()
+        h.stop("done")
+
+
+def test_late_terminal_does_not_close_changed_scene(tmp_path):
+    agent = ScheduledAgent([dict(status="succeeded", evidence="E visible at chunk 1"), progressing(4)])
+    agent.release.set()
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", verify_every=1)
+    obs = observation()
+    h.infer(obs)
+    obs["state"][:] = 0.02
+    h.infer(obs)
+    h.verification.result(timeout=2)
+    attempt = h.attempt
+    obs["state"][:] = 0.04
+    h.infer(obs)
+    assert h.attempt == attempt and h.chunks == 3
+    assert [ctx["observed_chunk"] for ctx, _ in agent.inputs] == [1, 2]
+    assert h.memory.db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
+    h.stop("done")
+
+
+@pytest.mark.parametrize("change", ["stop", "retry", "refresh"])
+def test_retired_background_result_cannot_change_attempt_or_write_memory(tmp_path, change):
+    agent = ScheduledAgent([dict(status="failed", evidence="obsolete frame")])
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", verify_every=1)
+    obs = observation()
+    try:
+        h.infer(obs)
+        h.infer(obs)
+        future = h.verification
+        assert agent.check_started.wait(1)
+        if change == "stop":
+            h.stop("operator stop")
+        elif change == "retry":
+            h.close_attempt("abandoned", "retry")
+            h.start("construct letter A", ["subtask"], obs, letter="A")
+        else:
+            h.generate(["traj"], obs)
+        agent.release.set()
+        future.result(timeout=2)
+        assert h.verification is None
+        assert h.memory.db.execute("SELECT COUNT(*) FROM events WHERE kind='verify'").fetchone()[0] == 0
+    finally:
+        agent.release.set()
+        if not h.finished:
+            h.stop("done")
+
+
+@pytest.mark.parametrize("interval,expected", [(False, 2), (0, 2), (None, 2), (50, 3), (1, 1)])
+def test_schedule_bounds_and_missing_history(tmp_path, interval, expected):
+    agent = ScheduledAgent([progressing(interval)])
+    agent.release.set()
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", verify_every=2, max_chunks=5)
+    obs = observation()
+    for n in range(3):
+        obs["state"][:] = 0.02 * n
+        h.infer(obs)
+    h.verification.result(timeout=2)
+    verdict = h.take_verification()
+    assert verdict["next_check_in_chunks"] == expected
+    assert h.next_check == 2 + expected
+    h.stop("done")
+
+
+def test_budget_stops_actions_even_if_verifier_unavailable(tmp_path):
+    agent = ScheduledAgent([])  # the worker reports the model exception as uncertain
+    agent.release.set()
+    agent.choices = iter(steps(["traj"]) + [dict(action="finish", reason="budget spent")])
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", verify_every=1, max_chunks=1)
+    obs = observation()
+    h.infer(obs)
+    with pytest.raises(SessionEnded):
+        h.infer(obs)
+    assert len(h.tools.payloads) == 1
+    assert h.memory.db.execute("SELECT status FROM outcomes").fetchone()[0] == "timeout"
+
+
+@pytest.mark.parametrize("keys", [["subtask", "traj"], list(MODES)])
+def test_multiple_modalities_do_not_force_check(tmp_path, keys):
+    agent = Agent(steps(keys))
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="replay")
+    assert h.infer(observation())["actions"].shape == (50, 14)
+    assert not agent.checks
+
+
+@pytest.mark.parametrize(
+    "quality,expected",
+    [
+        (dict(next_step="useful", sticks="preserved", strokes="none_visible"), "compatible"),
+        (dict(next_step="useful", sticks="unexplained_change", strokes="preserved"), "conflict"),
+        (dict(next_step="useful", sticks="preserved", strokes="unexplained_change"), "conflict"),
+        (dict(next_step="unhelpful", sticks="preserved", strokes="preserved"), "conflict"),
+        (dict(next_step="useful", sticks="uncertain", strokes="preserved"), "uncertain"),
+        ({}, "uncertain"),
+    ],
+)
+def test_subgoal_only_quality_is_grounded_and_stored(tmp_path, quality, expected):
+    class Checker(Agent):
+        def ask(self, prompt, evidence, images):
+            if prompt == CHECK:
+                assert {"generated visual subgoal", "attempt start cam_high", "current cam_high"} <= images.keys()
+                assert "generation cam_high at observation 1" in images
+                return dict(status="compatible", evidence="Compared the visible sticks.", subgoal=quality)
+            return super().ask(prompt, evidence, images)
+
+    h = Harness(Checker(steps(["subgoal"], check=True)), Providers(), Memory(tmp_path), mode="shadow")
+    h.infer(observation())
+    import json
+
+    result = json.loads(h.memory.db.execute("SELECT data FROM events WHERE kind='check'").fetchone()[0])
+    assert result["status"] == expected and set(result["subgoal"]) == {"next_step", "sticks", "strokes"}

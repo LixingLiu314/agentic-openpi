@@ -10,7 +10,7 @@ from openpi_client import msgpack_numpy
 from websockets.asyncio.server import serve
 
 from .agent import configured_agent
-from .harness import Harness, NeedObservation, SessionEnded
+from .harness import Harness, SessionEnded
 from .memory import Memory
 from .tools import NativeTools
 
@@ -92,9 +92,6 @@ class Endpoint:
 
                 try:
                     result = await asyncio.to_thread(predict)
-                except NeedObservation:
-                    await socket.send(pack(dict(protocol=PROTOCOL, session=key, sequence=seq, resample=True)))
-                    continue
                 except SessionEnded as exc:
                     await socket.send(
                         pack(
@@ -181,7 +178,7 @@ def main():
     p.add_argument("--port", type=int, default=8004)
     p.add_argument("--foreact-host", default="10.2.152.17")
     p.add_argument("--foreact-port", type=int, default=5118)
-    p.add_argument("--verify-every", type=int, default=4)
+    p.add_argument("--verify-every", type=int, default=4, help="Initial interval and fallback in action chunks")
     p.add_argument("--max-chunks", type=int, default=16)
     p.add_argument(
         "--fixed-modes", nargs="+", choices=("subtask", "traj", "subgoal"), help="Matched fixed-subset control"

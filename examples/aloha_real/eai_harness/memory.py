@@ -1,5 +1,6 @@
 """Durable per-attempt evidence and a versioned library of bounded tool recipes."""
 
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -25,6 +26,8 @@ class Memory:
                 kind TEXT, data TEXT);
             CREATE TABLE IF NOT EXISTS outcomes(attempt TEXT PRIMARY KEY, run TEXT, task TEXT,
                 goal TEXT, mode TEXT, subset TEXT, status TEXT, evidence TEXT, ts REAL);
+            CREATE INDEX IF NOT EXISTS events_attempt_kind ON events(attempt, kind, id);
+            CREATE INDEX IF NOT EXISTS outcomes_task_mode_time ON outcomes(task, mode, ts);
             CREATE TABLE IF NOT EXISTS skills(id INTEGER PRIMARY KEY, task TEXT, goal TEXT,
                 name TEXT, ops TEXT, source TEXT, validation TEXT);
         """)
@@ -65,8 +68,9 @@ class Memory:
             "scene": np.asarray(grey, dtype=float).ravel().tolist(),
         }
 
-    def recall(self, task, goal, mode, run, signature=None):
-        rows = self.db.execute(
+    def recall(self, task, goal, mode, run, signature=None, *, reader=None):
+        db = self.db if reader is None else reader
+        rows = db.execute(
             """SELECT o.attempt,o.goal,o.subset,o.status,o.evidence,e.data FROM outcomes o
             LEFT JOIN events e ON e.attempt=o.attempt AND e.kind='start'
             WHERE o.task=? AND o.mode=? AND o.run<>? ORDER BY o.ts DESC LIMIT 128""",
@@ -84,6 +88,20 @@ class Memory:
             ranked.append(((bool(goal and item["goal"] != goal), distance), item))
         ranked.sort(key=lambda pair: pair[0])
         return [item for _, item in ranked[:6]]
+
+    def verifier_memory(self, task, goal, mode, run, signature):
+        uri = (self.root / "experience.sqlite").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as reader:
+            reader.row_factory = sqlite3.Row
+            cases = self.recall(task, goal, mode, run, signature, reader=reader)
+            for case in cases:
+                # Older runs have verdicts without timing; keep their outcome and evidence.
+                rows = reader.execute(
+                    "SELECT data FROM events WHERE attempt=? AND kind='verify' ORDER BY id DESC LIMIT 3",
+                    (case["attempt"],),
+                )
+                case["checks"] = [json.loads(row[0]) for row in reversed(list(rows))]
+            return cases
 
     def skills(self, task, goal):
         return [

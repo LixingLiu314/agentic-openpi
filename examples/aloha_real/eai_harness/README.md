@@ -13,7 +13,7 @@ The deployed GUI base is `aloha-real-robot-eval@3f4642d`. This worktree is `/hom
 | Visual, `subgoal` | ForeAct receives the current full-resolution top RGB and global task. Its short-horizon RGB becomes `subgoal_images["cam_high"]`. |
 | Unified policy | Current three CHW camera views, native 14D state, original global prompt, and only selected fields. Uses the existing fourth image slot and mask. Returns 50 absolute 14D actions. The GUI keeps its configured execution horizon. |
 
-`generate` and `refresh` use the loaded model instances. `check` presents source/current observations, text, trajectory overlay and goal image when present. Format checks run at the packing boundary. A separate verifier call reads before/after images and joint evidence. The planner receives its verdict and can change its next tool call.
+`generate` and `refresh` use the loaded model instances. `check` presents source/current observations, text, trajectory overlay and goal image when present. A content check is requested by the planner or a skill, including when several modalities are present. With a subgoal, it records next-step usefulness, unexplained changes in black-stick inventory and preservation of established strokes. Occlusion can yield an uncertain result. Format checks run at the packing boundary. A separate verifier call reads before/after images and joint evidence. The planner receives its verdict and can change its next tool call.
 
 ## Model and GUI entry points
 
@@ -24,7 +24,7 @@ bash scripts/start_eai_harness_server.sh
 bash scripts/start_eai_harness_gui.sh --dry_run
 ```
 
-The GUI launcher opens a disconnected window. In dry-run mode both the initial reset and predicted actions suppress command publication. Omit `--dry_run` for a scheduled live experiment. The native reset pose, gripper calibration and CAN fault stop apply to both EAI modes. A slow planning call must obtain a fresh observation before releasing its first chunk. A pause, reset or operator replan invalidates pending actions.
+The GUI launcher opens a disconnected window. In dry-run mode both the initial reset and predicted actions suppress command publication. Omit `--dry_run` for a scheduled live experiment. The native reset pose, gripper calibration and CAN fault stop apply to both EAI modes. The runner waits for foreground planning without issuing additional commands. The first chunk uses the same observation as planning. A pause, reset or operator replan invalidates pending actions.
 
 When Astra runs on a workstation, use the same harness revision on both hosts. Create a private temporary file containing a random bridge token and place a copy on AgileX with mode 0600. The workstation needs Python, NumPy, Pillow and an authenticated Codex CLI. Example workstation commands in separate terminals:
 
@@ -49,7 +49,7 @@ For a matched fixed-subset control pass e.g. `--fixed-modes traj` or `--fixed-mo
 
 SQLite stores the selected subset, source images, tool calls, latency, generated hints, predictions and verdicts. PNGs are content-addressed. Recall ranks prior attempts within the same task and execution mode by letter, camera similarity and joint state. Live, shadow and recorded evidence have separate namespaces. A successful attempt records the tried combination only.
 
-The default verifier interval is four prediction chunks, with a 16-chunk attempt budget. Planning in a live or shadow session requests fresh sensor input before releasing a prediction. The scene and pose tolerances and the per-arm flat-feedback heuristic are initial engineering settings. A live transport suspicion interrupts the attempt. It does not create a failed modality label. The original robot transport diagnostics still apply.
+The first progress check starts after four chunks (configurable with `--verify-every`), with a default 16-chunk attempt budget. While a progress check runs in a background worker the action policy continues with the locked hints. The worker sees a camera snapshot, joint evidence, previous checks and similar past attempts including their check schedules. Astra proposes `next_check_in_chunks` counted from the observed chunk; the harness caps it at the remaining budget and uses the initial interval if the value is invalid. A result that arrives past its proposed deadline can trigger a check at the current chunk boundary. The next boundary consumes available results. On a delayed terminal verdict or at the hard budget, motion waits for a verdict grounded in the observation already at that boundary. A finished task still requires its final verifier verdict. Reset, retry and a change in conditioning retire outstanding checks. The per-arm flat-feedback heuristic is an initial engineering setting. A live transport suspicion interrupts the attempt. It does not create a failed modality label. The original robot transport diagnostics still apply.
 
 Offline review can propose a bounded sequence of `check` and `refresh` calls and stores evidence with the proposal. Trial a candidate by passing `--trial-skill ID` to the model launcher. A reviewer can publish the version after checking an independently recorded successful live attempt that exercised that exact candidate. Held-out trials are still needed to measure a routing benefit.
 

@@ -56,12 +56,23 @@ skill takes a listed numeric id. You may choose any legal tools. Past successes 
 chosen combination only. If repeated generation returns identical evidence, decide whether to execute, retry with another subset, or finish. Never infer success from the number of calls or joint motion alone."""
 CHECK = """Inspect generated conditioning for this attempt. Use the named observation images,
 generation frames, generated subgoal and trajectory overlay when available. Check target identity,
-freshness relative to the current scene, and compatibility of present modalities. ForeAct predicts a short-horizon future view. A partial letter can be compatible with a letter-level semantic goal. Trajectory points describe gripper paths, not the desired stick contour. Report status
+freshness relative to the current scene, and compatibility of present modalities. Trajectory points are gripper paths.
+Judge the supplied modalities only. An absent optional trajectory or semantic label is expected.
+For a generated subgoal, compare the source, attempt start and current top camera to the proposed short-horizon
+future. Could it guide the next manipulation step? Look for unexplained missing, added or duplicated black sticks
+and established letter strokes erased, moved or deformed without a plausible manipulation. Allow intended moves,
+partial letters and plausible gripper occlusion. Mark ambiguous visibility uncertain.
+Include a subgoal object with next_step (useful/unhelpful/uncertain), sticks (preserved/unexplained_change/uncertain),
+strokes (preserved/none_visible/unexplained_change/uncertain). Describe the specific pictured change or lack of change that supports your next-step judgment. Report overall status
 compatible/conflict/uncertain and a short evidence string describing what is visible."""
 VERIFY = """Compare the named before and after real observations against the active subtask goal.
 Report status progressing/stalled/succeeded/failed/uncertain and a short evidence string.
 Success requires visible evidence of the requested letter arrangement. Motion alone cannot prove
-progress. Report uncertain when the observation does not distinguish the outcomes."""
+progress. Report uncertain when the observation does not distinguish the outcomes.
+For scope=subtask, use observed progress, recent checks and the retrieved memory of similar attempts to choose
+next_check_in_chunks, a positive integer number of action chunks after the snapshot that you inspected.
+Check sooner near release, completion or ambiguity; allow longer intervals during sustained transport if supported.
+Include schedule_reason explaining your choice from the evidence. For a final task verdict only status and evidence are needed."""
 
 
 REVIEW = (

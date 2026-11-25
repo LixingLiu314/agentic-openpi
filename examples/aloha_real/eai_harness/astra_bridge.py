@@ -5,7 +5,7 @@ import base64
 import hmac
 import io
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -70,7 +70,7 @@ def serve(model, token, port):
             self.end_headers()
             self.wfile.write(result)
 
-    with HTTPServer(("127.0.0.1", port), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         server.serve_forever()
 
 

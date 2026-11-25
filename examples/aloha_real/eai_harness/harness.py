@@ -1,5 +1,6 @@
 """One session per rollout, one locked subset per subtask attempt."""
 
+from concurrent.futures import ThreadPoolExecutor
 import re
 import time
 import uuid
@@ -9,8 +10,32 @@ from .agent import PLANNER, CHECK, VERIFY
 from .tools import MODES, rgb, validate_hint
 
 
-class NeedObservation(Exception):
-    """The slow planner has finished. Acquire new camera and joint feedback before prediction."""
+# Workers read the memory database independently. Session state and writes stay on the control thread.
+_VERIFY_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="eai-verifier")
+VERDICTS = ("progressing", "stalled", "succeeded", "failed", "uncertain")
+
+
+def verify_snapshot(agent, context, pictures, memory):
+    started = time.monotonic()
+    try:
+        context["memory"] = memory.verifier_memory(
+            context["task"],
+            context["goal_key"],
+            context["execution_mode"],
+            context["run"],
+            memory.signature(context["state"], pictures["current cam_high"]),
+        )
+        reply = agent.ask(VERIFY, context, pictures)
+        result = judgment(reply, VERDICTS)
+        interval = reply.get("next_check_in_chunks")
+        if type(interval) is int and interval > 0:
+            result["next_check_in_chunks"] = interval
+        reason = reply.get("schedule_reason")
+        if isinstance(reason, str):
+            result["schedule_reason"] = reason[:600]
+    except Exception as exc:
+        result = {"status": "uncertain", "evidence": "Verifier unavailable: " + type(exc).__name__, "error": True}
+    return result, round(1000 * (time.monotonic() - started))
 
 
 class SessionEnded(RuntimeError):
@@ -56,14 +81,12 @@ class Harness:
         self.task = None
         self.first_view = None
         self.recent = []
-        self.pending = None
-        self.used_agent = False
+        self.verification = None
         self.previous_state = None
         self.previous_actions = None
         self.quiet = [0, 0]
 
     def ask(self, *args):
-        self.used_agent = True
         started = time.monotonic()
         try:
             return self.agent.ask(*args)
@@ -81,6 +104,7 @@ class Harness:
 
     def close_attempt(self, status, evidence):
         if self.attempt:
+            self.discard_verification()
             self.memory.outcome(
                 self.run, self.attempt, self.task, self.goal_key, self.mode, self.selected, status, evidence
             )
@@ -109,6 +133,8 @@ class Harness:
         self.goal, self.hints, self.sources, self.chunks = goal, {}, {}, 0
         self.previous_actions = None
         self.quiet = [0, 0]
+        self.next_check = self.verify_every
+        self.check_history = []
         self.before = rgb(obs["foreact_image"]).copy()
         self.log(
             "start",
@@ -121,6 +147,9 @@ class Harness:
         )
 
     def generate(self, selected, obs):
+        if self.chunks and self.hints:
+            self.discard_verification()
+            self.next_check = min(self.next_check, self.chunks + 1)
         for kind in modes(selected, self.selected):
             started = time.monotonic()
             value = self.tools.generate(kind, obs)
@@ -151,6 +180,7 @@ class Harness:
             pictures[f"generation cam_high at observation {idx}"] = source
             detail[k] = {"source_observation": idx}
             if k == "subgoal":
+                pictures["attempt start cam_high"] = self.before
                 pictures["generated visual subgoal"] = v
             else:
                 detail[k]["text"] = v
@@ -160,12 +190,27 @@ class Harness:
                 pictures["generated trajectory on original policy image"] = render_trajectory_overlay(
                     self.traj_frame, v
                 )
-        result = judgment(
-            self.ask(
-                CHECK, dict(task=self.task, goal=self.goal, hints=detail, observation=self.observations), pictures
-            ),
-            ("compatible", "conflict", "uncertain"),
+        reply = self.ask(
+            CHECK, dict(task=self.task, goal=self.goal, hints=detail, observation=self.observations), pictures
         )
+        result = judgment(reply, ("compatible", "conflict", "uncertain"))
+        if "subgoal" in self.hints:
+            quality = reply.get("subgoal")
+            allowed = {
+                "next_step": ("useful", "unhelpful", "uncertain"),
+                "sticks": ("preserved", "unexplained_change", "uncertain"),
+                "strokes": ("preserved", "none_visible", "unexplained_change", "uncertain"),
+            }
+            if not isinstance(quality, dict):
+                quality = {}
+            result["subgoal"] = {
+                k: quality[k] if quality.get(k) in values else "uncertain" for k, values in allowed.items()
+            }
+            findings = result["subgoal"].values()
+            if "unhelpful" in findings or "unexplained_change" in findings:
+                result["status"] = "conflict"
+            elif "uncertain" in findings and result["status"] == "compatible":
+                result["status"] = "uncertain"
         self.log("check", result)
         return result
 
@@ -192,13 +237,85 @@ class Harness:
         self.log("skill_trial", {"id": sid})
         return outputs
 
+    def discard_verification(self):
+        if self.verification is not None:
+            self.verification.cancel()
+            self.verification = None
+
+    def submit_verification(self, obs, views, motion):
+        context = dict(
+            scope="subtask",
+            task=self.task,
+            goal=self.goal,
+            attempt=self.attempt,
+            selected=list(self.selected),
+            observed_chunk=self.chunks,
+            remaining_chunks=self.max_chunks - self.chunks,
+            joint_evidence=motion,
+            recent_checks=self.check_history[-3:],
+            recent_attempts=self.recent[-5:],
+            run=self.run,
+            execution_mode=self.mode,
+            goal_key=self.goal_key,
+            state=np.asarray(obs["state"]).tolist(),
+        )
+        pictures = {"attempt start": self.before, "current cam_high": obs["foreact_image"], **views}
+        self.verify_chunk = self.chunks
+        self.verify_observation = self.observations
+        self.verification = _VERIFY_POOL.submit(
+            verify_snapshot, self.agent, context, {k: np.array(v, copy=True) for k, v in pictures.items()}, self.memory
+        )
+        self.log("verify_submitted", dict(chunk=self.chunks, observation=self.observations))
+
+    def take_verification(self):
+        verdict, ms = self.verification.result()
+        self.verification = None
+        interval = verdict.pop("next_check_in_chunks", None)
+        delay = min(interval or self.verify_every, max(0, self.max_chunks - self.verify_chunk))
+        self.next_check = self.verify_chunk + delay
+        verdict.update(
+            observed_chunk=self.verify_chunk,
+            observed_at=self.verify_observation,
+            received_chunk=self.chunks,
+            provisional=verdict["status"] in ("succeeded", "failed") and self.verify_chunk < self.chunks,
+            requested_interval=interval,
+            next_check_in_chunks=delay,
+            next_check_at=self.next_check,
+        )
+        self.log("model_call", dict(role="verifier", model=getattr(self.agent, "model", None), ms=ms))
+        self.log("verify", verdict)
+        self.check_history.append(verdict)
+        return verdict
+
+    def check_progress(self, obs, views, motion):
+        """Poll at chunk boundaries. Only a terminal decision or the budget can hold the next action."""
+        at_limit = self.chunks >= self.max_chunks
+        result = None
+        if self.verification is not None and self.verification.done():
+            result = self.take_verification()
+        late_terminal = (
+            result is not None
+            and result["status"] in ("succeeded", "failed")
+            and result["observed_chunk"] < self.chunks
+        )
+        if at_limit or late_terminal:
+            # Movement since an older snapshot may have undone a stroke. Use the *current boundary*
+            # observation already in hand; no GUI resampling or additional actions while finalizing.
+            if result is not None and result["observed_chunk"] == self.chunks:
+                return result
+            self.discard_verification()
+            self.submit_verification(obs, views, motion)
+            return self.take_verification()
+        if self.verification is None and self.chunks >= self.next_check:
+            self.submit_verification(obs, views, motion)
+        return result
+
     def infer(self, obs):
         if self.finished:
             raise SessionEnded("Session closed")
         if self.task is not None and self.task != obs["prompt"]:
             self.stop("Global task changed")
             raise SessionEnded("Start a new session for a new global task")
-        self.used_agent = False
         self.task = obs["prompt"]
         self.observations += 1
         views = {k: rgb(v) for k, v in obs["images"].items()}
@@ -211,22 +328,6 @@ class Harness:
         if self.first_view is None:
             self.first_view = current.copy()
         feedback = []
-        if self.pending is not None:
-            old_state, old_frame = self.pending
-            self.pending = None
-            changes = np.abs(state - old_state)
-            joint_change = float(np.max(changes[[0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]]))
-            grip_change = float(np.max(changes[[6, 13]]))
-            visual_change = (
-                float(np.mean(np.abs(current.astype(float) - old_frame))) / 255
-                if current.shape == old_frame.shape
-                else 1.0
-            )
-            if joint_change < 0.05 and grip_change < 0.005 and visual_change < 0.04:
-                return self.execute(obs)
-            self.log("stale_plan", dict(joint_rad=joint_change, gripper_m=grip_change, mean_rgb_delta=visual_change))
-            self.close_attempt("stale", "Observed scene or robot pose changed during planning")
-            feedback.append({"event": "stale", "evidence": "Replan on the new observation."})
         motion = {}
         if self.previous_state is not None and self.previous_actions is not None:
             for i, side in enumerate(("left", "right")):
@@ -248,23 +349,16 @@ class Harness:
                 self.stop(reason)
                 raise SessionEnded(reason)
         if self.attempt and self.chunks:
-            if not anomaly and self.chunks % self.verify_every and self.chunks < self.max_chunks:
-                return self.execute(obs)
-            result = judgment(
-                self.ask(
-                    VERIFY,
-                    dict(task=self.task, goal=self.goal, joint_evidence=motion),
-                    {"attempt start": self.before, "current cam_high": current, **views},
-                ),
-                ("progressing", "stalled", "succeeded", "failed", "uncertain"),
-            )
-            self.log("verify", result)
-            feedback.append(result)
-            if result["status"] in ("succeeded", "failed"):
-                self.close_attempt(result["status"], result["evidence"])
-            elif self.chunks >= self.max_chunks:
-                self.close_attempt("timeout", result["evidence"])
-            elif result["status"] == "progressing" and not anomaly:
+            verdict = self.check_progress(obs, views, motion)
+            if verdict:
+                feedback.append(verdict)
+                if verdict["status"] in ("succeeded", "failed"):
+                    self.close_attempt(verdict["status"], verdict["evidence"])
+                elif self.chunks >= self.max_chunks:
+                    self.close_attempt("timeout", verdict["evidence"])
+                elif verdict["status"] == "progressing" and not anomaly:
+                    return self.execute(obs)
+            elif not anomaly:
                 return self.execute(obs)
         calls = []
         for _ in range(12):
@@ -304,7 +398,7 @@ class Harness:
                         final = judgment(
                             self.ask(
                                 VERIFY,
-                                {"task": self.task, "goal": self.task},
+                                {"scope": "task", "task": self.task, "goal": self.task},
                                 {"start": self.first_view, "end": current},
                             ),
                             ("progressing", "stalled", "succeeded", "failed", "uncertain"),
@@ -353,9 +447,6 @@ class Harness:
         raise SessionEnded("Planner tool-call budget exhausted")
 
     def execute(self, obs):
-        if self.mode != "replay" and self.used_agent:
-            self.pending = (np.asarray(obs["state"]).copy(), rgb(obs["foreact_image"]).copy())
-            raise NeedObservation()
         started = time.monotonic()
         result = self.tools.predict(obs, self.hints)
         self.chunks += 1
