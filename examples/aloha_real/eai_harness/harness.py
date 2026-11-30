@@ -1,6 +1,5 @@
-"""Measured events wake one main-agent decision owner at action boundaries."""
+"""Main-agent visual assessment at adjustable action-chunk checkpoints."""
 
-import copy
 import re
 import time
 import uuid
@@ -9,7 +8,6 @@ import numpy as np
 from .agent import PLANNER
 from .events import EventMonitor
 from .execution import sensor_health
-from .scene import SceneObserver
 from .tools import MODES, rgb, validate_hint
 
 
@@ -41,7 +39,7 @@ def judgment(value, allowed):
 class Harness:
     def __init__(
         self, agent, tools, memory, *, mode, verify_every=4, max_chunks=64, max_total_chunks=192,
-        trial_skill=None, fixed_modes=None, observer=None
+        trial_skill=None, fixed_modes=None
     ):
         if mode not in ("live", "shadow", "replay") or not 1 <= verify_every <= max_chunks:
             raise ValueError("Invalid run configuration")
@@ -61,7 +59,8 @@ class Harness:
         self.first_view = None
         self.recent = []
         self.monitor = EventMonitor()
-        self.observer = observer or SceneObserver()
+        self.current_frame = None
+        self.last_assessment = None
         self.hint_revision = 0
         self.ledger, self.event_history, self.inspection_views = {}, [], {}
         self.pending_completion = None
@@ -201,10 +200,8 @@ class Harness:
 
     def _confirm(self, scope, choice, obs):
         evidence = choice.get("evidence")
-        if choice.get("observed_frame") != self.scene["frame_id"] or not isinstance(evidence, str) or not evidence.strip():
+        if choice.get("observed_frame") != self.current_frame or not isinstance(evidence, str) or not evidence.strip():
             raise ValueError("Completion needs evidence and the exact current observed_frame")
-        if self.scene["visibility"] != "clear":
-            raise ValueError("Completion is uncertain while tabletop visibility is ambiguous")
         if self.mode == "live" and sensor_health(obs.get("execution_evidence", {}).get("telemetry", {}))["status"] != "fresh":
             raise ValueError("Live completion requires fresh sensor metadata")
         if scope == "task":
@@ -215,13 +212,13 @@ class Harness:
                 raise ValueError("Final live completion requires observed open grippers and visual release evidence")
         prior = self.pending_completion
         if (prior and prior["scope"] == scope and prior["hint_revision"] == self.hint_revision
-                and prior["chunks"] == self.total_chunks and prior["frame"] != self.scene["frame_id"]
+                and prior["chunks"] == self.total_chunks and prior["frame"] != self.current_frame
                 and choice.get("confirm") is True
                 and (self.mode != "live" or time.monotonic() - prior["requested_s"] >= 0.25
                      and np.max(np.abs(np.asarray(obs["state"]) - prior["state"])) < 0.01)):
             self.pending_completion = None
             return True
-        self.pending_completion = dict(scope=scope, frame=self.scene["frame_id"], hint_revision=self.hint_revision,
+        self.pending_completion = dict(scope=scope, frame=self.current_frame, hint_revision=self.hint_revision,
                                        chunks=self.total_chunks, evidence=evidence, requested_s=time.monotonic(),
                                        state=np.asarray(obs["state"]).tolist())
         self.log("completion_pending", self.pending_completion)
@@ -244,13 +241,12 @@ class Harness:
             raise ValueError("Invalid observed joint state")
         camera = obs.get("execution_evidence", {}).get("telemetry", {}).get("sensors", {}).get("cam_high", {})
         frame = str((camera.get("source_stamp_s"), camera.get("receive_monotonic_s"))) if camera else "observation_" + str(self.observations)
-        self.scene = self.observer.observe(current, frame)
+        self.current_frame = frame
         self.log("observation", dict(index=self.observations, state=state.tolist(), image=self.memory.picture(current),
                                      execution_evidence=obs.get("execution_evidence", {})))
-        self.log("scene", self.scene)
         if self.first_view is None:
             self.first_view = current.copy()
-        events = self.monitor.update(obs, self.scene, observation=self.observations, attempt=self.attempt,
+        events = self.monitor.update(obs, frame_id=frame, observation=self.observations, attempt=self.attempt,
                                      hint_revision=self.hint_revision, goal_letter=self.goal_letter if self.attempt else None,
                                      hints=self.hints if self.attempt else {})
         for event in events:
@@ -277,9 +273,8 @@ class Harness:
             if pending["frame"] == frame:
                 return {"resample": True, "reason": "Wait for a fresh observation after main-agent reasoning"}
             self.pending_action = None
-            region = (slice(round(current.shape[0] * 0.21), round(current.shape[0] * 0.56)),
-                      slice(round(current.shape[1] * 0.20), round(current.shape[1] * 0.72)))
-            image_delta = float(np.mean(np.abs(current[region].astype(float) - pending["image"][region]))) / 255
+            image_delta = (float(np.mean(np.abs(current.astype(float) - pending["image"]))) / 255
+                           if current.shape == pending["image"].shape else 1.0)
             state_delta = float(np.max(np.abs(state - pending["state"])))
             if image_delta < 0.03 and state_delta < 0.025 and pending["revision"] == self.hint_revision and not events:
                 return self.execute(obs)
@@ -288,6 +283,10 @@ class Harness:
         conflict = self.attempt and self.hints.get("subtask") not in (None, f"construct letter '{self.goal_letter}'")
         if self.attempt and not feedback and self.chunks < self.next_check and not self.pending_completion and not conflict:
             return self.execute(obs)
+        previous_assessment = self.last_assessment
+        self.last_assessment = dict(frame=frame, observation=self.observations, chunks=self.total_chunks, image=current.copy())
+        self.log("assessment_checkpoint", dict(frame_id=frame, observation=self.observations,
+                                               total_chunks=self.total_chunks, attempt_chunks=self.chunks if self.attempt else 0))
         calls = []
         for _ in range(12):
             key = self.goal_key if self.attempt else ""
@@ -295,7 +294,7 @@ class Harness:
             if "samples" in execution:
                 execution["samples"] = execution["samples"][-3:]
             context = dict(task=self.task, goal=self.goal if self.attempt else "", current_frame=frame,
-                           scene=self.scene, completed_letters=self.ledger, events=feedback,
+                           completed_letters=self.ledger, events=feedback,
                            recent_events=self.event_history, recent=self.recent[-5:],
                            selected=self.selected if self.attempt else [], generated=list(self.hints) if self.attempt else [],
                            text_hints={k: v for k, v in self.hints.items() if k != "subgoal"} if self.attempt else {},
@@ -303,6 +302,10 @@ class Harness:
                            attempt_chunks=self.chunks if self.attempt else 0,
                            remaining_attempt_chunks=self.max_chunks - self.chunks if self.attempt else self.max_chunks,
                            remaining_session_chunks=self.max_total_chunks - self.total_chunks,
+                           checkpoint=dict(initial_interval_chunks=self.verify_every,
+                                           next_check_at_attempt_chunk=self.next_check if self.attempt else None,
+                                           chunks_since_previous_assessment=self.total_chunks - previous_assessment["chunks"] if previous_assessment else None,
+                                           previous_frame=previous_assessment["frame"] if previous_assessment else None),
                            completion_pending=self.pending_completion, calls=calls[-5:], state=state.tolist(),
                            memory=self.memory.recall(self.task, key, self.mode, self.run, self.memory.signature(state, current)),
                            skills=self.memory.skills(self.task, key))
@@ -310,7 +313,9 @@ class Harness:
                 context["fixed_modes_required_for_start"] = self.fixed_modes
             if self.trial_skill is not None:
                 context["candidate_trial_id"] = self.trial_skill
-            decision_views = {**views, **self.inspection_views}
+            decision_views = {**views, "cam_high": current, **self.inspection_views}
+            if previous_assessment and previous_assessment["frame"] != frame:
+                decision_views["previous main-agent assessment"] = previous_assessment["image"]
             if self.attempt:
                 decision_views["attempt start"] = self.before
                 if "subgoal" in self.hints:
@@ -369,7 +374,6 @@ class Harness:
                     if not self._confirm(self.goal_key, choice, obs):
                         return {"resample": True, "wait_seconds": 0.3, "reason": "Main agent requested letter confirmation"}
                     self.ledger[self.goal_letter] = dict(evidence=choice["evidence"], frame_id=frame)
-                    self.monitor.protect(self.goal_letter, copy.deepcopy(self.scene))
                     self.log("task_state", dict(actor="main", completed_letters=self.ledger))
                     self.close_attempt("succeeded", choice["evidence"])
                 elif op == "execute":

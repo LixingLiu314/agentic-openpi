@@ -2,7 +2,6 @@ import ast
 import json
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 
@@ -12,18 +11,110 @@ from .events import EventMonitor
 from .execution import ExecutionEvidence, SENSOR_KEYS, sensor_health
 from .harness import Harness, SessionEnded
 from .memory import Memory
-from .scene import SceneObserver
 from .test_harness import Agent, Providers, observation, steps
 
 
-class ClearScene:
-    def __init__(self, candidate=False):
-        self.candidate = candidate
+def test_default_four_chunks_ignore_gripper_and_image_changes_until_main_checkpoint(tmp_path):
+    agent = Agent(steps(["traj"]) + [dict(action="execute")])
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="replay")
+    first = observation()
+    h.infer(first)
+    initial_calls = len(agent.inputs)
+    for i in range(2, 5):
+        obs = observation()
+        obs["state"][[6, 13]] = 0.07 if i % 2 else 0.0
+        obs["foreact_image"][:] = i * 40
+        h.infer(obs)
+        assert len(agent.inputs) == initial_calls
+    assert h.chunks == 4 and not h.ledger
+    assert h.memory.db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
+    current = observation()
+    current["foreact_image"][:] = 255
+    h.infer(current)
+    assert len(agent.inputs) == initial_calls + 1 and h.chunks == 5
+    context = agent.inputs[-1][1]
+    assert context["attempt_chunks"] == 4
+    assert context["checkpoint"]["chunks_since_previous_assessment"] == 4
+    assert "scene" not in context and not context["events"]
+    np.testing.assert_array_equal(agent.images[-1]["previous main-agent assessment"], first["foreact_image"])
+    np.testing.assert_array_equal(agent.images[-1]["cam_high"], current["foreact_image"])
+    assert all(prompt == PLANNER for prompt, _ in agent.inputs)
 
-    def observe(self, image, frame_id):
-        return dict(frame_id=frame_id, visibility="clear", segments=[],
-                    letters={k: dict(candidate=self.candidate, score=float(self.candidate), strokes={}) for k in "EAI"},
-                    task_candidate=self.candidate, candidate_only=True)
+
+def test_main_adjusts_next_chunk_interval_and_omission_restores_configured_default(tmp_path):
+    choices = steps(["traj"])[:-1] + [dict(action="execute", next_check_in_chunks=2),
+                                         dict(action="execute", next_check_in_chunks=5), dict(action="execute")]
+    agent = Agent(choices)
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="replay")
+    h.infer(observation())
+    h.infer(observation())
+    assert len(agent.inputs) == 3
+    h.infer(observation())
+    assert len(agent.inputs) == 4 and h.next_check == 7
+    for _ in range(4):
+        h.infer(observation())
+        assert len(agent.inputs) == 4
+    assert h.chunks == 7
+    h.infer(observation())
+    assert len(agent.inputs) == 5 and h.next_check == 11
+    assert agent.inputs[-1][1]["checkpoint"]["chunks_since_previous_assessment"] == 5
+
+
+@pytest.mark.parametrize("interval", [0, -1, 1.5, True, "2"])
+def test_invalid_agent_check_interval_uses_configured_default(tmp_path, interval):
+    choices = steps(["traj"])[:-1] + [dict(action="execute", next_check_in_chunks=interval)]
+    h = Harness(Agent(choices), Providers(), Memory(tmp_path), mode="replay")
+    h.infer(observation())
+    assert h.next_check == 4
+
+
+def test_requested_interval_cannot_extend_attempt_action_budget(tmp_path):
+    choices = steps(["traj"]) + [dict(action="execute", next_check_in_chunks=999)]
+    h = Harness(Agent(choices), Providers(), Memory(tmp_path), mode="replay", max_chunks=6)
+    for _ in range(5):
+        h.infer(observation())
+    assert h.chunks == 5 and h.next_check == 6
+
+
+def test_retry_is_main_decision_after_visual_checkpoint(tmp_path):
+    def retry(context):
+        return dict(action="retry", outcome="failed", observed_frame=context["current_frame"],
+                    evidence="Target stayed on the table after the attempted grasp")
+
+    agent = Agent(steps(["traj"]) + [retry, *steps(["subgoal"])])
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="replay")
+    for _ in range(4):
+        h.infer(observation())
+    first_attempt = h.attempt
+    assert h.memory.db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
+    h.infer(observation())
+    assert h.attempt != first_attempt and h.selected == ["subgoal"]
+    outcome = h.memory.db.execute("SELECT status,evidence FROM outcomes").fetchone()
+    assert outcome["status"] == "failed" and "Target stayed" in outcome["evidence"]
+    assert h.total_chunks == 5 and h.chunks == 1
+
+
+def test_monitor_does_not_infer_progress_or_completion_from_images_or_grippers():
+    monitor = EventMonitor()
+    for index in range(10):
+        obs = observation()
+        obs["state"][[6, 13]] = 0.07 if index % 2 else 0.0
+        obs["execution_evidence"] = {"epoch": 1, "published_steps": index * 100}
+        assert monitor.update(obs, frame_id=str(index), observation=index, attempt="a", hint_revision=1,
+                              goal_letter="E", hints={"subtask": "construct letter 'E'"}) == []
+
+
+def test_stale_sensor_stops_between_checkpoints_without_main_or_policy_call(tmp_path):
+    h = Harness(Agent(steps(["traj"])), Providers(), Memory(tmp_path), mode="live")
+    obs = observation()
+    obs["execution_evidence"] = {"telemetry": {"sensors": {
+        k: {"receive_age_s": 0.01, "source_age_s": 0.01} for k in SENSOR_KEYS}}}
+    h.infer(obs)
+    calls = len(h.agent.inputs)
+    obs["execution_evidence"]["telemetry"]["sensors"]["cam_high"]["source_age_s"] = 3.0
+    with pytest.raises(SessionEnded, match="SENSOR_STALE"):
+        h.infer(obs)
+    assert len(h.agent.inputs) == calls and len(h.tools.payloads) == 1
 
 
 def complete(context, confirm=False):
@@ -35,20 +126,9 @@ def finish(context, confirm=False):
                 evidence="Three separate upright letters visible", letters={k: k + " visible" for k in "EAI"}, confirm=confirm)
 
 
-def test_candidate_event_is_decided_by_main_not_automatically_committed(tmp_path):
-    agent = Agent(steps(["traj"]) + [dict(action="execute")])
-    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", observer=ClearScene(True))
-    h.infer(observation())
-    h.infer(observation())
-    assert not h.ledger and h.attempt
-    assert h.memory.db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
-    assert any(e["type"] == "LETTER_COMPLETE_CANDIDATE" for e in agent.inputs[-1][1]["events"])
-    assert all(prompt == PLANNER for prompt, _ in agent.inputs)
-
-
 def test_main_letter_completion_needs_new_frame_and_no_intervening_action(tmp_path):
     agent = Agent(steps(["traj"]) + [complete, lambda c: complete(c, True), dict(action="finish", reason="test done")])
-    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", observer=ClearScene(), verify_every=1)
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", verify_every=1)
     obs = observation()
     obs["execution_evidence"] = {"telemetry": {"sensors": {"cam_high": {"source_stamp_s": 1, "receive_monotonic_s": 1}}}}
     h.infer(obs)
@@ -65,7 +145,7 @@ def test_main_letter_completion_needs_new_frame_and_no_intervening_action(tmp_pa
 
 
 def test_final_completion_is_main_owned_and_confirmed_on_new_observation(tmp_path):
-    h = Harness(Agent([finish, lambda c: finish(c, True)]), Providers(), Memory(tmp_path), mode="replay", observer=ClearScene())
+    h = Harness(Agent([finish, lambda c: finish(c, True)]), Providers(), Memory(tmp_path), mode="replay")
     assert h.infer(observation())["resample"]
     assert h.memory.db.execute("SELECT COUNT(*) FROM events WHERE kind='task_outcome'").fetchone()[0] == 0
     with pytest.raises(SessionEnded):
@@ -79,7 +159,7 @@ def test_goal_conflict_does_not_reach_action_model(tmp_path):
     choices = [dict(action="start", letter="A", goal="A", modes=["subtask"]), dict(action="generate", modes=["subtask"]),
                dict(action="execute"), dict(action="retry"), dict(action="start", letter="A", goal="A", modes=["traj"]),
                dict(action="generate", modes=["traj"]), dict(action="execute")]
-    h = Harness(Agent(choices), Providers(), Memory(tmp_path), mode="replay", observer=ClearScene())
+    h = Harness(Agent(choices), Providers(), Memory(tmp_path), mode="replay")
     h.infer(observation())
     assert len(h.tools.payloads) == 1 and "subtask" not in h.tools.payloads[0]
     assert h.memory.db.execute("SELECT status FROM outcomes").fetchone()[0] == "abandoned"
@@ -87,7 +167,7 @@ def test_goal_conflict_does_not_reach_action_model(tmp_path):
 
 def test_action_budget_interrupts_without_claiming_semantic_failure(tmp_path):
     h = Harness(Agent(steps(["traj"]) + [dict(action="finish", reason="budget spent")]), Providers(), Memory(tmp_path),
-                mode="replay", observer=ClearScene(), verify_every=1, max_chunks=1)
+                mode="replay", verify_every=1, max_chunks=1)
     h.infer(observation())
     with pytest.raises(SessionEnded):
         h.infer(observation())
@@ -114,21 +194,6 @@ def test_execution_publication_is_not_motion_acknowledgement():
     assert recorder.snapshot()["published_steps"] == 0
 
 
-def test_no_progress_needs_recorded_publications_and_gripper_is_only_checkpoint():
-    monitor = EventMonitor()
-    obs = observation()
-    events = []
-    for i in range(8):
-        scene = ClearScene().observe(None, str(i))
-        scene["segments"] = [dict(id="s", center=[100, 150], length=80, angle=90, a=[100, 110], b=[100, 190])]
-        events += monitor.update(obs, scene, observation=i + 1, attempt="a", hint_revision=1)
-    assert not any(e["type"] == "NO_PROGRESS_CANDIDATE" for e in events)
-    obs["state"][[6, 13]] = 0.07
-    events = monitor.update(obs, scene, observation=10, attempt="a", hint_revision=1)
-    assert all(not e["evidence"].get("placement_confirmed", False) for e in events)
-    assert any(e["type"] == "RELEASE_CHECKPOINT" for e in events)
-
-
 def test_gripper_adapter_matches_active_baseline_without_importing_its_server():
     source = Path("/home/agilex/agentic-openpi/logs/eai_auto_deploy_20261119/serve_eai_automatic_fast.py")
     if not source.exists():
@@ -148,24 +213,6 @@ def test_gripper_adapter_matches_active_baseline_without_importing_its_server():
         np.testing.assert_array_equal(actual[:, :13], actions[:, :13])
 
 
-def letter_image(displace_bottom=False):
-    image = np.full((480, 640, 3), 230, np.uint8)
-    strokes = [((170, 120), (155, 210)), ((180, 120), (225, 120)), ((170, 165), (215, 165)),
-               ((240, 210), (285, 210)) if displace_bottom else ((165, 210), (210, 210)),
-               ((290, 120), (260, 210)), ((305, 120), (335, 210)), ((275, 180), (315, 180)), ((395, 120), (395, 210))]
-    for a, b in strokes:
-        cv2.line(image, a, b, (20, 20, 20), 9)
-    return image
-
-
-def test_geometry_distinguishes_misplaced_e_stroke_with_same_inventory():
-    good = SceneObserver().observe(letter_image(), "good")
-    bad = SceneObserver().observe(letter_image(True), "bad")
-    assert good["letters"]["E"]["candidate"]
-    assert not bad["letters"]["E"]["candidate"]
-    assert good["candidate_only"] and bad["candidate_only"]
-
-
 def test_slow_main_reasoning_refreshes_before_action_inference(tmp_path, monkeypatch):
     from . import harness as module
     clock = [0.0]
@@ -176,7 +223,7 @@ def test_slow_main_reasoning_refreshes_before_action_inference(tmp_path, monkeyp
         return {"action": "execute"}
 
     h = Harness(Agent(steps(["traj"])[:-1] + [slow_execute]), Providers(), Memory(tmp_path),
-                mode="shadow", observer=ClearScene())
+                mode="shadow")
     assert h.infer(observation())["resample"] and not h.tools.payloads
     fresh = observation()
     assert h.infer(fresh)["actions"].shape == (50, 14)
@@ -191,7 +238,7 @@ def test_actual_publication_window_flat_feedback_stops_without_main_call(tmp_pat
         recorder.record(np.full(14, 0.1), {"qpos": np.zeros(14)}, {"qpos": np.zeros(14)}, published=True)
     obs["execution_evidence"] = recorder.snapshot()
     obs["execution_evidence"]["telemetry"] = {"sensors": {k: {"receive_age_s": 0.01, "source_age_s": 0.01} for k in SENSOR_KEYS}}
-    h = Harness(Agent([]), Providers(), Memory(tmp_path), mode="live", observer=ClearScene())
+    h = Harness(Agent([]), Providers(), Memory(tmp_path), mode="live")
     with pytest.raises(SessionEnded, match="TRACKING_FEEDBACK_FAULT"):
         h.infer(obs)
     assert not h.agent.inputs and not h.tools.payloads
@@ -206,36 +253,10 @@ def test_invalid_start_does_not_erase_main_agent_task_memory(tmp_path):
 
 
 def test_live_missing_sensor_evidence_cannot_dispatch_actions(tmp_path):
-    h = Harness(Agent([]), Providers(), Memory(tmp_path), mode="live", observer=ClearScene())
+    h = Harness(Agent([]), Providers(), Memory(tmp_path), mode="live")
     with pytest.raises(SessionEnded, match="freshness metadata"):
         h.infer(observation())
     assert not h.tools.payloads and not h.agent.inputs
-
-
-def test_recording_alignment_does_not_confuse_slow_judge_with_next_trial(tmp_path):
-    from .offline_events import match_recording
-    old = tmp_path / "eval_20261128_150254_log.jsonl"
-    new = tmp_path / "eval_20261128_150647_log.jsonl"
-    old.write_text(json.dumps({"step": 1828}) + "\n")
-    new.write_text(json.dumps({"step": 2000}) + "\n")
-    path, evidence = match_recording({"trial_index": 13, "timestamp": "2026-11-28 15:06:53", "step": 1828}, tmp_path)
-    assert path == old and evidence["step_error"] == 0
-
-
-def test_protected_stroke_change_is_a_candidate_and_occlusion_is_unknown():
-    import copy
-    monitor = EventMonitor()
-    scene = ClearScene().observe(None, "before")
-    scene["segments"] = [dict(id="line", center=[100, 150], length=80, angle=90)]
-    scene["letters"]["E"]["strokes"] = {"spine": "line"}
-    monitor.protect("E", copy.deepcopy(scene))
-    scene["visibility"] = "uncertain"
-    events = monitor.update(observation(), scene, observation=1, attempt="a", hint_revision=1, goal_letter="A")
-    assert not any(e["type"] == "COMPLETED_STROKE_CHANGED" for e in events)
-    scene["visibility"], scene["frame_id"] = "clear", "after"
-    scene["segments"][0]["center"] = [140, 150]
-    events = monitor.update(observation(), scene, observation=2, attempt="a", hint_revision=1, goal_letter="A")
-    assert any(e["type"] == "COMPLETED_STROKE_CHANGED" and e["candidate_only"] for e in events)
 
 
 def test_scene_changed_during_slow_reasoning_returns_to_main(tmp_path, monkeypatch):
@@ -248,10 +269,11 @@ def test_scene_changed_during_slow_reasoning_returns_to_main(tmp_path, monkeypat
         return {"action": "execute"}
 
     agent = Agent(steps(["traj"])[:-1] + [slow, {"action": "finish", "reason": "Need scene review"}])
-    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow", observer=ClearScene())
+    h = Harness(agent, Providers(), Memory(tmp_path), mode="shadow")
     assert h.infer(observation())["resample"]
     changed = observation()
-    changed["foreact_image"][:] = 255
+    # Outside the old EAI tabletop ROI: stale-plan guarding uses the full image.
+    changed["foreact_image"][:4] = 255
     with pytest.raises(SessionEnded):
         h.infer(changed)
     assert not h.tools.payloads
@@ -262,12 +284,12 @@ def test_live_final_confirmation_requires_release_and_settled_feedback(tmp_path,
     from . import harness as module
     clock = [0.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
-    h = Harness(Agent([]), Providers(), Memory(tmp_path), mode="live", observer=ClearScene())
+    h = Harness(Agent([]), Providers(), Memory(tmp_path), mode="live")
     obs = observation()
     obs["execution_evidence"] = {"telemetry": {"sensors": {k: {"receive_age_s": 0.01, "source_age_s": 0.01} for k in SENSOR_KEYS}}}
 
     def request(frame):
-        h.scene = ClearScene().observe(None, frame)
+        h.current_frame = frame
         return dict(observed_frame=frame, evidence="EAI visible", letters={k: k for k in "EAI"}, confirm=True)
 
     with pytest.raises(ValueError, match="open grippers"):

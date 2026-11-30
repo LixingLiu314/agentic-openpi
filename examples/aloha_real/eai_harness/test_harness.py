@@ -51,9 +51,11 @@ class Agent:
         self.verdict = verdict
         self.checks = 0
         self.inputs = []
+        self.images = []
 
     def ask(self, prompt, evidence, images):
         self.inputs.append((prompt, evidence))
+        self.images.append(images)
         if prompt == CHECK:
             self.checks += 1
             return dict(status="compatible", evidence="Both point to the same stick.")
@@ -142,6 +144,9 @@ def test_gui_transport_and_session_reset(tmp_path):
             async with connect(f"ws://127.0.0.1:{port}") as sock:
                 metadata = msgpack_numpy.unpackb(await sock.recv())
                 assert metadata["inference_pipeline"] == "eai_harness_v2"
+                assert metadata["assessment_policy"] == "main_visual_chunk_checkpoints"
+                assert metadata["budgets"]["verify_every"] == 4
+                assert "scene_config" not in metadata
 
                 async def exchange():
                     payload = handler.build_obs(raw, runtime)
