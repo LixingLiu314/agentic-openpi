@@ -112,7 +112,9 @@ class RunnerReplayTests(unittest.TestCase):
         self.env._dry_run = False
         self.env.reset = mock.Mock()
         self.env.get_observation = mock.Mock(return_value={"qpos": np.zeros(14),
-                                                           "images": {}})
+                                                           "images": {}, "telemetry": {"sensors": {
+                                                               key: {"receive_age_s": 0.01, "source_age_s": 0.01}
+                                                               for key in ("cam_high", "cam_left_wrist", "cam_right_wrist", "puppet_left_js", "puppet_right_js")}}})
         self.runner._env = self.env
         self.runner._broker = mock.Mock()
         self.runner._broker.infer.return_value = {"actions": np.zeros(14)}
@@ -162,6 +164,15 @@ class RunnerReplayTests(unittest.TestCase):
         self.assertEqual(self.env._pub_left.publish.call_count, 2000)
         self.assertEqual(self.env._pub_right.publish.call_count, 2000)
         self.assertFalse(list(Path(self.folder.name).glob("*_fault.json")))
+
+    def test_stale_camera_stops_before_any_arm_publication(self):
+        self.env._transport_guard = CANTransportGuard(reader=samples)
+        observation = self.env.get_observation.return_value
+        observation["telemetry"]["sensors"]["cam_high"]["source_age_s"] = 2.0
+        with self.assertRaisesRegex(RuntimeError, "freshness"):
+            self.env._publish_cmd(np.zeros(7), np.zeros(7))
+        self.env._pub_left.publish.assert_not_called()
+        self.env._pub_right.publish.assert_not_called()
 
     def test_hint_selection_cancellation_replans_without_fault(self):
         first = [True]

@@ -3,6 +3,8 @@
 import re
 import numpy as np
 
+from .action_postprocess import postprocess
+
 MODES = ("subtask", "traj", "subgoal")
 LABELS = {"construct letter 'E'", "construct letter 'A'", "construct letter 'I'"}
 PAIR = re.compile(r"<loc(\d{4})><loc(\d{4})>")
@@ -89,8 +91,11 @@ class NativeTools:
         return result["text"]
 
     def predict(self, obs, hints):
-        result = self.native.action.infer(condition_payload(obs, hints))
+        result = dict(self.native.action.infer(condition_payload(obs, hints)))
         actions = np.asarray(result["actions"])
         if actions.shape != (50, 14) or not np.isfinite(actions).all():
             raise ValueError("Invalid native EAI action chunk")
+        identity = getattr(self.native.action, "eai_identity", {})
+        result["raw_actions"] = actions.copy()
+        result["actions"], result["action_postprocess"] = postprocess(actions, obs["prompt"], identity.get("config", ""))
         return result

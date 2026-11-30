@@ -192,3 +192,6 @@ package.json
 package-lock.json
 # EAI harness rollout memory and camera evidence
 /logs/eai_harness_memory/
+
+# Recorded EAI event audit outputs (preserved locally, not source files)
+/logs/offline_main_events_*/

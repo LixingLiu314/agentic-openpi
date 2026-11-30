@@ -1,6 +1,5 @@
 """Durable per-attempt evidence and a versioned library of bounded tool recipes."""
 
-from contextlib import closing
 import hashlib
 import io
 import json
@@ -88,20 +87,6 @@ class Memory:
             ranked.append(((bool(goal and item["goal"] != goal), distance), item))
         ranked.sort(key=lambda pair: pair[0])
         return [item for _, item in ranked[:6]]
-
-    def verifier_memory(self, task, goal, mode, run, signature):
-        uri = (self.root / "experience.sqlite").resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as reader:
-            reader.row_factory = sqlite3.Row
-            cases = self.recall(task, goal, mode, run, signature, reader=reader)
-            for case in cases:
-                # Older runs have verdicts without timing; keep their outcome and evidence.
-                rows = reader.execute(
-                    "SELECT data FROM events WHERE attempt=? AND kind='verify' ORDER BY id DESC LIMIT 3",
-                    (case["attempt"],),
-                )
-                case["checks"] = [json.loads(row[0]) for row in reversed(list(rows))]
-            return cases
 
     def skills(self, task, goal):
         return [

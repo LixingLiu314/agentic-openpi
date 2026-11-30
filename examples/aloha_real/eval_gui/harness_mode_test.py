@@ -74,6 +74,18 @@ class DeploymentTest(unittest.TestCase):
         self.runner._env.get_observation.assert_not_called()
         self.runner._env.step.assert_not_called()
 
+    def test_resample_waits_for_new_camera_receipt(self):
+        self.raw["telemetry"] = {"sensors": {"cam_high": {"receive_monotonic_s": 1}}}
+        old = dict(self.raw, qpos=np.full(14, 0.1))
+        fresh = dict(old, telemetry={"sensors": {"cam_high": {"receive_monotonic_s": 2}}})
+        self.runner._env.get_observation.side_effect = [old, fresh]
+        self.socket.infer.side_effect = self.reply
+        self.broker.infer(self.raw)
+        self.assertEqual(self.runner._env.get_observation.call_count, 2)
+        sent = self.socket.infer.call_args.args[0]
+        self.assertEqual(sent["execution_evidence"]["telemetry"]["sensors"]["cam_high"]["receive_monotonic_s"], 2)
+        self.runner._env.step.assert_not_called()
+
     def test_pause_before_reply_discards_it_even_after_resume(self):
         def late_response(payload):
             self.runner.pause()

@@ -13,7 +13,11 @@ The deployed GUI base is `aloha-real-robot-eval@3f4642d`. This worktree is `/hom
 | Visual, `subgoal` | ForeAct receives the current full-resolution top RGB and global task. Its short-horizon RGB becomes `subgoal_images["cam_high"]`. |
 | Unified policy | Current three CHW camera views, native 14D state, original global prompt, and only selected fields. Uses the existing fourth image slot and mask. Returns 50 absolute 14D actions. The GUI keeps its configured execution horizon. |
 
-`generate` and `refresh` use the loaded model instances. `check` presents source/current observations, text, trajectory overlay and goal image when present. A content check is requested by the planner or a skill, including when several modalities are present. With a subgoal, it records next-step usefulness, unexplained changes in black-stick inventory and preservation of established strokes. Occlusion can yield an uncertain result. Format checks run at the packing boundary. A separate verifier call reads before/after images and joint evidence. The planner receives its verdict and can change its next tool call.
+`generate` and `refresh` use the loaded model instances. `check` presents source/current observations, text and the trajectory overlay to the **main agent**, without another checker-model call. Programmatic observers return line hypotheses, per-stroke geometric candidates and manipulation checkpoints. The main agent alone chooses execution, refresh, retry, letter completion and final task completion. Geometry/occlusion cannot independently close an attempt. The original global task and native hint formats remain unchanged; a semantic E/A/I label conflicting with the active goal cannot reach the action model.
+
+The protocol is now `eai_harness_v2`; both server and GUI must use this revision. The main context includes task memory, event history, current imagery, hint revision and execution evidence. Completion needs explicit visual evidence, a second fresh camera observation with no intervening action, and for live final completion fresh sensors, open grippers and a settled joint observation. Slow main-agent reasoning triggers resampling before action inference. A changed scene returns to the main agent.
+
+The action adapter `eai_right_open_20261127_v1` matches the active baseline's EAI-only right-gripper opening correction. Raw and postprocessed action chunks are both logged; the adapter never changes the other 13 dimensions. Existing 8003 source and services are not changed by this branch.
 
 ## Model and GUI entry points
 
@@ -49,7 +53,11 @@ For a matched fixed-subset control pass e.g. `--fixed-modes traj` or `--fixed-mo
 
 SQLite stores the selected subset, source images, tool calls, latency, generated hints, predictions and verdicts. PNGs are content-addressed. Recall ranks prior attempts within the same task and execution mode by letter, camera similarity and joint state. Live, shadow and recorded evidence have separate namespaces. A successful attempt records the tried combination only.
 
-The first progress check starts after four chunks (configurable with `--verify-every`), with a default 16-chunk attempt budget. While a progress check runs in a background worker the action policy continues with the locked hints. The worker sees a camera snapshot, joint evidence, previous checks and similar past attempts including their check schedules. Astra proposes `next_check_in_chunks` counted from the observed chunk; the harness caps it at the remaining budget and uses the initial interval if the value is invalid. A result that arrives past its proposed deadline can trigger a check at the current chunk boundary. The next boundary consumes available results. On a delayed terminal verdict or at the hard budget, motion waits for a verdict grounded in the observation already at that boundary. A finished task still requires its final verifier verdict. Reset, retry and a change in conditioning retire outstanding checks. The per-arm flat-feedback heuristic is an initial engineering setting. A live transport suspicion interrupts the attempt. It does not create a failed modality label. The original robot transport diagnostics still apply.
+The first **main-agent checkpoint** starts after four chunks (`--verify-every` retains its CLI name). Candidate events can wake it sooner. `execute` can set `next_check_in_chunks`; the interval is capped at the remaining budget. There is no background verifier-model worker and no independent semantic verdict. Default caps are 64 predicted chunks per attempt and 192 per session, including retries; these are engineering budgets, not calibrated success/failure criteria. At a cap, dispatch stops or the attempt times out without inventing a semantic failure. Main-agent `retry outcome=failed` needs current-frame evidence. Hardware faults stay interruptions.
+
+The GUI passes source/receive sensor ages, velocity validity, the CAN snapshot and a bounded trace of targets actually published to ROS with measured feedback. Publication is not a motor acknowledgement. Freshness/CAN checks remain local; a half-second window of genuinely published targets with flat feedback also stops dispatch for transport/feedback diagnosis. Merely unchanged query states do not constitute this fault. Release/grasp events only request inspection; they never assert contact or placement success.
+
+`SceneConfig` defaults to the recorded scene4-1 tabletop ROI. Pass `--scene-config JSON` to review/calibrate it for another layout. Segment identities are image-line hypotheses, not guaranteed physical-stick identities. Missing geometry means **not confirmed**, not failed. Near-vertical or deformed A crossbars can be recognized by the main agent even when this conservative geometry does not confirm them. The observer cannot authorize task completion.
 
 Offline review can propose a bounded sequence of `check` and `refresh` calls and stores evidence with the proposal. Trial a candidate by passing `--trial-skill ID` to the model launcher. A reviewer can publish the version after checking an independently recorded successful live attempt that exercised that exact candidate. Held-out trials are still needed to measure a routing benefit.
 
@@ -63,11 +71,31 @@ python -m examples.aloha_real.eai_harness.review MEMORY_DIR validate SKILL_ID VA
 The server suite runs with the model Python. The runner and CAN regressions run with the ROS/Qt environment from the GUI launcher. They use fake hardware.
 
 ```bash
-/home/agilex/agentic-openpi/.venv/bin/python -m pytest -q examples/aloha_real/eai_harness/test_harness.py
+/home/agilex/agentic-openpi/.venv/bin/python -m pytest -q examples/aloha_real/eai_harness/test_harness.py examples/aloha_real/eai_harness/test_events.py
 python -m unittest examples.aloha_real.eval_gui.harness_mode_test examples.aloha_real.eval_gui.automatic_thinking_test examples.aloha_real.eval_gui.can_transport_test
 ```
 
 ## Training checkout replay checks
+
+For the already recorded real-robot videos (CPU only, no ROS, policy inference or model API calls), use a fresh output directory:
+
+```bash
+PYTHONPATH="$PWD:/home/agilex/agentic-openpi/packages/openpi-client/src" \
+ /home/agilex/agentic-openpi/.venv/bin/python -m examples.aloha_real.eai_harness.offline_events \
+ /home/agilex/agentic-openpi/logs/eai_doubao_eval_stats.json logs/offline_main_events_audit
+```
+
+The audit decodes each matched top-camera video, records source frame/time for events, compares conservative final geometric candidates against the historical Doubao end labels, and saves source hashes/configuration. Those labels are weak references. Older VLA-input logs lack per-publication receipt telemetry, so the audit cannot validate tracking/contact faults and never fabricates that evidence. Main-agent ownership/confirmation is tested with scripted decisions separately. A prerecorded stream cannot demonstrate improved task success under changed actions.
+
+### 2026-11-30 retrospective validation
+
+The finalized run is `logs/offline_main_events_20261130/full_03/report.json`: 20 distinct recorded trials, 101,590 decoded frames, and 6,783 samples at 2 Hz. Source matching uses execution counts before timestamps (maximum difference one published-step counter), because a slow Finish judge can return after the next trial starts. `full_01` is superseded for its timestamp-only alignment; earlier runs remain as development evidence.
+
+All 20 Finish frames were observable. Geometry proposed a full EAI in 5 of the 16 historically positive Finish frames and none of the 4 negative frames (9/20 agreement with the weak reference; 11 positive frames unconfirmed). This conservative geometry is **not a standalone completion detector**. Slanted/deformed crossbars and connected strokes still require the main agent to inspect real images. Candidates cannot commit success or failure.
+
+The sampled videos produced 147 letter candidates, 207 release checkpoints, 168 grasp checkpoints, 74 placement-review candidates, 440 uncertain-visibility notices and 22 task candidates. These are candidate/checkpoint counts, not contact truth or counted successful operations. The replay has no main-confirmed stroke ledger, so protected-stroke changes are checked with annotated-state unit tests rather than claimed as video-validated events.
+
+40 model-side tests and 26 ROS/GUI fake-I/O tests pass, including main-only decisions, fresh-frame/settling confirmation, stale-plan resampling, semantic-goal conflicts, CAN stop behavior, sensor ages, tracking evidence and exact parity with the baseline gripper adapter. Validation logs are in `logs/offline_main_events_20261130/validation/`. The audit made zero policy inferences, model API calls and robot commands. It is a retrospective development check, not held-out performance or a real-VLM routing evaluation.
 
 Set `PYTHONPATH=$PWD/src:$PWD/packages/openpi-client/src:$PWD` in the original policy environment. Use its managed GPU launcher for the two checkpoint commands. The seven-subset check reads reference conditions solely to test the trained input contract. The rollout path uses logged automatic hints and their corresponding recorded video frames. Video frames are compressed GUI recordings. Subsequent observations follow the recorded trial irrespective of the newly selected action.
 

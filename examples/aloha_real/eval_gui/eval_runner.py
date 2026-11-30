@@ -671,13 +671,30 @@ class _BrokerAdapter:
                 if not result.get("resample"):
                     handler.apply_result(result, payload, self._runtime)
                     return {"actions": result["actions"]}, payload, raw_obs
-            with self._runner._env_lock:
-                raw_obs = self._runner._env.get_observation()
+            previous_frame = raw_obs.get("telemetry", {}).get("sensors", {}).get("cam_high", {}).get("receive_monotonic_s")
+            earliest = time.monotonic() + min(0.5, max(0.0, float(result.get("wait_seconds", 0))))
+            deadline = earliest + 1.0
+            while True:
+                if (self._runner._stop_evt.is_set() or not self._runner._running.is_set()
+                        or self._runner._reset_evt.is_set() or self._runner._replan_evt.is_set()):
+                    raise InterruptedError("Operator interrupted camera resampling")
+                with self._runner._env_lock:
+                    raw_obs = self._runner._env.get_observation()
+                current_frame = raw_obs.get("telemetry", {}).get("sensors", {}).get("cam_high", {}).get("receive_monotonic_s")
+                if (previous_frame is None or current_frame != previous_frame) and time.monotonic() >= earliest:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("No fresh camera frame for main-agent confirmation")
+                time.sleep(0.01)
+            recorder = getattr(self._runner, "_execution", None)
+            raw_obs = {**raw_obs, "execution_evidence": recorder.snapshot() if recorder else {}}
             with self._handler_lock:
                 payload = handler.build_obs(raw_obs, self._runtime)
         raise RuntimeError("No stable observation after repeated harness planning")
 
     def infer(self, raw_obs):
+        recorder = getattr(self._runner, "_execution", None)
+        raw_obs = {**raw_obs, "execution_evidence": recorder.snapshot() if recorder else {}}
         with self._handler_lock:
             handler = self._handler
             if handler.name == "eai_harness":
@@ -706,6 +723,9 @@ class _BrokerAdapter:
     def reset(self):
         if self._handler.name == "eai_harness":
             self._handler.reset()
+            recorder = getattr(self._runner, "_execution", None)
+            if recorder:
+                recorder.reset()
         self._ws_policy.reset()
 
 
@@ -755,6 +775,8 @@ class EvalRunner:
         self._latest_obs: Optional[dict] = None
         self._obs_lock = threading.Lock()
         self._step_count = 0
+        from examples.aloha_real.eai_harness.execution import ExecutionEvidence
+        self._execution = ExecutionEvidence()
 
         self._pending_dump = False
         self._dump_counter = 0
@@ -1311,7 +1333,11 @@ class EvalRunner:
                     action_arr = np.asarray(action["actions"], dtype=np.float32)
                     self._emit_gripper_status(action_arr)
                     with self._env_lock:
-                        self._env.step(action_arr)
+                        before_publication = self._env.get_observation() if handler.name == "eai_harness" else raw_obs
+                        step_result = self._env.step(action_arr)
+                    if handler.name == "eai_harness":
+                        after = getattr(step_result, "observation", None) or raw_obs
+                        self._execution.record(action_arr, before_publication, after, published=not self._cfg.dry_run)
                     self._step_count += 1
                     self._on_event("step", {"step": self._step_count})
                     self._log_step_model_input(self._step_count)

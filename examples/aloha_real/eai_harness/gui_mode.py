@@ -4,7 +4,7 @@ import uuid
 import numpy as np
 from examples.aloha_real.eval_gui.modes import ModeHandler
 
-PROTOCOL = "eai_harness_v1"
+PROTOCOL = "eai_harness_v2"
 
 
 class PlannerFinished(RuntimeError):
@@ -34,6 +34,7 @@ class HarnessMode(ModeHandler):
             session=self.session,
             sequence=self.sequence,
             foreact_image=np.asarray(raw_obs["images"]["cam_high"]).copy(),
+            execution_evidence={**raw_obs.get("execution_evidence", {}), "telemetry": raw_obs.get("telemetry", {})},
         )
         return payload
 
@@ -84,5 +85,8 @@ class HarnessMode(ModeHandler):
             runtime.last_subtask_label = condition["subtask"]
             runtime.last_traj_text = condition["traj_cot"]
             runtime.last_subgoal_image = condition["subgoal_images"].get("cam_high")
-        payload["generated_hints"] = {"selected": result["selected"], "attempt": result["attempt"]}
+        payload["generated_hints"] = {"selected": result["selected"], "attempt": result["attempt"],
+                                      "events": result.get("events", []), "task_state": result.get("task_state", {}),
+                                      "hint_revision": result.get("hint_revision"),
+                                      "action_postprocess": result.get("action_postprocess", {})}
         payload["subgoal_images"] = condition["subgoal_images"]

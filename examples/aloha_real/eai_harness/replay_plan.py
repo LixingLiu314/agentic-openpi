@@ -55,7 +55,9 @@ def main():
     )
     h = Harness(configured_agent(), LoggedGenerators(args.record, row), Memory(args.memory), mode="replay")
     try:
-        h.infer(obs)
+        result = h.infer(obs)
+        if result.get("resample"):
+            raise SystemExit("Main agent needs another recorded observation; no action selection was produced")
     except Selected as decision:
         record = dict(run=h.run, selected=decision.keys, goal=h.goal, source="logged automatic hints")
         h.log("replay_selection", record)

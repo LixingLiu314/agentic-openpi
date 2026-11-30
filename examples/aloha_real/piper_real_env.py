@@ -101,6 +101,7 @@ class PiperRealEnv:
         self._img_right: Optional[np.ndarray] = None
         self._js_left:   Optional[JointState]  = None
         self._js_right:  Optional[JointState]  = None
+        self._sensor_meta = {}
         self._topic_names = {
             "cam_high": img_front_topic,
             "cam_left_wrist": img_left_topic,
@@ -142,22 +143,36 @@ class PiperRealEnv:
     def _cb_img_high(self, msg: Image) -> None:
         with self._lock:
             self._img_high = self._bridge.imgmsg_to_cv2(msg, "rgb8")
+            self._record_sensor("cam_high", msg)
 
     def _cb_img_left(self, msg: Image) -> None:
         with self._lock:
             self._img_left = self._bridge.imgmsg_to_cv2(msg, "rgb8")
+            self._record_sensor("cam_left_wrist", msg)
 
     def _cb_img_right(self, msg: Image) -> None:
         with self._lock:
             self._img_right = self._bridge.imgmsg_to_cv2(msg, "rgb8")
+            self._record_sensor("cam_right_wrist", msg)
 
     def _cb_jsl(self, msg: JointState) -> None:
         with self._lock:
             self._js_left = msg
+            self._record_sensor("puppet_left_js", msg)
 
     def _cb_jsr(self, msg: JointState) -> None:
         with self._lock:
             self._js_right = msg
+            self._record_sensor("puppet_right_js", msg)
+
+    def _record_sensor(self, key, msg):
+        """Called under _lock; receipt and source timestamps have distinct meanings."""
+        stamp = msg.header.stamp.to_sec()
+        self._sensor_meta[key] = {
+            "source_stamp_s": float(stamp), "receive_monotonic_s": time.monotonic(),
+            "source_age_at_receive_s": float(rospy.Time.now().to_sec() - stamp) if stamp > 0 else None,
+            "sequence": int(msg.header.seq),
+        }
 
     # ------------------------------------------------------------------ #
     # Internal helpers
@@ -225,7 +240,14 @@ class PiperRealEnv:
             jsr_pos = list(self._js_right.position)
             jsl_vel = list(self._js_left.velocity)  if self._js_left.velocity  else []
             jsr_vel = list(self._js_right.velocity) if self._js_right.velocity else []
-        return high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel
+            now = time.monotonic()
+            sensors = {}
+            for key, value in self._sensor_meta.items():
+                age = now - value["receive_monotonic_s"]
+                source_age = value["source_age_at_receive_s"]
+                sensors[key] = {**value, "receive_age_s": age,
+                                "source_age_s": source_age + age if source_age is not None else None}
+        return high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel, sensors
 
     # Piper joint names expected by the arm driver
     _JOINT_NAMES: list = ["joint0", "joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
@@ -234,6 +256,10 @@ class PiperRealEnv:
         """Publish 7-dim (arm×6 + gripper×1) JointState to both arms."""
         if self._transport_guard is not None:
             self._transport_guard.check()
+            from examples.aloha_real.eai_harness.execution import sensor_health
+            health = sensor_health(self.get_observation()["telemetry"])
+            if health["status"] != "fresh":
+                raise RuntimeError("Sensor freshness guard stopped publication: " + str(health))
         for pub, cmd in ((self._pub_left, left_cmd), (self._pub_right, right_cmd)):
             msg = JointState()
             msg.header.stamp = rospy.Time.now()
@@ -262,7 +288,7 @@ class PiperRealEnv:
     # ------------------------------------------------------------------ #
 
     def get_observation(self) -> dict:
-        high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel = self._snapshot()
+        high, left, right, jsl_pos, jsr_pos, jsl_vel, jsr_vel, sensors = self._snapshot()
         obs = collections.OrderedDict()
         obs["qpos"]   = self._build_state14(jsl_pos, jsr_pos)
         obs["qvel"]   = self._build_vel14(jsl_vel, jsr_vel)
@@ -270,6 +296,12 @@ class PiperRealEnv:
             "cam_high":        high,
             "cam_left_wrist":  left,
             "cam_right_wrist": right,
+        }
+        obs["telemetry"] = {
+            "sensors": sensors,
+            "qvel_valid": [i < len(jsl_vel) and bool(np.isfinite(jsl_vel[i])) for i in range(7)]
+                          + [i < len(jsr_vel) and bool(np.isfinite(jsr_vel[i])) for i in range(7)],
+            "transport": self._transport_guard.snapshot if self._transport_guard is not None else None,
         }
         return obs
 

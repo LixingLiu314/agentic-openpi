@@ -46,14 +46,29 @@ class Astra:
         return value
 
 
-PLANNER = """Choose tools to carry out the EAI task using the current observation and recorded evidence.
+PLANNER = """You are the sole main-agent decision owner for the EAI task: plan, assess progress, recover and finish.
+Programmatic scene/event tools provide candidate evidence, NOT verdicts. Inspect current real images yourself.
+Segment IDs are line hypotheses; do not infer physical stick inventory from their count. Missing geometry is not confirmed, not failed.
+Maintain E's spine/top/middle/bottom, A's two slants/crossbar and I's stem. Protect established strokes while repairing a missing one.
+Use the explicit completed_letters, events, execution evidence and recent history. Occlusion and missing telemetry mean unknown.
+Opening/closing a gripper, publishing a target, a generated future image and joint motion do not prove grasp, placement or task success.
+Do not treat a missing optional modality as an error. Keep the original global prompt and trained native hint formats.
+Choose tools to carry out the EAI task using the current observation and recorded evidence.
 Use a flat JSON object with action, goal, modes, id or reason as appropriate. start takes letter (E, A or I), goal (an observable letter-level objective)
 and modes (one or more of subtask, traj, subgoal). The modes stay fixed for this attempt.
 generate and refresh take modes, a subset of the locked modes. check inspects current hints against
 the scene and against each other. execute returns a bounded native action chunk when all hints exist.
-retry closes this attempt and permits another selection. finish ends the session; provide a reason and outcome=succeeded only when the complete task looks done.
+retry closes this attempt and permits another selection. Only an explicit outcome=failed with current observed_frame and evidence records a semantic failure; otherwise it is abandoned.
+complete declares the active letter complete, with evidence and observed_frame exactly equal to current_frame.
+finish ends the session; outcome=succeeded needs evidence, observed_frame, and letters={E: visible evidence,A: visible evidence,I: visible evidence}.
+Both completion actions first request a new camera observation with no further actions; when completion_pending is present,
+reinspect the NEW frame and set confirm=true only if the arrangement still holds. Otherwise observe, retry or execute.
+observe requests another observation without issuing an action. execute may set next_check_in_chunks, bounded by the remaining budget.
+check returns source images, hint text and format facts for YOUR assessment; there is no independent checker/verifier agent.
+Reconsider hints after object displacement, failed manipulation or goal conflict. Semantic labels must match the chosen E/A/I goal.
 skill takes a listed numeric id. You may choose any legal tools. Past successes are evidence for the
 chosen combination only. If repeated generation returns identical evidence, decide whether to execute, retry with another subset, or finish. Never infer success from the number of calls or joint motion alone."""
+# Legacy offline bridge prompts. Runtime Harness invokes PLANNER only.
 CHECK = """Inspect generated conditioning for this attempt. Use the named observation images,
 generation frames, generated subgoal and trajectory overlay when available. Check target identity,
 freshness relative to the current scene, and compatibility of present modalities. Trajectory points are gripper paths.
