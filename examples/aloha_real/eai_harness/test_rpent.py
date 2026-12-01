@@ -155,19 +155,43 @@ def system(tmp_path, monkeypatch):
 def invoke(toolkit, name, **params):
     result = toolkit.execute_tool(name, params)
     assert not result.is_error, result.data
-    assert len(result.images) == len(result.data["attached_images_in_order"])
+    assert len(result.images) == len(result.data.get("attached_images_in_order", []))
     return result
 
 
 def start(toolkit, modes, letter="E"):
+    history = invoke(toolkit, "observe").data["reasoning_experience"]
     return invoke(
-        toolkit, "start_attempt", letter=letter, modes=modes, goal=f"construct letter {letter}"
+        toolkit,
+        "start_attempt",
+        letter=letter,
+        modes=modes,
+        goal=f"construct letter {letter}",
+        experience_version=history["version"],
+        selection_reason="Scripted scene/history choice",
     )
 
 
 def generate(toolkit, modes):
     tools = {"subtask": "reason_semantic", "traj": "reason_spatial", "subgoal": "reason_visual"}
     return [invoke(toolkit, tools[mode]).data["condition_id"] for mode in modes]
+
+
+def delivered_history(messages):
+    """Read only JSON actually delivered through native RPent's multimodal messages."""
+    latest = None
+    for message in messages:
+        for part in message.parts:
+            content = getattr(part, "content", None)
+            for item in content if isinstance(content, list) else [content]:
+                if isinstance(item, str):
+                    try:
+                        item = json.loads(item)
+                    except ValueError:
+                        continue
+                if isinstance(item, dict) and "reasoning_experience" in item:
+                    latest = item["reasoning_experience"]
+    return latest
 
 
 def test_native_robot_discovery_and_exact_tool_allowlist(system):
@@ -184,6 +208,7 @@ def test_native_robot_discovery_and_exact_tool_allowlist(system):
         "list_dir",
         "finish",
         "observe",
+        "reasoning_history",
         "start_attempt",
         "reason_semantic",
         "reason_spatial",
@@ -273,6 +298,10 @@ def test_letter_and_task_completion_use_new_frames_and_preserve_unknown_ground_t
     assert result.data["_finish"] and result.data["agent_claimed_success"]
     assert toolkit.state.latest_record().terminated is False
 
+    history = toolkit.experience.report(toolkit._experience_scope)["letters"]["E"]
+    assert sum(row["eligible_attempts"] for row in history["combinations"]) == 0
+    assert history["recent_evidence"][0]["exclusion"] == "no_completed_execution"
+
 
 def test_cancellation_stops_a_partially_executed_tool_before_another_chunk(system):
     bridge, pump, toolkit = system
@@ -307,10 +336,20 @@ def test_native_api_planner_drives_real_tool_dispatch_without_a_legacy_agent(sys
     async def stream(messages, info):
         stage[0] += 1
         choices = {
-            1: ("start_attempt", dict(letter="E", modes=["traj"], goal="construct letter E")),
-            2: ("reason_spatial", {}),
-            3: ("execute_unified_vla", dict(condition_ids=list(bridge.active_ids.values()))),
-            4: (
+            1: ("observe", {}),
+            2: (
+                "start_attempt",
+                dict(
+                    letter="E",
+                    modes=["traj"],
+                    goal="construct letter E",
+                    experience_version=toolkit._delivered_version,
+                    selection_reason="Scripted history-aware choice",
+                ),
+            ),
+            3: ("reason_spatial", {}),
+            4: ("execute_unified_vla", dict(condition_ids=list(bridge.active_ids.values()))),
+            5: (
                 "finish",
                 dict(status="stuck", summary="Scripted native planner validation finished"),
             ),
@@ -331,12 +370,191 @@ def test_native_api_planner_drives_real_tool_dispatch_without_a_legacy_agent(sys
     )
     assert result.error is None, result.error
     assert result.finish_result["status"] == "stuck" and pump.actions == 4
-    assert stage[0] == 4 and result.messages
+    assert stage[0] == 5 and result.messages
 
 
 def test_bridge_client_rejects_non_loopback_endpoints():
     with pytest.raises(ValueError, match="loopback"):
         EaiClient("http://10.1.122.249:8005")
+
+
+def test_selection_requires_delivered_current_history_and_a_reason(system):
+    bridge, pump, toolkit = system
+    fields = dict(letter="E", modes=["traj"], goal="construct letter E")
+    version = toolkit.experience.report(toolkit._experience_scope)["version"]
+    result = toolkit.execute_tool(
+        "start_attempt", dict(fields, experience_version=version, selection_reason="Scene evidence")
+    )
+    assert result.is_error and not bridge.state.attempt
+    result = toolkit.execute_tool("start_attempt", dict(fields, experience_version=version))
+    assert result.is_error and not bridge.state.attempt
+    start(toolkit, ["traj"])
+    ids = generate(toolkit, ["traj"])
+    invoke(toolkit, "execute_unified_vla", condition_ids=ids, chunks=1)
+    result = invoke(
+        toolkit,
+        "retry",
+        observed_frame=bridge.frame,
+        evidence="Scripted stick is still at its source",
+        failed=True,
+        failure_kind="grasp_miss",
+    )
+    assert result.data["reasoning_experience"]["version"] != version
+    result = toolkit.execute_tool(
+        "start_attempt", dict(fields, experience_version=version, selection_reason="Old history")
+    )
+    assert result.is_error and not bridge.state.attempt
+    assert pump.actions == 1
+
+
+def test_model_identity_and_explicit_experiment_label_change_experience_profile(tmp_path):
+    from types import SimpleNamespace
+
+    provider = Providers()
+    provider.native = SimpleNamespace(
+        metadata={"weights_sha256": "weights-1", "visual_generator": "flux-v1"}
+    )
+    first = RpentBridge(provider, Memory(tmp_path / "one"))
+    same = RpentBridge(provider, Memory(tmp_path / "same"))
+    assert first.model_profile == same.model_profile
+    tagged = RpentBridge(
+        provider, Memory(tmp_path / "tagged"), experience_profile="different-controller"
+    )
+    assert first.model_profile != tagged.model_profile
+    provider.native.metadata["weights_sha256"] = "weights-2"
+    changed = RpentBridge(provider, Memory(tmp_path / "changed"))
+    assert first.model_profile != changed.model_profile
+
+
+def test_executed_visual_success_updates_priors_only_after_confirmation(system):
+    bridge, pump, toolkit = system
+    start(toolkit, ["traj"])
+    invoke(toolkit, "execute_unified_vla", condition_ids=generate(toolkit, ["traj"]), chunks=1)
+    first = invoke(
+        toolkit, "complete_letter", observed_frame=bridge.frame, evidence="Scripted E is arranged"
+    )
+    assert not first.data["reasoning_experience"]["letters"]["E"]["recent_evidence"]
+    result = invoke(
+        toolkit,
+        "complete_letter",
+        observed_frame=bridge.frame,
+        evidence="Scripted E remains released on the new image",
+        confirm=True,
+    )
+    entries = result.data["reasoning_experience"]["letters"]["E"]
+    assert (
+        next(row for row in entries["combinations"] if row["modes"] == ["traj"])["successes"] == 1
+    )
+    assert entries["recent_evidence"][0]["completed_chunks"] == 1
+    assert entries["recent_evidence"][0]["confirmed"]
+    assert pump.actions == 1 and not toolkit.state.latest_record().terminated
+
+
+def test_new_native_planner_reads_previous_run_failure_and_changes_combination(tmp_path):
+    from contextlib import contextmanager
+    from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+    from rpent.planner.api_loop import ApiAgentLoop
+    from rpent.utils.logging import init_output_dir
+
+    @contextmanager
+    def session(number):
+        output = tmp_path / f"run-{number}"
+        init_output_dir(output)
+        bridge = RpentBridge(Providers(), Memory(output / "bridge"), timeout=5)
+        pump = GuiPump(bridge)
+        http = rpc_server(bridge, port=0)
+        worker = threading.Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        toolkit = AgilexEaiToolkit(
+            client=EaiClient(f"http://127.0.0.1:{http.server_port}"),
+            output_dir=output,
+            dashboard_events=NullDashboardEventSink(),
+            memory=MemoryManager(tmp_path / "shared-memory"),
+        )
+        try:
+            yield bridge, pump, toolkit
+        finally:
+            toolkit.close()
+            toolkit.close()
+            pump.close()
+            http.shutdown()
+            http.server_close()
+            worker.join(2)
+
+    selected_by_run = []
+    for number in (1, 2):
+        with session(number) as (bridge, pump, toolkit):
+            stage = [0]
+            chosen = []
+
+            async def stream(messages, info):
+                stage[0] += 1
+                history = delivered_history(messages)
+                if stage[0] == 1:
+                    name, params = "observe", {}
+                elif stage[0] == 2:
+                    assert history is not None
+                    rows = history["letters"]["E"]["combinations"]
+                    candidates = [row for row in rows if row["modes"] in (["traj"], ["subgoal"])]
+                    chosen[:] = max(candidates, key=lambda row: row["posterior_mean"])["modes"]
+                    if number == 2:
+                        evidence = history["letters"]["E"]["recent_evidence"][0]
+                        assert evidence["failure_kind"] == "grasp_miss" and evidence["eligible"]
+                        assert "still at its source" in evidence["evidence"]
+                    name, params = (
+                        "start_attempt",
+                        dict(
+                            letter="E",
+                            modes=chosen.copy(),
+                            goal="E",
+                            experience_version=history["version"],
+                            selection_reason="Scripted planner compared scene and delivered combination priors",
+                        ),
+                    )
+                elif stage[0] == 3:
+                    name, params = ("reason_spatial" if chosen == ["traj"] else "reason_visual"), {}
+                elif stage[0] == 4:
+                    name, params = (
+                        "execute_unified_vla",
+                        dict(condition_ids=list(bridge.active_ids.values()), chunks=1),
+                    )
+                elif stage[0] == 5 and number == 1:
+                    name, params = (
+                        "retry",
+                        dict(
+                            observed_frame=bridge.frame,
+                            failed=True,
+                            failure_kind="grasp_miss",
+                            evidence="Scripted stick is still at its source after the attempted grasp",
+                        ),
+                    )
+                else:
+                    name, params = (
+                        "finish",
+                        dict(status="stuck", summary="Scripted cross-run feedback check finished"),
+                    )
+                yield {0: DeltaToolCall(name=name, json_args=json.dumps(params))}
+
+            planner = ApiAgentLoop(
+                model=FunctionModel(stream_function=stream),
+                dashboard_events=NullDashboardEventSink(),
+                timeout_s=15,
+            )
+            result = planner.solve(
+                system_prompt="Use supplied history and tools.",
+                user_message="Scripted feedback check.",
+                toolkit=toolkit,
+                max_turns=10,
+            )
+            assert result.error is None, result.error
+            assert pump.actions == 1
+            selection = bridge.state.memory.db.execute(
+                "SELECT data FROM events WHERE kind='selection'"
+            ).fetchone()
+            assert json.loads(selection[0])["experience_version"]
+            assert json.loads(selection[0])["reason"]
+            selected_by_run.append(chosen.copy())
+    assert selected_by_run == [["traj"], ["subgoal"]]
 
 
 @pytest.mark.parametrize("fault", ["stale", "transport"])
@@ -407,14 +625,27 @@ def test_native_cli_runner_constructs_robot_toolkit_and_saves_transcript(tmp_pat
 
     async def stream(messages, info):
         stage[0] += 1
+        # Read the report actually delivered to the planner, not a separate database query.
+        history = delivered_history(messages)
+        version = history["version"] if history is not None else None
         choices = {
-            1: ("start_attempt", dict(letter="E", modes=["traj"], goal="E")),
-            2: ("reason_spatial", {}),
-            3: (
+            1: ("observe", {}),
+            2: (
+                "start_attempt",
+                dict(
+                    letter="E",
+                    modes=["traj"],
+                    goal="E",
+                    experience_version=version,
+                    selection_reason="Scripted CLI history-aware choice",
+                ),
+            ),
+            3: ("reason_spatial", {}),
+            4: (
                 "execute_unified_vla",
                 dict(condition_ids=list(bridge.active_ids.values()), chunks=2),
             ),
-            4: ("finish", dict(status="stuck", summary="Scripted CLI integration finished")),
+            5: ("finish", dict(status="stuck", summary="Scripted CLI integration finished")),
         }
         name, params = choices[stage[0]]
         yield {0: DeltaToolCall(name=name, json_args=json.dumps(params))}
@@ -443,6 +674,8 @@ def test_native_cli_runner_constructs_robot_toolkit_and_saves_transcript(tmp_pat
             "openai-chat:fake",
             "--memory-profile",
             "local",
+            "--memory-dir",
+            str(tmp_path / "cli_memory"),
             "--output-dir",
             str(output),
             "--env-endpoint",
@@ -458,7 +691,7 @@ def test_native_cli_runner_constructs_robot_toolkit_and_saves_transcript(tmp_pat
         http.shutdown()
         http.server_close()
         worker.join(2)
-    assert pump.actions == 2 and stage[0] == 4
+    assert pump.actions == 2 and stage[0] == 5
     assert list(output.glob("*transcript*"))
     states = json.loads((output / "states.json").read_text())
     assert all(not step["terminated"] for step in states["steps"])

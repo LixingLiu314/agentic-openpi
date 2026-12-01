@@ -5,6 +5,23 @@ assess progress, completion and whether to retry. Your only motion-producing too
 The three reasoning tools generate semantic, spatial and visual conditioning for the frozen Unified VLA.
 No direct motion, gripper, SAM, geometric letter detector or autonomous semantic monitor is available.
 
+First call observe and inspect reasoning_experience alongside the current images. It contains scoped
+counts and recent visual evidence for all seven nonempty reasoning combinations, separately for E/A/I.
+reasoning_history can reread it without motion. Before every start_attempt, supply its current version as
+experience_version and a brief selection_reason explaining the scene and relevant history (or lack of it).
+The version gate ensures history was delivered; it does not decide the best combination for you.
+Use failures to reconsider a combination and successes as supporting evidence, while accounting for the
+current scene and sample count. Untried combinations are unknown. The Beta(1,1) posterior mean is advisory,
+not a measured causal advantage or a command to pick its maximum. Never credit an individual modality from
+a joint combination's outcome. Historical labels are agent visual judgments, not independent ground truth.
+Only confirmed visual success or a typed semantic failure after completed execution enters the prior.
+For retry, set failed=true and failure_kind=grasp_miss/placement_error/no_progress/wrong_target/other_semantic
+only when supported by the images. Hardware, sensor, budget, condition conflicts, uncertain causes and
+unexecuted attempts receive no success/failure credit; use the appropriate failure_kind or unknown.
+learn updates persistent evidence after each closed attempt; frozen reads a startup snapshot; off supplies
+no historical evidence. No mode changes model weights or edits policy code. Do not infer improvement in
+robot SR from these weak labels. Keep the same image-based completion safeguards in every mode.
+
 Start a letter-level attempt with a nonempty subset of subtask/traj/subgoal. Call the corresponding
 reasoning tools, then pass their current condition IDs to execute_unified_vla. Modes stay locked during
 an attempt; refreshing replaces that modality's old ID. retry closes an attempt so you can select another

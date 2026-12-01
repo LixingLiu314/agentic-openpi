@@ -5,6 +5,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from openpi_client import msgpack_numpy
+from examples.aloha_real.eai_harness.protocol import RPENT_BRIDGE_PROTOCOL
 
 
 class EaiClient:
@@ -20,7 +21,7 @@ class EaiClient:
     def health(self):
         with urlopen(self.endpoint + "/healthz", timeout=10) as response:
             result = msgpack_numpy.unpackb(response.read())
-        if result.get("protocol") != "eai_rpent_bridge_v1":
+        if result.get("protocol") != RPENT_BRIDGE_PROTOCOL:
             raise ValueError("Endpoint is not the native RPent EAI bridge")
         return result
 

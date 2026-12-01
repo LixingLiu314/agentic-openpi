@@ -9,7 +9,7 @@ import threading
 from openpi_client import msgpack_numpy
 from websockets.asyncio.server import serve
 
-from .protocol import PROTOCOL
+from .protocol import PROTOCOL, RPENT_BRIDGE_PROTOCOL
 from .memory import Memory
 from .rpent_bridge import RpentBridge
 from .serving import load_native
@@ -27,7 +27,7 @@ def rpc_server(bridge, host="127.0.0.1", port=8005):
             if self.path != "/healthz":
                 self.send_error(404)
                 return
-            self._send(dict(protocol="eai_rpent_bridge_v1", decision_owner="native_rpent"))
+            self._send(dict(protocol=RPENT_BRIDGE_PROTOCOL, decision_owner="native_rpent"))
 
         def _send(self, result):
             body = msgpack_numpy.Packer().pack(result)
@@ -141,6 +141,11 @@ def main():
     parser.add_argument("--max-chunks", type=int, default=64)
     parser.add_argument("--max-total-chunks", type=int, default=192)
     parser.add_argument("--fixed-modes", nargs="+", choices=("subtask", "traj", "subgoal"))
+    parser.add_argument(
+        "--experience-profile",
+        default="default",
+        help="Separate experiments/controllers sharing checkpoint paths",
+    )
     args = parser.parse_args()
     if not 1 <= args.check_every <= args.max_chunks <= args.max_total_chunks:
         parser.error("Require 1 <= check-every <= max-chunks <= max-total-chunks")
@@ -158,6 +163,7 @@ def main():
         max_chunks=args.max_chunks,
         max_total_chunks=args.max_total_chunks,
         fixed_modes=args.fixed_modes,
+        experience_profile=args.experience_profile,
     )
     http = rpc_server(bridge, port=args.rpc_port)
     worker = threading.Thread(target=http.serve_forever, daemon=True)

@@ -1,5 +1,7 @@
 """Model/GUI bridge for native RPent tools; no planner or model-agent loop."""
 
+import hashlib
+import json
 import threading
 import time
 import uuid
@@ -9,6 +11,7 @@ import numpy as np
 from .execution import sensor_health
 from .harness import Harness, SessionEnded
 from .tools import rgb
+from .action_postprocess import VERSION as ACTION_ADAPTER
 
 
 class RpentBridge:
@@ -24,8 +27,19 @@ class RpentBridge:
         max_total_chunks=192,
         fixed_modes=None,
         timeout=180,
+        experience_profile="default",
     ):
         self.tools, self.memory = tools, memory
+        native = getattr(tools, "native", None)
+        identity = getattr(native, "metadata", {"models": "unidentified"})
+        self.model_profile = hashlib.sha256(
+            json.dumps(
+                dict(models=identity, action_adapter=ACTION_ADAPTER, experiment=experience_profile),
+                sort_keys=True,
+                default=str,
+                allow_nan=False,
+            ).encode()
+        ).hexdigest()
         self.settings = dict(
             verify_every=check_every,
             max_chunks=max_chunks,
@@ -240,6 +254,11 @@ class RpentBridge:
             current_frame=self.frame,
             images=views,
             task=state.task,
+            execution_mode=state.mode,
+            model_profile=self.model_profile,
+            run_id=state.run,
+            attempt_id=state.attempt,
+            recent_outcomes=self.memory.recent_outcomes(state.run),
             goal=state.goal if state.attempt else None,
             selected=state.selected if state.attempt else [],
             condition_ids=dict(self.active_ids),
@@ -290,6 +309,13 @@ class RpentBridge:
                 pass
             elif method == "start_attempt":
                 state.start(params["goal"], params["modes"], self.obs, params["letter"])
+                state.log(
+                    "selection",
+                    dict(
+                        reason=params.get("selection_reason", ""),
+                        experience_version=params.get("experience_version", ""),
+                    ),
+                )
                 self.ids, self.active_ids = {}, {}
             elif method == "generate":
                 if not state.attempt:
@@ -374,7 +400,17 @@ class RpentBridge:
                     raise ValueError("Retry needs an active attempt and visual evidence")
                 if params.get("observed_frame") != self.frame:
                     raise ValueError("Retry needs the exact current observed_frame")
-                state.close_attempt("failed" if params.get("failed") else "abandoned", evidence)
+                kind = params.get("failure_kind", "unknown")
+                status = (
+                    "timeout"
+                    if kind == "budget"
+                    else "interrupted"
+                    if kind in ("transport", "sensor")
+                    else "failed"
+                    if params.get("failed")
+                    else "abandoned"
+                )
+                state.close_attempt(status, evidence)
                 self.ids, self.active_ids = {}, {}
             elif method in ("complete_letter", "finish"):
                 success = method == "complete_letter" or params.get("status") == "success"

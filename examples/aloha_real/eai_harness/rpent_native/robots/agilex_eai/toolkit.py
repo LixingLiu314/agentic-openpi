@@ -11,18 +11,32 @@ from rpent.tools import ToolResult, tool
 from rpent.tools.toolkit import Toolkit
 
 from .client import EaiClient
+from examples.aloha_real.eai_harness.rpent_native.experience import ReasoningExperience
 
 Mode = Literal["subtask", "traj", "subgoal"]
 
 
 class AgilexEaiToolkit(Toolkit):
-    def __init__(self, *, client: EaiClient, output_dir: Path, dashboard_events, memory):
+    def __init__(
+        self,
+        *,
+        client: EaiClient,
+        output_dir: Path,
+        dashboard_events,
+        memory,
+        experience_mode="learn",
+    ):
         self.client = client
+        self.experience = ReasoningExperience(memory.root, mode=experience_mode)
+        self._experience_scope = None
+        self._delivered_version = None
+        self._closed = False
         super().__init__(
             dashboard_events=dashboard_events, state=EnvState(output_dir), memory=memory
         )
         for declaration in (
             self.observe,
+            self.reasoning_history,
             self.start_attempt,
             self.reason_semantic,
             self.reason_spatial,
@@ -38,7 +52,9 @@ class AgilexEaiToolkit(Toolkit):
 
     @staticmethod
     def _result(payload):
-        data = {key: value for key, value in payload.items() if key != "images"}
+        data = {
+            key: value for key, value in payload.items() if key not in ("images", "recent_outcomes")
+        }
         evidence = dict(data.get("execution_evidence", {}))
         if "samples" in evidence:
             evidence["samples"] = evidence["samples"][-3:]
@@ -70,9 +86,21 @@ class AgilexEaiToolkit(Toolkit):
         """Get fresh camera images without sending any robot action."""
         return self._invoke("observe")
 
+    @tool(readonly=True, uncertain_on_error=False)
+    def reasoning_history(self) -> ToolResult:
+        """Read current scoped combination statistics and prior outcome evidence without motion."""
+        report = self.experience.report(self._experience_scope)
+        self._delivered_version = report["version"]
+        return ToolResult(data={"reasoning_experience": report}, images=[])
+
     @tool(uncertain_on_error=False)
     def start_attempt(
-        self, letter: Literal["E", "A", "I"], modes: list[Mode], goal: str
+        self,
+        letter: Literal["E", "A", "I"],
+        modes: list[Mode],
+        goal: str,
+        experience_version: str = "",
+        selection_reason: str = "",
     ) -> ToolResult:
         """Start a letter-level attempt and lock a nonempty reasoning subset.
 
@@ -80,8 +108,34 @@ class AgilexEaiToolkit(Toolkit):
             letter: Active letter E, A or I.
             modes: Distinct members of subtask, traj and subgoal.
             goal: Visible letter-level objective using the trained hint contracts.
+            experience_version: Version from the latest reasoning_experience report; read it before choosing.
+            selection_reason: Brief choice basis using current images and the relevant historical evidence or its absence.
         """
-        return self._invoke("start_attempt", letter=letter, modes=modes, goal=goal)
+        current = self.experience.report(self._experience_scope)["version"]
+        if (
+            not experience_version
+            or experience_version != self._delivered_version
+            or experience_version != current
+        ):
+            return ToolResult(
+                data={
+                    "error": "Inspect reasoning_experience from observe/reasoning_history, then supply its current experience_version"
+                }
+            )
+        if not selection_reason.strip():
+            return ToolResult(
+                data={
+                    "error": "Provide a brief selection_reason grounded in the current scene and available history"
+                }
+            )
+        return self._invoke(
+            "start_attempt",
+            letter=letter,
+            modes=modes,
+            goal=goal,
+            experience_version=experience_version,
+            selection_reason=selection_reason,
+        )
 
     @tool(uncertain_on_error=False)
     def reason_semantic(self) -> ToolResult:
@@ -111,16 +165,38 @@ class AgilexEaiToolkit(Toolkit):
         return self._invoke("execute", condition_ids=condition_ids, chunks=chunks)
 
     @tool(uncertain_on_error=False)
-    def retry(self, observed_frame: str, evidence: str, failed: bool = False) -> ToolResult:
+    def retry(
+        self,
+        observed_frame: str,
+        evidence: str,
+        failed: bool = False,
+        failure_kind: Literal[
+            "unknown",
+            "grasp_miss",
+            "placement_error",
+            "no_progress",
+            "wrong_target",
+            "other_semantic",
+            "condition_conflict",
+            "transport",
+            "sensor",
+            "budget",
+        ] = "unknown",
+    ) -> ToolResult:
         """Close the current attempt based on real visual evidence, then allow a new subset.
 
         Args:
             observed_frame: Exact current frame ID.
             evidence: Visible reason to retry; counts or joint movement alone do not prove failure.
             failed: Record an evidenced semantic failure; otherwise abandon the attempt.
+            failure_kind: Classify the visible cause. Hardware, budget, unknown and unexecuted attempts receive no combination success/failure credit.
         """
         return self._invoke(
-            "retry", observed_frame=observed_frame, evidence=evidence, failed=failed
+            "retry",
+            observed_frame=observed_frame,
+            evidence=evidence,
+            failed=failed,
+            failure_kind=failure_kind,
         )
 
     @tool(uncertain_on_error=False)
@@ -170,7 +246,15 @@ class AgilexEaiToolkit(Toolkit):
 
     def get_env_state(self, *, command, result, elapsed_s):
         payload = self.client.call("snapshot")
-        metadata = {key: value for key, value in payload.items() if key != "images"}
+        self._experience_scope = self.experience.scope(payload)
+        self.experience.ingest(self._experience_scope, payload["recent_outcomes"])
+        report = self.experience.report(self._experience_scope)
+        metadata = {
+            key: value for key, value in payload.items() if key not in ("images", "recent_outcomes")
+        }
+        metadata["reasoning_experience"] = report
+        if command.get("action") != "initial_observation":
+            self._delivered_version = report["version"]
         # Agent completion is never fabricated as environment/operator ground truth.
         with self.state.record_step(
             state=metadata, terminated=False, command=command, result=result, elapsed_s=elapsed_s
@@ -178,6 +262,7 @@ class AgilexEaiToolkit(Toolkit):
             for index, array in enumerate(payload["images"].values()):
                 self.state.save(f"camera_{index}.png", array)
         response = self._result(payload)
+        response.data["reasoning_experience"] = report
         observation_labels = response.data["attached_images_in_order"]
         response.data.update(result)
         response.data["attached_images_in_order"] = (
@@ -187,12 +272,22 @@ class AgilexEaiToolkit(Toolkit):
 
     def cancel_active_and_wait(self):
         try:
-            self.client.abort()
+            payload = self.client.abort()
+            if payload is not None:
+                self.experience.ingest(self.experience.scope(payload), payload["recent_outcomes"])
         finally:
             super().cancel_active_and_wait()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         try:
-            self.client.abort()
+            payload = self.client.abort()
+            if payload is not None:
+                self.experience.ingest(self.experience.scope(payload), payload["recent_outcomes"])
         finally:
-            super().close()
+            try:
+                super().close()
+            finally:
+                self.experience.close()

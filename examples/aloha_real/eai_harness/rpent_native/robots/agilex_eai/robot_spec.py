@@ -17,6 +17,7 @@ TASK = 'Construct the letters "EAI" using sticks'
 def _add_args(parser, use_dashboard):
     parser.add_argument("--env-endpoint", default="http://127.0.0.1:8005")
     parser.add_argument("--task", default=TASK)
+    parser.add_argument("--experience-mode", choices=("learn", "frozen", "off"), default="learn")
 
 
 def _parse(args):
@@ -29,8 +30,15 @@ def _parse(args):
     return RunConfig(
         recipe_tag="agilex_eai",
         output_dir=output,
-        prompt_vars=dict(instruction=args.task, output_dir=str(output)),
-        task_desc=dict(task=args.task, runtime="native_rpent", environment_success="not_exposed"),
+        prompt_vars=dict(
+            instruction=args.task, output_dir=str(output), experience_mode=args.experience_mode
+        ),
+        task_desc=dict(
+            task=args.task,
+            runtime="native_rpent",
+            environment_success="not_exposed",
+            experience_mode=args.experience_mode,
+        ),
     )
 
 
@@ -49,9 +57,10 @@ def _validate(args):
 def _prepare_memory(args, config):
     if args.memory_profile != "local":
         raise ValueError("Use --memory-profile local with an EAI-specific memory directory")
-    root = Path(args.memory_dir or config.output_dir / "memory").resolve()
-    for name in ("global", "task-family", "task-specific"):
-        (root / name).mkdir(parents=True, exist_ok=True)
+    root = Path(args.memory_dir or Path.cwd() / "logs/eai_rpent/memory").resolve()
+    if args.experience_mode != "frozen":
+        for name in ("global", "task-family", "task-specific"):
+            (root / name).mkdir(parents=True, exist_ok=True)
     config.prompt_vars["memory_dir"] = str(root)
 
 
@@ -84,6 +93,7 @@ def get_toolkit(*, runtime_kwargs, dashboard_events, config):
         output_dir=config.output_dir,
         dashboard_events=dashboard_events,
         memory=MemoryManager(config.prompt_vars["memory_dir"]),
+        experience_mode=config.prompt_vars["experience_mode"],
     )
     if toolkit.state.latest_record().state["task"] != config.prompt_vars["instruction"]:
         toolkit.close()

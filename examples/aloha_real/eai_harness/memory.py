@@ -17,7 +17,9 @@ class Memory:
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.root / "experience.sqlite", timeout=15, check_same_thread=False)
+        self.db = sqlite3.connect(
+            self.root / "experience.sqlite", timeout=15, check_same_thread=False
+        )
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -98,10 +100,60 @@ class Memory:
             )
         ]
 
+    def recent_outcomes(self, run, limit=24):
+        """Export bounded native-RPent evidence, without raw actions or credentials."""
+        rows = self.db.execute(
+            "SELECT * FROM outcomes WHERE run=? ORDER BY ts DESC,attempt LIMIT ?", (run, limit)
+        ).fetchall()
+        result = []
+        for row in rows:
+            data = dict(row)
+            events = self.db.execute(
+                "SELECT kind,data FROM events WHERE attempt=? AND kind IN ('start','selection','rpent_tool','assessment_checkpoint') ORDER BY id",
+                (data["attempt"],),
+            ).fetchall()
+            start, selection, call, completed = {}, {}, {}, 0
+            for event in events:
+                value = json.loads(event["data"])
+                if event["kind"] == "start":
+                    start = value
+                elif event["kind"] == "selection":
+                    selection = value
+                elif event["kind"] == "rpent_tool":
+                    call = value
+                elif value.get("actor") == "rpent":
+                    completed += value.get("completed_chunk_windows", 0)
+            params = call.get("params", {})
+            result.append(
+                dict(
+                    attempt_id=data["attempt"],
+                    run_id=run,
+                    task=data["task"],
+                    letter=data["goal"].removeprefix("letter "),
+                    modes=json.loads(data["subset"]),
+                    status=data["status"],
+                    evidence=data["evidence"],
+                    timestamp=data["ts"],
+                    execution_mode=data["mode"],
+                    completed_chunks=completed,
+                    frame_id=call.get("frame_id"),
+                    failure_kind=params.get("failure_kind", "unknown"),
+                    confirmed=call.get("method") in ("complete_letter", "finish")
+                    and params.get("confirm") is True,
+                    label_source="main_agent_visual",
+                    source_image=start.get("before"),
+                    selection_reason=selection.get("reason", ""),
+                    experience_version=selection.get("experience_version", ""),
+                )
+            )
+        return result
+
     def propose(self, attempt, name, ops):
         src = self.db.execute("SELECT * FROM outcomes WHERE attempt=?", (attempt,)).fetchone()
         if not src or not isinstance(name, str) or not name.strip() or not isinstance(ops, list):
-            raise ValueError("A candidate needs a completed source attempt, name and ordered operations")
+            raise ValueError(
+                "A candidate needs a completed source attempt, name and ordered operations"
+            )
         if not 1 <= len(ops) <= 3 or any(op not in ("check", "refresh") for op in ops):
             raise ValueError("Skills may only inspect or regenerate the locked subset")
         with self.db:
@@ -115,11 +167,17 @@ class Memory:
     def validate(self, skill_id, validation_attempt):
         # An independent reviewer calls this after checking the referenced real rollout.
         skill = self.db.execute("SELECT * FROM skills WHERE id=?", (skill_id,)).fetchone()
-        row = self.db.execute("SELECT * FROM outcomes WHERE attempt=?", (validation_attempt,)).fetchone()
+        row = self.db.execute(
+            "SELECT * FROM outcomes WHERE attempt=?", (validation_attempt,)
+        ).fetchone()
         if not skill or not row:
             raise ValueError("Missing candidate or validation attempt")
-        source = self.db.execute("SELECT run FROM outcomes WHERE attempt=?", (skill["source"],)).fetchone()
-        used = self.db.execute("SELECT data FROM events WHERE attempt=? AND kind='skill_trial'", (validation_attempt,))
+        source = self.db.execute(
+            "SELECT run FROM outcomes WHERE attempt=?", (skill["source"],)
+        ).fetchone()
+        used = self.db.execute(
+            "SELECT data FROM events WHERE attempt=? AND kind='skill_trial'", (validation_attempt,)
+        )
         if (
             source["run"] == row["run"]
             or row["mode"] != "live"
@@ -127,8 +185,11 @@ class Memory:
             or (row["task"], row["goal"]) != (skill["task"], skill["goal"])
             or not any(json.loads(x[0])["id"] == skill_id for x in used)
         ):
-            raise ValueError("Require a successful independent live trial of this exact skill and goal")
+            raise ValueError(
+                "Require a successful independent live trial of this exact skill and goal"
+            )
         with self.db:
             self.db.execute(
-                "UPDATE skills SET validation=? WHERE id=? AND validation IS NULL", (validation_attempt, skill_id)
+                "UPDATE skills SET validation=? WHERE id=? AND validation IS NULL",
+                (validation_attempt, skill_id),
             )

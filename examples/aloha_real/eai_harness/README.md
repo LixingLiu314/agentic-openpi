@@ -15,7 +15,7 @@ The four model tools are:
 | `reason_visual` | The configured visual generator (current deployment: FLUX) returns an RGB target image and condition ID. The retained client/CLI name `foreact` is a legacy transport name. |
 | `execute_unified_vla` | The only motion-producing model tool. Takes current condition IDs and optional `chunks`; queries a fresh observation between native VLA predictions and returns images after the GUI completes the requested windows. |
 
-The remaining robot tools are `observe`, `start_attempt`, `retry`, `complete_letter` and guarded `finish`. RPent supplies its standard memory/file tools. The extension registers no `move_to`, `rotate_wrist`, `release`, direct control arrays, SAM or letter geometry tools. External MCP additions and RPent Dashboard controls are disabled for this integration; the existing evaluation GUI remains the operator interface.
+The remaining robot tools are `observe`, `reasoning_history`, `start_attempt`, `retry`, `complete_letter` and guarded `finish`. RPent supplies its standard memory/file tools. The extension registers no `move_to`, `rotate_wrist`, `release`, direct control arrays, SAM or letter geometry tools. External MCP additions and RPent Dashboard controls are disabled for this integration; the existing evaluation GUI remains the operator interface.
 
 The main agent starts an E/A/I attempt and locks a nonempty subset of `subtask`, `traj`, `subgoal`. Generate one condition for each chosen mode. Generators consume the current observation and original global task in the trained formats. The policy receives only the selected fields. Condition IDs are bound to their GUI session and attempt; refreshing a modality invalidates its previous ID. Changing the subset requires `retry` and a new attempt. Semantic labels conflicting with the active letter cannot execute.
 
@@ -59,9 +59,34 @@ EAI_RPENT_PLANNER=api EAI_RPENT_MODEL=openai-chat:YOUR_MODEL \
 
 Use that provider's normal environment credentials; never put them in source or command-line arguments. The RPC endpoint accepts loopback addresses only; use an SSH local forward when the RPent planner is on another machine. `--env-endpoint` selects the forwarded endpoint. The server binds loopback and does not stop borrowed model or GUI processes when the planner closes.
 
-The native robot uses local EAI memory, initially empty, rather than importing LIBERO/Franka action recipes. Set `--memory-dir` to a shared EAI corpus if desired. Operator-selected live execution still uses the GUI's existing mode and controls; this migration does not automatically connect, reset or actuate hardware. The baseline on port 8003 remains independent.
+The native robot uses persistent local EAI memory at `logs/eai_rpent/memory` across runs. Override `--memory-dir` for a separate experiment corpus. It does not import LIBERO/Franka action recipes. Operator-selected live execution still uses the GUI's existing mode and controls; this integration does not automatically connect, reset or actuate hardware. The baseline on port 8003 remains independent.
 
 Model-side options retain `--check-every` (`--verify-every` alias), `--max-chunks`, `--max-total-chunks`, `--fixed-modes`, `--foreact-host` and `--foreact-port`. `EAI_INFERENCE_DEVICE=cpu` keeps the GPU available for the baseline. Model checkpoints, native condition fields and action postprocessing are unchanged by this framework migration.
+
+## Feedback from previous attempts
+
+`observe` and post-tool camera captures now include `reasoning_experience`; `reasoning_history` rereads it without motion. Before each `start_attempt`, the planner must supply the report's current `experience_version` and a brief `selection_reason`. An unseen or stale version is rejected before starting an attempt. The main agent combines these statistics with current images; the adapter does not force an argmax or change any model weights.
+
+The private SQLite store is `<memory-dir>/_internal/eai_reasoning.sqlite`. After each closed attempt the adapter imports immutable, deduplicated evidence from the bridge's journal. It reports all seven whole combinations independently for each E/A/I letter, including raw success/failure counts, excluded counts and up to three recent examples. The advisory posterior mean is `(successes + 1) / (successes + failures + 2)` from a Beta(1,1) prior. Untried combinations remain unknown; joint-combination results are never attributed to their individual modalities. Selection reasons and the history version are recorded with each attempt.
+
+Only a two-frame-confirmed visual success or an evidenced semantic failure after at least one completed GUI execution window counts. On `retry(failed=true)`, supported failures use `failure_kind=grasp_miss`, `placement_error`, `no_progress`, `wrong_target` or `other_semantic`. Transport/sensor faults, budget exhaustion, condition conflicts, unknown causes, abandoned attempts and zero-execution completion receive no success/failure credit. They remain in the audit evidence. These labels are the main agent's visual assessments, not independently verified task SR or causal comparisons; a real SR evaluation still needs the original annotation procedure.
+
+Scope is the exact original task, GUI execution mode (live/shadow), and model profile. The profile hashes loaded model metadata, the action adapter version and optional model-side `--experience-profile EXPERIMENT_LABEL`. Change that label when replacing weights in-place or changing execution settings that affect comparability. Shadow runs never improve live priors. An automatically derived, agent-read-only summary is published at `global/eai_reasoning_experience.md`; the private database remains authoritative.
+
+For controlled comparisons:
+
+```bash
+# Default: read prior attempts and keep learning from newly closed attempts.
+bash scripts/start_eai_rpent_agent.sh --experience-mode learn
+
+# Read a fixed startup snapshot of an existing corpus; do not update it.
+bash scripts/start_eai_rpent_agent.sh --experience-mode frozen --memory-dir /path/to/eai-corpus
+
+# Supply empty historical statistics and do not persist feedback.
+bash scripts/start_eai_rpent_agent.sh --experience-mode off --memory-dir /path/to/empty-control-corpus
+```
+
+Use a separate empty memory corpus for `off` so unrelated hand-written/published memory cannot supply historical hints through RPent's standard file tools. Frozen statistics are copied into memory at startup; use an unchanged corpus for its ordinary file notes as well. The model bridge and planner must both run this revision: the local RPC health protocol is now `eai_rpent_bridge_v2`; the existing GUI wire protocol is unchanged. Restart only the dedicated harness bridge/planner when deploying; no baseline restart is needed.
 
 ## Validation
 
@@ -70,7 +95,8 @@ Native RPent tests run with real upstream Planner/Toolkit/CLI classes and loopba
 ```bash
 export PYTHONPATH="$PWD:/home/agilex/agentic-openpi/packages/openpi-client/src"
 .venv-rpent-eai/bin/python -m pip install pytest
-.venv-rpent-eai/bin/python -m pytest -q examples/aloha_real/eai_harness/test_rpent.py
+.venv-rpent-eai/bin/python -m pytest -q examples/aloha_real/eai_harness/test_rpent.py \
+  examples/aloha_real/eai_harness/test_experience.py
 
 # Existing model-side regressions use the original model environment.
 /home/agilex/agentic-openpi/.venv/bin/python -m pytest -q \
@@ -84,5 +110,7 @@ python -m unittest examples.aloha_real.eval_gui.harness_mode_test \
 The previous `Harness.infer`/JSON-agent loop and `serving.py` are retained for earlier replay tools and baseline comparisons, not started by the default launch scripts. The bridge reuses their tested attempt bookkeeping, native hint validation, prediction adapter and fresh-frame confirmation helpers with `agent=None`; it never calls `infer` or `ask`. Native tests explicitly fail if the legacy agent is invoked. Old geometric audit artifacts remain historical evidence and are unrelated to this runtime.
 
 2026-12-01 validation: 23 native RPent integration tests, 46 original framework regressions and 26 ROS/GUI fake-I/O tests passed. An additional audit passed 20 distinct saved top-camera images through the native Toolkit and loopback RPC, checked delivered pixels and 4-to-2 chunk scheduling, and made zero real model API calls or robot commands. Reports and the resolved dependency list are under `logs/offline_main_events_rpent_20261201/`. The tested RPent environment is a clean editable checkout of the pinned revision; the setup script installs the same revision as a VCS dependency.
+
+2026-12-01 feedback validation: 27 native RPent integration tests and 25 experience-store tests passed, alongside the 46 original framework and 26 ROS/GUI regressions (124 total). Coverage includes a new independent planner reading a prior run's failed combination and choosing another in a scripted decision model, confirmation-only success credit, stale/unseen history rejection, fault exclusions, restart deduplication, model/task/live-shadow isolation, frozen/off modes and bounded multilingual evidence. Reports are under `logs/offline_main_events_learning_20261201/`. All feedback tests use temporary memory corpora; they do not seed the deployment's history.
 
 Offline/scripted tests do not establish real-agent visual accuracy, closed-loop recovery success, robot task SR or live latency. Those require a separately scheduled run with the configured real planner and robot.
