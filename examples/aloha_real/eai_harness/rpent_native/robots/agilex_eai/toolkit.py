@@ -30,6 +30,7 @@ class AgilexEaiToolkit(Toolkit):
         self.experience = ReasoningExperience(memory.root, mode=experience_mode)
         self._experience_scope = None
         self._delivered_version = None
+        self._delivered_review_id = None
         self._closed = False
         super().__init__(
             dashboard_events=dashboard_events, state=EnvState(output_dir), memory=memory
@@ -41,6 +42,7 @@ class AgilexEaiToolkit(Toolkit):
             self.reason_semantic,
             self.reason_spatial,
             self.reason_visual,
+            self.review_reasoning,
             self.execute_unified_vla,
             self.retry,
             self.complete_letter,
@@ -55,6 +57,15 @@ class AgilexEaiToolkit(Toolkit):
         data = {
             key: value for key, value in payload.items() if key not in ("images", "recent_outcomes")
         }
+        if data.get("reasoning_review") is not None:
+            review = dict(data["reasoning_review"])
+            review["evidence"] = {key: value[:200] for key, value in review["evidence"].items()}
+            review["evidence_truncated"] = any(
+                len(value) > 200 for value in data["reasoning_review"]["evidence"].values()
+            )
+            data["reasoning_review"] = (
+                review  # Full evidence remains in the bridge/StepRecord audit.
+            )
         evidence = dict(data.get("execution_evidence", {}))
         if "samples" in evidence:
             evidence["samples"] = evidence["samples"][-3:]
@@ -72,12 +83,12 @@ class AgilexEaiToolkit(Toolkit):
     def _invoke(self, method, **params):
         self.raise_if_cancelled()
         payload = self.client.call(method, **params)
-        # RPent captures real cameras after each tool. Only return an extra generated
-        # image here, so the model sees each real observation once with correct labels.
+        # RPent captures cameras and the review bundle after each tool. Only a partial
+        # visual-generation result needs its own image; complete bundles are captured once.
         payload["images"] = {
             key: value
             for key, value in payload["images"].items()
-            if key == "generated visual condition"
+            if key == "generated visual condition" and payload.get("reasoning_review") is None
         }
         return self._result(payload)
 
@@ -152,6 +163,39 @@ class AgilexEaiToolkit(Toolkit):
         """Generate/refresh the configured FLUX visual condition; return its ID and image."""
         return self._invoke("generate", kind="subgoal")
 
+    @tool(uncertain_on_error=False)
+    def review_reasoning(
+        self,
+        review_id: str,
+        condition_ids: list[str],
+        observed_frame: str,
+        verdict: Literal["consistent", "conflict", "uncertain"],
+        evidence: dict[str, str],
+    ) -> ToolResult:
+        """Submit your visual consistency assessment of the current selected conditioning.
+
+        Args:
+            review_id: ID from the reasoning_review bundle delivered with the last generation or observe.
+            condition_ids: Exact complete set of current selected condition IDs.
+            observed_frame: Exact observed_frame from that review bundle.
+            verdict: consistent allows execution; conflict or uncertain blocks it.
+            evidence: Nonempty entries for scene and each selected mode; also cross_modal for multiple modes. Explain visible alignment or conflicts, not merely format validity. At most 1600 characters per entry.
+        """
+        if review_id != self._delivered_review_id:
+            return ToolResult(
+                data={
+                    "error": "Inspect the current reasoning_review images before supplying its review_id"
+                }
+            )
+        return self._invoke(
+            "review_reasoning",
+            review_id=review_id,
+            condition_ids=condition_ids,
+            observed_frame=observed_frame,
+            verdict=verdict,
+            evidence=evidence,
+        )
+
     @tool
     def execute_unified_vla(
         self, condition_ids: list[str], chunks: int | None = None
@@ -159,7 +203,7 @@ class AgilexEaiToolkit(Toolkit):
         """Execute Unified VLA, observing again between native action chunks.
 
         Args:
-            condition_ids: Current IDs matching the whole locked modality subset.
+            condition_ids: Current IDs matching the whole locked modality subset, already assessed consistent with review_reasoning.
             chunks: Next inspection interval; omitted uses the initial default of 4, or operator override.
         """
         return self._invoke("execute", condition_ids=condition_ids, chunks=chunks)
@@ -268,6 +312,8 @@ class AgilexEaiToolkit(Toolkit):
         response.data["attached_images_in_order"] = (
             result.get("attached_images_in_order", []) + observation_labels
         )
+        review = response.data.get("reasoning_review")
+        self._delivered_review_id = review["review_id"] if review is not None else None
         return response
 
     def cancel_active_and_wait(self):

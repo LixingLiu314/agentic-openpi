@@ -56,6 +56,9 @@ class RpentBridge:
         self.pending = None
         self.ids = {}
         self.active_ids = {}
+        self.condition_frames = {}
+        self.reasoning_review = None
+        self.review_images = {}
         self.last_agent_image = None
         self.agent_success = False
         self.owner = None
@@ -69,6 +72,7 @@ class RpentBridge:
             self.cv.wait(min(remaining, 0.2))
 
     def _stop(self, reason):
+        self._invalidate_review()
         if self.state and not self.state.finished:
             self.state.stop(reason)
         if self.pending:
@@ -90,6 +94,8 @@ class RpentBridge:
                 self.session, self.sequence = session, 0
                 self.state = Harness(None, self.tools, self.memory, mode=mode, **self.settings)
                 self.ids, self.active_ids, self.pending = {}, {}, None
+                self.condition_frames = {}
+                self._invalidate_review()
                 self.last_agent_image = None
                 self.agent_success = False
                 self.owner = None
@@ -193,6 +199,8 @@ class RpentBridge:
                         )
                         pose_delta = float(np.max(np.abs(q - pending["state"])))
                         if delta >= 0.03 or pose_delta >= 0.025:
+                            self._invalidate_review()
+                            self._prepare_review()
                             pending["error"] = (
                                 "Observation changed during planning; inspect the new images before executing"
                             )
@@ -239,6 +247,107 @@ class RpentBridge:
         if self.session != session or state.finished:
             raise SessionEnded("GUI session ended while refreshing observation")
 
+    def _invalidate_review(self):
+        self.reasoning_review = None
+        self.review_images = {}
+
+    def _prepare_review(self):
+        """Package evidence only; the main RPent agent supplies the semantic verdict."""
+        state = self.state
+        if (
+            self.reasoning_review is not None
+            or not state.attempt
+            or set(self.active_ids) != set(state.selected)
+        ):
+            return
+        from examples.aloha_real.eval_gui.trajectory_visualizer import render_trajectory_overlay
+
+        hints, views = {}, {}
+        for kind in state.selected:
+            observation, source = state.sources[kind]
+            label = f"reasoning source: {kind}"
+            views[label] = (state.traj_frame if kind == "traj" else source).copy()
+            detail = dict(
+                condition_id=self.active_ids[kind],
+                source_frame=self.condition_frames[kind],
+                source_observation=observation,
+                source_image=label,
+            )
+            if kind == "subgoal":
+                views["generated visual condition"] = state.hints[kind].copy()
+                detail["generated_image"] = "generated visual condition"
+            else:
+                detail["text"] = state.hints[kind]
+            if kind == "traj":
+                label = "reasoning trajectory on its source image"
+                views[label] = render_trajectory_overlay(
+                    state.traj_frame, state.hints[kind], title="PaliGemma trajectory"
+                )
+                detail["trajectory_overlay"] = label
+            hints[kind] = detail
+        self.review_images = views
+        self.reasoning_review = dict(
+            review_id=uuid.uuid4().hex,
+            session=self.session,
+            attempt_id=state.attempt,
+            condition_ids=dict(self.active_ids),
+            observed_frame=self.frame,
+            verdict="pending",
+            evidence={},
+            required_evidence=["scene", *state.selected]
+            + (["cross_modal"] if len(state.selected) > 1 else []),
+            hints=hints,
+            label_source="main_agent_assessment",
+            independently_verified=False,
+        )
+        state.log("reasoning_review_bundle", self.reasoning_review)
+
+    def _review_reasoning(self, params):
+        review = self.reasoning_review
+        if review is None or params.get("review_id") != review["review_id"]:
+            raise ValueError(
+                "Inspect the current reasoning_review bundle before submitting its review_id"
+            )
+        identifiers = params.get("condition_ids")
+        if (
+            not isinstance(identifiers, list)
+            or len(identifiers) != len(self.active_ids)
+            or set(identifiers) != set(self.active_ids.values())
+            or review["condition_ids"] != self.active_ids
+        ):
+            raise ValueError(
+                "Consistency review must cover the exact current selected condition IDs"
+            )
+        if (
+            params.get("observed_frame") != review["observed_frame"]
+            or self.frame != review["observed_frame"]
+        ):
+            raise ValueError(
+                "Consistency review needs its exact inspected observed_frame; call observe again"
+            )
+        verdict, evidence = params.get("verdict"), params.get("evidence")
+        if verdict not in ("consistent", "conflict", "uncertain"):
+            raise ValueError("Consistency verdict must be consistent, conflict or uncertain")
+        if (
+            not isinstance(evidence, dict)
+            or set(evidence) != set(review["required_evidence"])
+            or any(
+                not isinstance(value, str) or not value.strip() or len(value) > 1600
+                for value in evidence.values()
+            )
+        ):
+            raise ValueError(
+                "Provide nonempty visual evidence (at most 1600 characters each) for scene, every selected mode, and cross_modal when multiple modes are selected"
+            )
+        if review["verdict"] != "pending":
+            if verdict != review["verdict"] or evidence != review["evidence"]:
+                raise ValueError(
+                    "A submitted review is immutable; refresh conditions or observe for a new review"
+                )
+            return
+        review.update(verdict=verdict, evidence=dict(evidence))
+        self.state.log("reasoning_review", dict(review))
+
     def snapshot(self, record_assessment=False):
         state = self.state
         views = {name: rgb(value).copy() for name, value in self.obs["images"].items()}
@@ -247,6 +356,8 @@ class RpentBridge:
             views["previous main-agent assessment"] = self.last_agent_image.copy()
         if state.attempt:
             views["attempt start"] = state.before.copy()
+        if self.reasoning_review is not None and self.reasoning_review["verdict"] != "consistent":
+            views.update({key: value.copy() for key, value in self.review_images.items()})
         if record_assessment:
             self.last_agent_image = self.obs["foreact_image"].copy()
         return dict(
@@ -262,6 +373,7 @@ class RpentBridge:
             goal=state.goal if state.attempt else None,
             selected=state.selected if state.attempt else [],
             condition_ids=dict(self.active_ids),
+            reasoning_review=self.reasoning_review,
             completed_letters=state.ledger,
             completion_pending=state.pending_completion,
             total_chunks=state.total_chunks,
@@ -305,6 +417,8 @@ class RpentBridge:
             state.log("rpent_tool", dict(method=method, params=params, frame_id=self.frame))
             if method == "observe":
                 self._fresh(deadline, 0.3 if state.pending_completion else 0)
+                self._invalidate_review()
+                self._prepare_review()
             elif method == "snapshot":
                 pass
             elif method == "start_attempt":
@@ -317,15 +431,20 @@ class RpentBridge:
                     ),
                 )
                 self.ids, self.active_ids = {}, {}
+                self.condition_frames = {}
+                self._invalidate_review()
             elif method == "generate":
                 if not state.attempt:
                     raise ValueError("Start an attempt before generating conditions")
                 self._fresh(deadline)
+                self._invalidate_review()
                 kind = params["kind"]
                 state.generate([kind], self.obs)
                 identifier = uuid.uuid4().hex
                 self.ids[identifier] = (kind, state.attempt)
                 self.active_ids[kind] = identifier
+                self.condition_frames[kind] = self.frame
+                self._prepare_review()
                 result = self.snapshot()
                 result.update(condition_id=identifier, kind=kind, source_frame=self.frame)
                 if kind == "subgoal":
@@ -333,6 +452,8 @@ class RpentBridge:
                 else:
                     result["condition_text"] = state.hints[kind]
                 return result
+            elif method == "review_reasoning":
+                self._review_reasoning(params)
             elif method == "execute":
                 identifiers = params["condition_ids"]
                 if (
@@ -355,6 +476,17 @@ class RpentBridge:
                 label = state.hints.get("subtask")
                 if label and label != f"construct letter '{state.goal_letter}'":
                     raise ValueError("Semantic hint conflicts with the active letter")
+                review = self.reasoning_review
+                if (
+                    review is None
+                    or review["verdict"] != "consistent"
+                    or review["condition_ids"] != self.active_ids
+                    or review["attempt_id"] != state.attempt
+                    or review["session"] != self.session
+                ):
+                    raise ValueError(
+                        "Main agent must review current reasoning conditions as consistent before execution; inspect reasoning_review and call review_reasoning"
+                    )
                 count = params.get("chunks")
                 count = state.verify_every if count is None else count
                 if type(count) is not int or count < 1:
@@ -412,6 +544,8 @@ class RpentBridge:
                 )
                 state.close_attempt(status, evidence)
                 self.ids, self.active_ids = {}, {}
+                self.condition_frames = {}
+                self._invalidate_review()
             elif method in ("complete_letter", "finish"):
                 success = method == "complete_letter" or params.get("status") == "success"
                 if success:
@@ -427,6 +561,8 @@ class RpentBridge:
                         )
                         state.close_attempt("succeeded", params["evidence"])
                         self.ids, self.active_ids = {}, {}
+                        self.condition_frames = {}
+                        self._invalidate_review()
                     else:
                         state.ledger = {
                             key: dict(evidence=value, frame_id=self.frame)

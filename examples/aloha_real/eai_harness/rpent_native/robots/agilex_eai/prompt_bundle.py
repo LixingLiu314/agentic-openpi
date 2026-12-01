@@ -29,6 +29,27 @@ subset. Use only trained native hint formats; the original task is supplied to t
 Semantic labels must match the active E/A/I goal. Do not invent fine-grained instructions unsupported by
 the generators. A missing optional modality is expected. Generated future images are proposals, not observations.
 
+After all selected conditions are generated, the last tool result supplies a reasoning_review bundle:
+current real cameras, each condition's source image/frame, full semantic/spatial text, PaliGemma trajectory
+drawn on its OWN source image, and the FLUX target image when selected. Different generators can have
+different source frames: compare each source with the current scene rather than assuming simultaneity.
+Before the first execution of those condition IDs, call review_reasoning with that bundle's review_id,
+observed_frame, all selected condition_ids, a verdict and visual evidence. Evidence must cover scene and
+each selected mode (subtask/traj/subgoal), plus cross_modal for a multi-mode subset. Check the active letter,
+intended sticks/locations, plausible trajectory-to-target alignment, and preservation of completed letters.
+Format validity, historical success and the fact that all models returned outputs do not prove consistency.
+Use consistent only if the selected conditions jointly support this scene and goal. Use conflict for an
+evidenced contradiction; use uncertain for occlusion, ambiguous correspondence or insufficient visibility.
+Both block execution. Refresh the problematic condition, or retry before changing the subset. observe gets
+a fresh scene and new review bundle when visibility must be resolved. Never change a submitted verdict for
+the same review_id. The runtime checks this workflow, not the correctness of your semantic judgment.
+A consistent verdict can be reused at later chunk checkpoints while the condition IDs remain unchanged;
+still assess real progress at every checkpoint. Any condition refresh, new attempt, explicit observe, or
+detected scene/pose drift during planning invalidates it and requires another review. No extra reviewer
+agent runs inside VLA chunks. A one-mode subset needs scene-to-condition alignment, not invented agreement
+with absent modalities. A pre-execution condition conflict is not a failed robot rollout: retry with
+failure_kind=condition_conflict rather than recording a semantic grasp/placement failure.
+
 An execute call runs fresh-observation VLA chunks internally and returns images at the next checkpoint.
 Omitted chunks uses initial_interval_chunks (default 4). Choose a positive chunks value to change the NEXT
 inspection interval. The runtime caps it by attempt/session budgets. Ordinary image/gripper changes do not

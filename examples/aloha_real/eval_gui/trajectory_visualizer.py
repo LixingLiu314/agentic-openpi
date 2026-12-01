@@ -105,7 +105,9 @@ def _draw_text_box(draw: ImageDraw.ImageDraw, xy: tuple[int, int], lines: list[s
         draw.text((x + 6, y + 5 + i * line_height), line, fill=COLORS["text"] + (255,), font=font)
 
 
-def render_trajectory_overlay(image_hwc_rgb: np.ndarray, loc_token_text: str) -> np.ndarray:
+def render_trajectory_overlay(
+    image_hwc_rgb: np.ndarray, loc_token_text: str, *, title: str = "Doubao trajectory"
+) -> np.ndarray:
     """Return an RGB image with the latest Doubao trajectory drawn on top."""
     arr = np.asarray(image_hwc_rgb)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -123,7 +125,7 @@ def render_trajectory_overlay(image_hwc_rgb: np.ndarray, loc_token_text: str) ->
 
     counts = {arm: len(points) for arm, points in trajectories.items()}
     lines = [
-        "Doubao trajectory",
+        title,
         f"left: {counts['left']} pts",
         f"right: {counts['right']} pts",
     ]

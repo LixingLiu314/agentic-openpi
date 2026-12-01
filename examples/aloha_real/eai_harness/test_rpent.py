@@ -172,12 +172,32 @@ def start(toolkit, modes, letter="E"):
     )
 
 
-def generate(toolkit, modes):
+def generate(toolkit, modes, *, approve=True):
     tools = {"subtask": "reason_semantic", "traj": "reason_spatial", "subgoal": "reason_visual"}
-    return [invoke(toolkit, tools[mode]).data["condition_id"] for mode in modes]
+    identifiers = [invoke(toolkit, tools[mode]).data["condition_id"] for mode in modes]
+    if approve:
+        review(toolkit)
+    return identifiers
 
 
-def delivered_history(messages):
+def review_params(bundle, verdict="consistent"):
+    return dict(
+        review_id=bundle["review_id"],
+        condition_ids=list(bundle["condition_ids"].values()),
+        observed_frame=bundle["observed_frame"],
+        verdict=verdict,
+        evidence={
+            key: f"Scripted visual assessment for {key}" for key in bundle["required_evidence"]
+        },
+    )
+
+
+def review(toolkit, verdict="consistent"):
+    bundle = toolkit.state.latest_record().state["reasoning_review"]
+    return invoke(toolkit, "review_reasoning", **review_params(bundle, verdict))
+
+
+def delivered_payload(messages, key):
     """Read only JSON actually delivered through native RPent's multimodal messages."""
     latest = None
     for message in messages:
@@ -189,9 +209,13 @@ def delivered_history(messages):
                         item = json.loads(item)
                     except ValueError:
                         continue
-                if isinstance(item, dict) and "reasoning_experience" in item:
-                    latest = item["reasoning_experience"]
+                if isinstance(item, dict) and item.get(key) is not None:
+                    latest = item[key]
     return latest
+
+
+def delivered_history(messages):
+    return delivered_payload(messages, "reasoning_experience")
 
 
 def test_native_robot_discovery_and_exact_tool_allowlist(system):
@@ -213,6 +237,7 @@ def test_native_robot_discovery_and_exact_tool_allowlist(system):
         "reason_semantic",
         "reason_spatial",
         "reason_visual",
+        "review_reasoning",
         "execute_unified_vla",
         "retry",
         "complete_letter",
@@ -228,7 +253,11 @@ def test_native_robot_discovery_and_exact_tool_allowlist(system):
 def test_all_seven_native_tool_subsets_execute_four_closed_loop_windows(system, modes):
     bridge, pump, toolkit = system
     start(toolkit, modes)
-    ids = generate(toolkit, modes)
+    ids = generate(toolkit, modes, approve=False)
+    blocked = toolkit.execute_tool("execute_unified_vla", {"condition_ids": ids})
+    assert blocked.is_error and "must review" in blocked.data["error"]
+    assert pump.actions == 0 and not bridge.tools.payloads
+    review(toolkit)
     result = invoke(toolkit, "execute_unified_vla", condition_ids=ids)
     assert pump.actions == 4 and result.data["total_chunks"] == 4
     assert len(bridge.tools.payloads) == 4
@@ -249,6 +278,190 @@ def test_agent_changes_next_execution_interval_from_four_to_two(system):
     invoke(toolkit, "execute_unified_vla", condition_ids=ids)
     invoke(toolkit, "execute_unified_vla", condition_ids=ids, chunks=2)
     assert pump.actions == 6 and bridge.state.total_chunks == 6
+    assert (
+        bridge.memory.db.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='reasoning_review'"
+        ).fetchone()[0]
+        == 1
+    )
+
+
+def test_explicit_observe_revokes_approval_and_returns_a_new_bundle(system):
+    bridge, pump, toolkit = system
+    start(toolkit, ["traj"])
+    ids = generate(toolkit, ["traj"])
+    old = bridge.reasoning_review["review_id"]
+    fresh = invoke(toolkit, "observe").data["reasoning_review"]
+    assert fresh["review_id"] != old and fresh["verdict"] == "pending"
+    assert toolkit.execute_tool("execute_unified_vla", {"condition_ids": ids}).is_error
+    assert pump.actions == 0
+    review(toolkit)
+    invoke(toolkit, "execute_unified_vla", condition_ids=ids, chunks=1)
+    assert pump.actions == 1
+
+
+def test_review_bundle_delivers_selected_text_sources_overlay_and_prior_flux_image(system):
+    import io
+    from PIL import Image
+
+    bridge, pump, toolkit = system
+    original = bridge.tools.generate
+    flux_image = np.full((24, 32, 3), [210, 40, 70], dtype=np.uint8)
+    bridge.tools.generate = (
+        lambda kind, obs: flux_image.copy() if kind == "subgoal" else original(kind, obs)
+    )
+    start(toolkit, ["subtask", "traj", "subgoal"])
+    invoke(toolkit, "reason_visual")
+    invoke(toolkit, "reason_semantic")
+    result = invoke(toolkit, "reason_spatial")
+    bundle = result.data["reasoning_review"]
+    assert bundle["verdict"] == "pending" and not bundle["independently_verified"]
+    assert set(bundle["required_evidence"]) == {
+        "scene",
+        "subtask",
+        "traj",
+        "subgoal",
+        "cross_modal",
+    }
+    assert len({hint["source_frame"] for hint in bundle["hints"].values()}) == 3
+    assert bundle["hints"]["subtask"]["text"] == "construct letter 'E'"
+    assert bundle["hints"]["traj"]["text"].startswith("Left: Go along")
+    labels = result.data["attached_images_in_order"]
+    assert len(labels) == len(set(labels))
+    decoded = {
+        label: np.asarray(Image.open(io.BytesIO(png)))
+        for label, png in zip(labels, result.images, strict=True)
+    }
+    np.testing.assert_array_equal(decoded["generated visual condition"], flux_image)
+    for hint in bundle["hints"].values():
+        np.testing.assert_array_equal(
+            decoded[hint["source_image"]], np.zeros((24, 32, 3), np.uint8)
+        )
+    assert np.any(decoded[bundle["hints"]["traj"]["trajectory_overlay"]] != 0)
+    assert pump.actions == 0
+
+
+@pytest.mark.parametrize("verdict", ["conflict", "uncertain"])
+def test_negative_review_blocks_execution_and_cannot_be_relabelled_without_new_evidence(
+    system, verdict
+):
+    bridge, pump, toolkit = system
+    start(toolkit, ["traj", "subgoal"])
+    ids = generate(toolkit, ["traj", "subgoal"], approve=False)
+    first = review(toolkit, verdict).data["reasoning_review"]
+    assert toolkit.execute_tool("execute_unified_vla", {"condition_ids": ids}).is_error
+    revised = toolkit.execute_tool("review_reasoning", review_params(first, "consistent"))
+    assert revised.is_error and "immutable" in revised.data["error"]
+    assert pump.actions == 0 and not bridge.tools.payloads
+    fresh = invoke(toolkit, "observe").data["reasoning_review"]
+    assert fresh["review_id"] != first["review_id"] and fresh["verdict"] == "pending"
+    review(toolkit)
+    invoke(toolkit, "execute_unified_vla", condition_ids=ids, chunks=1)
+    assert pump.actions == 1
+
+
+@pytest.mark.parametrize(
+    "kind,tool_name",
+    [("subtask", "reason_semantic"), ("traj", "reason_spatial"), ("subgoal", "reason_visual")],
+)
+def test_refreshing_any_modality_revokes_the_whole_consistency_approval(system, kind, tool_name):
+    bridge, pump, toolkit = system
+    modes = ["subtask", "traj", "subgoal"]
+    start(toolkit, modes)
+    old_ids = generate(toolkit, modes)
+    old_review = dict(bridge.reasoning_review)
+    refreshed = invoke(toolkit, tool_name).data["reasoning_review"]
+    assert refreshed["review_id"] != old_review["review_id"] and refreshed["verdict"] == "pending"
+    assert refreshed["condition_ids"][kind] != old_review["condition_ids"][kind]
+    assert all(
+        refreshed["condition_ids"][mode] == old_review["condition_ids"][mode]
+        for mode in modes
+        if mode != kind
+    )
+    assert toolkit.execute_tool("review_reasoning", review_params(old_review)).is_error
+    ids = list(refreshed["condition_ids"].values())
+    assert toolkit.execute_tool("execute_unified_vla", {"condition_ids": ids}).is_error
+    assert toolkit.execute_tool("execute_unified_vla", {"condition_ids": old_ids}).is_error
+    assert pump.actions == 0
+    review(toolkit)
+    invoke(toolkit, "execute_unified_vla", condition_ids=ids, chunks=1)
+    assert pump.actions == 1
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "missing_ids",
+        "wrong_frame",
+        "missing_mode",
+        "missing_cross_modal",
+        "empty_evidence",
+        "unknown_verdict",
+    ],
+)
+def test_review_requires_current_ids_frame_and_complete_evidence(system, invalid):
+    bridge, pump, toolkit = system
+    start(toolkit, ["traj", "subgoal"])
+    generate(toolkit, ["traj", "subgoal"], approve=False)
+    params = review_params(bridge.reasoning_review)
+    if invalid == "missing_ids":
+        params["condition_ids"].pop()
+    elif invalid == "wrong_frame":
+        params["observed_frame"] = "older-frame"
+    elif invalid == "missing_mode":
+        params["evidence"].pop("traj")
+    elif invalid == "missing_cross_modal":
+        params["evidence"].pop("cross_modal")
+    elif invalid == "empty_evidence":
+        params["evidence"]["scene"] = " "
+    else:
+        params["verdict"] = "looks_ok"
+    assert toolkit.execute_tool("review_reasoning", params).is_error
+    assert bridge.reasoning_review["verdict"] == "pending" and pump.actions == 0
+
+
+def test_partial_subset_and_new_attempt_cannot_reuse_a_review(system):
+    bridge, pump, toolkit = system
+    start(toolkit, ["traj", "subgoal"])
+    partial = invoke(toolkit, "reason_spatial")
+    assert partial.data["reasoning_review"] is None
+    assert toolkit.execute_tool(
+        "execute_unified_vla", {"condition_ids": [partial.data["condition_id"]]}
+    ).is_error
+    invoke(toolkit, "reason_visual")
+    old = dict(bridge.reasoning_review)
+    review(toolkit)
+    invoke(
+        toolkit,
+        "retry",
+        observed_frame=bridge.frame,
+        evidence="Scripted condition targets wrong stick",
+        failed=True,
+        failure_kind="condition_conflict",
+    )
+    history = toolkit.experience.report(toolkit._experience_scope)["letters"]["E"]
+    assert not any(row["eligible_attempts"] for row in history["combinations"])
+    start(toolkit, ["traj", "subgoal"])
+    generate(toolkit, ["traj", "subgoal"], approve=False)
+    assert toolkit.execute_tool("review_reasoning", review_params(old)).is_error
+    assert bridge.reasoning_review["verdict"] == "pending" and pump.actions == 0
+
+
+def test_review_evidence_is_bounded_for_model_context_but_complete_in_audit(system):
+    bridge, pump, toolkit = system
+    start(toolkit, ["subtask", "traj", "subgoal"])
+    generate(toolkit, ["subtask", "traj", "subgoal"], approve=False)
+    params = review_params(bridge.reasoning_review)
+    params["evidence"] = {key: "视觉证据" * 400 for key in params["evidence"]}
+    result = invoke(toolkit, "review_reasoning", **params)
+    assert result.data["reasoning_review"]["evidence_truncated"]
+    assert all(len(value) == 200 for value in result.data["reasoning_review"]["evidence"].values())
+    assert json.loads(result.to_text())["reasoning_review"]["verdict"] == "consistent"
+    recorded = bridge.memory.db.execute(
+        "SELECT data FROM events WHERE kind='reasoning_review'"
+    ).fetchone()
+    assert all(len(value) == 1600 for value in json.loads(recorded[0])["evidence"].values())
+    assert pump.actions == 0
 
 
 def test_refreshed_and_previous_attempt_condition_ids_cannot_execute(system):
@@ -348,8 +561,14 @@ def test_native_api_planner_drives_real_tool_dispatch_without_a_legacy_agent(sys
                 ),
             ),
             3: ("reason_spatial", {}),
-            4: ("execute_unified_vla", dict(condition_ids=list(bridge.active_ids.values()))),
-            5: (
+            4: (
+                "review_reasoning",
+                review_params(delivered_payload(messages, "reasoning_review"))
+                if stage[0] >= 4
+                else {},
+            ),
+            5: ("execute_unified_vla", dict(condition_ids=list(bridge.active_ids.values()))),
+            6: (
                 "finish",
                 dict(status="stuck", summary="Scripted native planner validation finished"),
             ),
@@ -370,7 +589,7 @@ def test_native_api_planner_drives_real_tool_dispatch_without_a_legacy_agent(sys
     )
     assert result.error is None, result.error
     assert result.finish_result["status"] == "stuck" and pump.actions == 4
-    assert stage[0] == 5 and result.messages
+    assert stage[0] == 6 and result.messages
 
 
 def test_bridge_client_rejects_non_loopback_endpoints():
@@ -515,10 +734,15 @@ def test_new_native_planner_reads_previous_run_failure_and_changes_combination(t
                     name, params = ("reason_spatial" if chosen == ["traj"] else "reason_visual"), {}
                 elif stage[0] == 4:
                     name, params = (
+                        "review_reasoning",
+                        review_params(delivered_payload(messages, "reasoning_review")),
+                    )
+                elif stage[0] == 5:
+                    name, params = (
                         "execute_unified_vla",
                         dict(condition_ids=list(bridge.active_ids.values()), chunks=1),
                     )
-                elif stage[0] == 5 and number == 1:
+                elif stage[0] == 6 and number == 1:
                     name, params = (
                         "retry",
                         dict(
@@ -583,6 +807,7 @@ def test_live_execution_fault_stops_inside_a_four_chunk_call(tmp_path, fault):
     try:
         bridge.call("start_attempt", dict(letter="E", goal="E", modes=["traj"]))
         result = bridge.call("generate", {"kind": "traj"})
+        bridge.call("review_reasoning", review_params(result["reasoning_review"]))
         with pytest.raises(RuntimeError, match="Execution fault"):
             bridge.call("execute", dict(condition_ids=[result["condition_id"]]))
         assert len(bridge.tools.payloads) == 1 and bridge.state.finished
@@ -642,10 +867,16 @@ def test_native_cli_runner_constructs_robot_toolkit_and_saves_transcript(tmp_pat
             ),
             3: ("reason_spatial", {}),
             4: (
+                "review_reasoning",
+                review_params(delivered_payload(messages, "reasoning_review"))
+                if stage[0] >= 4
+                else {},
+            ),
+            5: (
                 "execute_unified_vla",
                 dict(condition_ids=list(bridge.active_ids.values()), chunks=2),
             ),
-            5: ("finish", dict(status="stuck", summary="Scripted CLI integration finished")),
+            6: ("finish", dict(status="stuck", summary="Scripted CLI integration finished")),
         }
         name, params = choices[stage[0]]
         yield {0: DeltaToolCall(name=name, json_args=json.dumps(params))}
@@ -691,7 +922,7 @@ def test_native_cli_runner_constructs_robot_toolkit_and_saves_transcript(tmp_pat
         http.shutdown()
         http.server_close()
         worker.join(2)
-    assert pump.actions == 2 and stage[0] == 5
+    assert pump.actions == 2 and stage[0] == 6
     assert list(output.glob("*transcript*"))
     states = json.loads((output / "states.json").read_text())
     assert all(not step["terminated"] for step in states["steps"])
@@ -735,6 +966,7 @@ def test_fresh_scene_change_returns_images_to_rpent_without_releasing_actions(sy
     result = toolkit.execute_tool("execute_unified_vla", {"condition_ids": ids})
     assert result.is_error and "changed during planning" in result.data["error"]
     assert result.images and pump.actions == 0 and not bridge.state.finished
+    review(toolkit)
     invoke(toolkit, "execute_unified_vla", condition_ids=ids, chunks=1)
     assert pump.actions == 1
 
@@ -785,6 +1017,9 @@ def test_existing_gui_wire_protocol_runs_native_chunks_and_stops(tmp_path):
                 bridge.call, "start_attempt", dict(letter="E", goal="E", modes=["traj"])
             )
             generated = await asyncio.to_thread(bridge.call, "generate", {"kind": "traj"})
+            await asyncio.to_thread(
+                bridge.call, "review_reasoning", review_params(generated["reasoning_review"])
+            )
             await asyncio.to_thread(
                 bridge.call, "execute", dict(condition_ids=[generated["condition_id"]], chunks=2)
             )
