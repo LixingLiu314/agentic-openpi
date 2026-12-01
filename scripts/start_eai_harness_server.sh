@@ -14,5 +14,5 @@ case "$device" in
     *) echo "Unsupported EAI_INFERENCE_DEVICE: $device" >&2; exit 2 ;;
 esac
 exec "$python" -B scripts/inference_cache.py -- "${lease[@]}" \
-    "$python" -Bm examples.aloha_real.eai_harness.serving --model-root "$model_root" \
+    "$python" -Bm examples.aloha_real.eai_harness.rpent_service --model-root "$model_root" \
     --memory "${EAI_MEMORY_DIR:-$harness_root/logs/eai_harness_memory}" "$@" --device "$device"

@@ -1,0 +1,4 @@
+rpent[planner] @ git+https://github.com/RLinf/RPent.git@a8f336fc8b798be28f6216c9d51466dd5a8e6ed8
+Pillow
+msgpack
+websockets

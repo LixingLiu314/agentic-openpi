@@ -4,7 +4,7 @@ import uuid
 import numpy as np
 from examples.aloha_real.eval_gui.modes import ModeHandler
 
-PROTOCOL = "eai_harness_v2"
+from .protocol import PROTOCOL
 
 
 class PlannerFinished(RuntimeError):

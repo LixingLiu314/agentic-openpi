@@ -1,0 +1,198 @@
+"""Native RPent Toolkit: three reasoning generators and one VLA actuator."""
+
+import io
+from pathlib import Path
+from typing import Literal
+
+from PIL import Image
+
+from rpent.session import EnvState
+from rpent.tools import ToolResult, tool
+from rpent.tools.toolkit import Toolkit
+
+from .client import EaiClient
+
+Mode = Literal["subtask", "traj", "subgoal"]
+
+
+class AgilexEaiToolkit(Toolkit):
+    def __init__(self, *, client: EaiClient, output_dir: Path, dashboard_events, memory):
+        self.client = client
+        super().__init__(
+            dashboard_events=dashboard_events, state=EnvState(output_dir), memory=memory
+        )
+        for declaration in (
+            self.observe,
+            self.start_attempt,
+            self.reason_semantic,
+            self.reason_spatial,
+            self.reason_visual,
+            self.execute_unified_vla,
+            self.retry,
+            self.complete_letter,
+        ):
+            self.add_tool(declaration)
+        self.add_tool(self.finish, replace=True)
+        # The GUI already owns connection/reset; a state query never moves it.
+        self.get_env_state(command={"action": "initial_observation"}, result={}, elapsed_s=0)
+
+    @staticmethod
+    def _result(payload):
+        data = {key: value for key, value in payload.items() if key != "images"}
+        evidence = dict(data.get("execution_evidence", {}))
+        if "samples" in evidence:
+            evidence["samples"] = evidence["samples"][-3:]
+        data["execution_evidence"] = evidence
+        data["attached_images_in_order"] = list(payload["images"])
+        images = []
+        for array in payload["images"].values():
+            stream = io.BytesIO()
+            image = Image.fromarray(array)
+            image.thumbnail((640, 480))
+            image.save(stream, format="PNG")
+            images.append(stream.getvalue())
+        return ToolResult(data=data, images=images)
+
+    def _invoke(self, method, **params):
+        self.raise_if_cancelled()
+        payload = self.client.call(method, **params)
+        # RPent captures real cameras after each tool. Only return an extra generated
+        # image here, so the model sees each real observation once with correct labels.
+        payload["images"] = {
+            key: value
+            for key, value in payload["images"].items()
+            if key == "generated visual condition"
+        }
+        return self._result(payload)
+
+    @tool(uncertain_on_error=False)
+    def observe(self) -> ToolResult:
+        """Get fresh camera images without sending any robot action."""
+        return self._invoke("observe")
+
+    @tool(uncertain_on_error=False)
+    def start_attempt(
+        self, letter: Literal["E", "A", "I"], modes: list[Mode], goal: str
+    ) -> ToolResult:
+        """Start a letter-level attempt and lock a nonempty reasoning subset.
+
+        Args:
+            letter: Active letter E, A or I.
+            modes: Distinct members of subtask, traj and subgoal.
+            goal: Visible letter-level objective using the trained hint contracts.
+        """
+        return self._invoke("start_attempt", letter=letter, modes=modes, goal=goal)
+
+    @tool(uncertain_on_error=False)
+    def reason_semantic(self) -> ToolResult:
+        """Generate/refresh the semantic PaliGemma condition; return its ID and text."""
+        return self._invoke("generate", kind="subtask")
+
+    @tool(uncertain_on_error=False)
+    def reason_spatial(self) -> ToolResult:
+        """Generate/refresh PaliGemma dual-arm trajectory conditioning; return its ID and text."""
+        return self._invoke("generate", kind="traj")
+
+    @tool(uncertain_on_error=False)
+    def reason_visual(self) -> ToolResult:
+        """Generate/refresh the configured FLUX visual condition; return its ID and image."""
+        return self._invoke("generate", kind="subgoal")
+
+    @tool
+    def execute_unified_vla(
+        self, condition_ids: list[str], chunks: int | None = None
+    ) -> ToolResult:
+        """Execute Unified VLA, observing again between native action chunks.
+
+        Args:
+            condition_ids: Current IDs matching the whole locked modality subset.
+            chunks: Next inspection interval; omitted uses the initial default of 4, or operator override.
+        """
+        return self._invoke("execute", condition_ids=condition_ids, chunks=chunks)
+
+    @tool(uncertain_on_error=False)
+    def retry(self, observed_frame: str, evidence: str, failed: bool = False) -> ToolResult:
+        """Close the current attempt based on real visual evidence, then allow a new subset.
+
+        Args:
+            observed_frame: Exact current frame ID.
+            evidence: Visible reason to retry; counts or joint movement alone do not prove failure.
+            failed: Record an evidenced semantic failure; otherwise abandon the attempt.
+        """
+        return self._invoke(
+            "retry", observed_frame=observed_frame, evidence=evidence, failed=failed
+        )
+
+    @tool(uncertain_on_error=False)
+    def complete_letter(
+        self, observed_frame: str, evidence: str, confirm: bool = False
+    ) -> ToolResult:
+        """Visually confirm the active letter on two fresh frames without intervening actions.
+
+        Args:
+            observed_frame: Exact current frame ID.
+            evidence: Visible letter structure and release evidence.
+            confirm: True only after inspecting the newly requested confirmation image.
+        """
+        return self._invoke(
+            "complete_letter", observed_frame=observed_frame, evidence=evidence, confirm=confirm
+        )
+
+    @tool(uncertain_on_error=False)
+    def finish(
+        self,
+        status: Literal["success", "failure", "stuck"],
+        summary: str,
+        observed_frame: str = "",
+        evidence: str = "",
+        letters: dict[str, str] | None = None,
+        confirm: bool = False,
+    ) -> ToolResult:
+        """End planning; success needs current-frame E/A/I evidence and fresh-frame confirmation.
+
+        Args:
+            status: Agent-assessed outcome; not independently measured task success.
+            summary: Factual reason to end planning.
+            observed_frame: Exact current frame ID for a success claim.
+            evidence: Visible overall arrangement and release evidence for success.
+            letters: Separate evidence strings for E, A and I for success.
+            confirm: True only after inspecting the fresh confirmation image.
+        """
+        return self._invoke(
+            "finish",
+            status=status,
+            summary=summary,
+            observed_frame=observed_frame,
+            evidence=evidence,
+            letters=letters,
+            confirm=confirm,
+        )
+
+    def get_env_state(self, *, command, result, elapsed_s):
+        payload = self.client.call("snapshot")
+        metadata = {key: value for key, value in payload.items() if key != "images"}
+        # Agent completion is never fabricated as environment/operator ground truth.
+        with self.state.record_step(
+            state=metadata, terminated=False, command=command, result=result, elapsed_s=elapsed_s
+        ):
+            for index, array in enumerate(payload["images"].values()):
+                self.state.save(f"camera_{index}.png", array)
+        response = self._result(payload)
+        observation_labels = response.data["attached_images_in_order"]
+        response.data.update(result)
+        response.data["attached_images_in_order"] = (
+            result.get("attached_images_in_order", []) + observation_labels
+        )
+        return response
+
+    def cancel_active_and_wait(self):
+        try:
+            self.client.abort()
+        finally:
+            super().cancel_active_and_wait()
+
+    def close(self):
+        try:
+            self.client.abort()
+        finally:
+            super().close()

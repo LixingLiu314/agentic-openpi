@@ -1,0 +1,7 @@
+schema = 2
+name = "robot-agilex_eai"
+probe = "robots.agilex_eai"
+planner = true
+python = ">=3.10,<3.13"
+requires = []
+dependencies = ["Pillow", "msgpack", "numpy"]

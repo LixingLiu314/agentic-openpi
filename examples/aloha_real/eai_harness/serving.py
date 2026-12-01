@@ -15,7 +15,7 @@ from .memory import Memory
 from .tools import NativeTools
 from .action_postprocess import VERSION as ACTION_POSTPROCESS_VERSION
 
-PROTOCOL = "eai_harness_v2"
+from .protocol import PROTOCOL
 
 
 class Endpoint:
